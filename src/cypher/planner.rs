@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::cypher::ast::{Operand, OrderItem, Pattern, Predicate, Query, ReturnItem, RowCount};
+use crate::cypher::ast::{
+    Operand, OrderItem, Pattern, Predicate, Query, ReturnItem, ReturnProjection, RowCount,
+};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,7 +22,9 @@ pub struct Plan {
 pub fn plan(query: Query) -> Result<Plan> {
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
-    for return_item in &query.returns {
+    let returns = explicit_returns(&query.returns)?;
+
+    for return_item in returns {
         if !bound_variables
             .iter()
             .any(|variable| variable == &return_item.variable)
@@ -33,7 +37,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     }
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
-    validate_order_by(&query.order_by, &query.returns, &bound_variables)?;
+    validate_order_by(&query.order_by, returns, &bound_variables)?;
     validate_row_count("SKIP", query.skip.as_ref())?;
     validate_row_count("LIMIT", query.limit.as_ref())?;
 
@@ -41,12 +45,21 @@ pub fn plan(query: Query) -> Result<Plan> {
         pattern: query.pattern,
         predicate: query.predicate,
         distinct: query.distinct,
-        returns: query.returns,
+        returns: returns.to_vec(),
         order_by: query.order_by,
         skip: query.skip,
         limit: query.limit,
         bound_variables,
     })
+}
+
+fn explicit_returns(returns: &ReturnProjection) -> Result<&[ReturnItem]> {
+    match returns {
+        ReturnProjection::Items(items) => Ok(items),
+        ReturnProjection::Star => Err(Error::UnsupportedQueryFeature(
+            "RETURN * is parsed but not planned yet".to_string(),
+        )),
+    }
 }
 
 fn validate_order_by(

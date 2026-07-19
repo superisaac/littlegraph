@@ -5,7 +5,10 @@ query = { SOI ~ match_clause ~ where_clause? ~ return_clause ~ order_clause? ~ s
 
 match_clause = { kw_match ~ pattern }
 where_clause = { kw_where ~ predicate }
-return_clause = { kw_return ~ kw_distinct? ~ return_item ~ ("," ~ return_item)* }
+return_clause = { kw_return ~ kw_distinct? ~ return_projection }
+return_projection = { star_return | return_items }
+return_items = { return_item ~ ("," ~ return_item)* }
+star_return = { "*" }
 order_clause = { kw_order ~ kw_by ~ order_item ~ ("," ~ order_item)* }
 order_item = { return_item ~ order_direction? }
 order_direction = { kw_asc | kw_desc }

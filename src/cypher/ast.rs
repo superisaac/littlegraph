@@ -5,7 +5,7 @@ pub struct Query {
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
     pub distinct: bool,
-    pub returns: Vec<ReturnItem>,
+    pub returns: ReturnProjection,
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
@@ -111,6 +111,12 @@ pub struct ReturnItem {
     pub variable: String,
     pub property: Option<String>,
     pub alias: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReturnProjection {
+    Items(Vec<ReturnItem>),
+    Star,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

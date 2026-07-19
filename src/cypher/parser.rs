@@ -5,7 +5,7 @@ use pest_derive::Parser;
 use crate::cypher::ast::{
     ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
     Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnItem,
-    RowCount, StringOperator,
+    ReturnProjection, RowCount, StringOperator,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -33,7 +33,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     let mut pattern = None;
     let mut predicate = None;
     let mut distinct = false;
-    let mut returns = Vec::new();
+    let mut returns = None;
     let mut order_by = Vec::new();
     let mut skip = None;
     let mut limit = None;
@@ -61,11 +61,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
                     .clone()
                     .into_inner()
                     .any(|pair| pair.as_rule() == Rule::kw_distinct);
-                returns = pair
-                    .into_inner()
-                    .filter(|pair| pair.as_rule() == Rule::return_item)
-                    .map(build_return_item)
-                    .collect::<Result<Vec<_>>>()?;
+                returns = Some(build_return_projection(pair)?);
             }
             Rule::order_clause => order_by = build_order_clause(pair)?,
             Rule::skip_clause => skip = Some(build_skip_clause(pair)?),
@@ -83,7 +79,8 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
         pattern: pattern.ok_or_else(|| Error::Parse("query is missing MATCH".to_string()))?,
         predicate,
         distinct,
-        returns,
+        returns: returns
+            .ok_or_else(|| Error::Parse("RETURN clause is missing projection".to_string()))?,
         order_by,
         skip,
         limit,
@@ -580,6 +577,30 @@ fn build_order_item(order_item: Pair<'_, Rule>) -> Result<OrderItem> {
     })
 }
 
+fn build_return_projection(return_clause: Pair<'_, Rule>) -> Result<ReturnProjection> {
+    let projection = return_clause
+        .into_inner()
+        .find(|pair| pair.as_rule() == Rule::return_projection)
+        .ok_or_else(|| Error::Parse("RETURN clause is missing projection".to_string()))?;
+    let projection = projection
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("RETURN projection is empty".to_string()))?;
+
+    match projection.as_rule() {
+        Rule::star_return => Ok(ReturnProjection::Star),
+        Rule::return_items => projection
+            .into_inner()
+            .filter(|pair| pair.as_rule() == Rule::return_item)
+            .map(build_return_item)
+            .collect::<Result<Vec<_>>>()
+            .map(ReturnProjection::Items),
+        rule => Err(Error::Parse(format!(
+            "unexpected RETURN projection: {rule:?}"
+        ))),
+    }
+}
+
 fn build_order_direction(order_direction: Pair<'_, Rule>) -> Result<OrderDirection> {
     let direction = order_direction
         .into_inner()
@@ -839,12 +860,19 @@ fn flush_non_write_token(token: &mut String) {
 mod tests {
     use crate::cypher::ast::{
         Direction, Expression, NodePattern, Operand, OrderDirection, Predicate, PropertyPredicate,
-        RelationshipPattern, ReturnItem, RowCount, StringOperator,
+        Query, RelationshipPattern, ReturnItem, ReturnProjection, RowCount, StringOperator,
     };
     use crate::error::Error;
     use crate::value::Value;
 
     use super::parse_query;
+
+    fn return_items(query: &Query) -> &[ReturnItem] {
+        match &query.returns {
+            ReturnProjection::Items(items) => items,
+            ReturnProjection::Star => panic!("expected explicit return items"),
+        }
+    }
 
     #[test]
     fn parses_match_return_with_node_label_properties_and_return_projection() {
@@ -869,12 +897,13 @@ mod tests {
         );
         assert!(query.pattern.chains.is_empty());
         assert_eq!(
-            query.returns,
+            return_items(&query),
             vec![ReturnItem {
                 variable: "person".to_string(),
                 property: Some("name".to_string()),
                 alias: None,
             }]
+            .as_slice()
         );
     }
 
@@ -918,7 +947,7 @@ mod tests {
         assert_eq!(query.pattern.chains[1].relationship.types, vec!["LIKES"]);
         assert_eq!(query.pattern.chains[1].node.variable.as_deref(), Some("c"));
         assert_eq!(
-            query.returns,
+            return_items(&query),
             vec![
                 ReturnItem {
                     variable: "a".to_string(),
@@ -936,6 +965,7 @@ mod tests {
                     alias: None,
                 },
             ]
+            .as_slice()
         );
     }
 
@@ -1175,20 +1205,21 @@ mod tests {
     #[test]
     fn parses_return_aliases() {
         let query = parse_query("MATCH (n) RETURN n.name AS name, n AS node").expect("parse query");
+        let returns = return_items(&query);
 
-        assert_eq!(query.returns[0].variable, "n");
-        assert_eq!(query.returns[0].property.as_deref(), Some("name"));
-        assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
-        assert_eq!(query.returns[1].variable, "n");
-        assert_eq!(query.returns[1].property, None);
-        assert_eq!(query.returns[1].alias.as_deref(), Some("node"));
+        assert_eq!(returns[0].variable, "n");
+        assert_eq!(returns[0].property.as_deref(), Some("name"));
+        assert_eq!(returns[0].alias.as_deref(), Some("name"));
+        assert_eq!(returns[1].variable, "n");
+        assert_eq!(returns[1].property, None);
+        assert_eq!(returns[1].alias.as_deref(), Some("node"));
     }
 
     #[test]
     fn parses_return_alias_keyword_case_insensitively() {
         let query = parse_query("MATCH (n) RETURN n.name aS name").expect("parse query");
 
-        assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
+        assert_eq!(return_items(&query)[0].alias.as_deref(), Some("name"));
     }
 
     #[test]
@@ -1196,8 +1227,8 @@ mod tests {
         let query = parse_query("MATCH (n) RETURN DISTINCT n.name").expect("parse query");
 
         assert!(query.distinct);
-        assert_eq!(query.returns[0].variable, "n");
-        assert_eq!(query.returns[0].property.as_deref(), Some("name"));
+        assert_eq!(return_items(&query)[0].variable, "n");
+        assert_eq!(return_items(&query)[0].property.as_deref(), Some("name"));
     }
 
     #[test]
@@ -1207,10 +1238,35 @@ mod tests {
                 .expect("parse query");
 
         assert!(query.distinct);
-        assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
+        assert_eq!(return_items(&query)[0].alias.as_deref(), Some("name"));
         assert_eq!(query.order_by.len(), 1);
         assert_eq!(query.skip, Some(RowCount::Literal(1)));
         assert_eq!(query.limit, Some(RowCount::Literal(2)));
+    }
+
+    #[test]
+    fn parses_return_star() {
+        let query = parse_query("MATCH (n) RETURN *").expect("parse query");
+
+        assert_eq!(query.returns, ReturnProjection::Star);
+    }
+
+    #[test]
+    fn parses_return_distinct_star() {
+        let query = parse_query("MATCH (n) RETURN DISTINCT *").expect("parse query");
+
+        assert!(query.distinct);
+        assert_eq!(query.returns, ReturnProjection::Star);
+    }
+
+    #[test]
+    fn rejects_mixed_return_star_and_items() {
+        let error = parse_query("MATCH (n) RETURN *, n").expect_err("mixed star return");
+
+        assert!(matches!(
+            error,
+            Error::Parse(_) | Error::UnsupportedQueryFeature(_)
+        ));
     }
 
     #[test]
