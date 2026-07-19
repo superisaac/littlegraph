@@ -277,6 +277,50 @@ fn query_returns_default_scalar_column_names() {
 }
 
 #[test]
+fn query_returns_graph_function_metadata() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN labels(a), type(r) AS rel_type",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["labels(a)".to_string(), "rel_type".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::List(vec![Value::String("Person".to_string())]),
+                Value::String("KNOWS".to_string()),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn query_rejects_graph_function_wrong_binding_kind() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph();
+
+    let labels_error = graph
+        .query("MATCH (a)-[r:KNOWS]->(b) RETURN labels(r)", Params::new())
+        .expect_err("labels relationship");
+    let type_error = graph
+        .query("MATCH (n:Person) RETURN type(n)", Params::new())
+        .expect_err("type node");
+
+    assert!(matches!(labels_error, Error::Validation(message) if message.contains("labels")));
+    assert!(matches!(type_error, Error::Validation(message) if message.contains("type")));
+}
+
+#[test]
 fn query_rejects_missing_return_parameter_without_matching_rows() {
     let fixture = Fixture::new();
 

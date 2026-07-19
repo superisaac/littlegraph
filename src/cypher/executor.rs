@@ -724,15 +724,50 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
             binding_property_value(storage, binding, key)
         }
         ReturnExpression::Scalar(expression) => evaluate_expression(expression, params),
-        ReturnExpression::Labels(_) | ReturnExpression::Type(_) => {
-            Err(Error::UnsupportedQueryFeature(
-                "RETURN graph functions are planned but not executed yet".to_string(),
-            ))
+        ReturnExpression::Labels(variable) => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            labels_value(storage, binding)
+        }
+        ReturnExpression::Type(variable) => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            relationship_type_value(storage, binding)
         }
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Execution(
             "count return item cannot be projected per row".to_string(),
         )),
     }
+}
+
+fn labels_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    let Binding::Node(node_id) = binding else {
+        return Err(Error::Validation(
+            "labels() requires a node variable".to_string(),
+        ));
+    };
+    let node = storage_node(storage, *node_id)?;
+
+    Ok(Value::List(
+        node.labels.iter().cloned().map(Value::String).collect(),
+    ))
+}
+
+fn relationship_type_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    let Binding::Relationship(relationship_id) = binding else {
+        return Err(Error::Validation(
+            "type() requires a relationship variable".to_string(),
+        ));
+    };
+    let relationship = storage_relationship(storage, *relationship_id)?;
+
+    Ok(Value::String(relationship.r#type.clone()))
 }
 
 fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
@@ -1177,6 +1212,55 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn return_graph_functions_project_entity_metadata() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS]->(b:Person) \
+             RETURN labels(a), type(r) AS rel_type",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result.columns,
+            vec!["labels(a)".to_string(), "rel_type".to_string()]
+        );
+        assert_eq!(
+            result.rows,
+            vec![
+                Record {
+                    values: vec![
+                        Value::List(vec![Value::String("Person".to_string())]),
+                        Value::String("KNOWS".to_string()),
+                    ],
+                },
+                Record {
+                    values: vec![
+                        Value::List(vec![Value::String("Person".to_string())]),
+                        Value::String("KNOWS".to_string()),
+                    ],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn return_graph_functions_validate_binding_kind() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let labels_plan = parse_and_plan("MATCH (a)-[r:KNOWS]->(b) RETURN labels(r)");
+        let type_plan = parse_and_plan("MATCH (n:Person) RETURN type(n)");
+
+        let labels_error =
+            execute(&storage, labels_plan, &Params::new()).expect_err("labels relationship");
+        let type_error = execute(&storage, type_plan, &Params::new()).expect_err("type node");
+
+        assert!(matches!(labels_error, Error::Validation(message) if message.contains("labels")));
+        assert!(matches!(type_error, Error::Validation(message) if message.contains("type")));
     }
 
     #[test]
