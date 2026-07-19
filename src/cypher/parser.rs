@@ -815,10 +815,26 @@ fn build_graph_function_return(graph_function_return: Pair<'_, Rule>) -> Result<
 fn build_count_expression(count_expression: Pair<'_, Rule>) -> Result<ReturnExpression> {
     let argument = count_expression
         .into_inner()
-        .find(|pair| matches!(pair.as_rule(), Rule::star_return | Rule::identifier))
+        .find(|pair| {
+            matches!(
+                pair.as_rule(),
+                Rule::count_distinct_variable | Rule::star_return | Rule::identifier
+            )
+        })
         .ok_or_else(|| Error::Parse("count expression is missing an argument".to_string()))?;
 
     match argument.as_rule() {
+        Rule::count_distinct_variable => {
+            let variable = argument
+                .into_inner()
+                .find(|pair| pair.as_rule() == Rule::identifier)
+                .ok_or_else(|| {
+                    Error::Parse("count DISTINCT expression is missing a variable".to_string())
+                })?;
+            Ok(ReturnExpression::CountDistinctVariable(
+                variable.as_str().to_string(),
+            ))
+        }
         Rule::star_return => Ok(ReturnExpression::CountStar),
         Rule::identifier => Ok(ReturnExpression::CountVariable(
             argument.as_str().to_string(),
@@ -1399,6 +1415,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_return_count_distinct_variable_with_alias_case_insensitively() {
+        let query =
+            parse_query("MATCH (n) RETURN CoUnT(DiStInCt n) AS total").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::CountDistinctVariable("n".to_string())
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("total"));
+    }
+
+    #[test]
     fn parses_return_scalar_literals() {
         let query = parse_query("MATCH (n) RETURN 1 AS one, true AS ok, null AS none")
             .expect("parse query");
@@ -1507,8 +1536,9 @@ mod tests {
     #[test]
     fn rejects_unsupported_count_forms() {
         for query in [
-            "MATCH (n) RETURN count(DISTINCT n)",
+            "MATCH (n) RETURN count(DISTINCT *)",
             "MATCH (n) RETURN count(n.name)",
+            "MATCH (n) RETURN count(DISTINCT n.name)",
         ] {
             let error = parse_query(query).expect_err("unsupported count form");
             assert!(matches!(

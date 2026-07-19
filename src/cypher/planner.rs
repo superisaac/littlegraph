@@ -78,6 +78,9 @@ fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result
         ReturnExpression::CountVariable(variable) => {
             validate_return_variable(variable, bound_variables)
         }
+        ReturnExpression::CountDistinctVariable(variable) => {
+            validate_return_variable(variable, bound_variables)
+        }
     }
 }
 
@@ -94,7 +97,9 @@ fn validate_aggregate_returns(returns: &[ReturnItem]) -> Result<()> {
 fn return_item_is_aggregate(item: &ReturnItem) -> bool {
     matches!(
         item.expression,
-        ReturnExpression::CountStar | ReturnExpression::CountVariable(_)
+        ReturnExpression::CountStar
+            | ReturnExpression::CountVariable(_)
+            | ReturnExpression::CountDistinctVariable(_)
     )
 }
 
@@ -171,7 +176,9 @@ fn validate_order_expression(
         | ReturnExpression::ElementId(_) => {
             validate_order_graph_function(expression, bound_variables)
         }
-        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => {
+        ReturnExpression::CountStar
+        | ReturnExpression::CountVariable(_)
+        | ReturnExpression::CountDistinctVariable(_) => {
             validate_order_count_expression(expression, bound_variables)
         }
     }
@@ -209,7 +216,8 @@ fn validate_order_count_expression(
 ) -> Result<()> {
     match expression {
         ReturnExpression::CountStar => Ok(()),
-        ReturnExpression::CountVariable(variable) => {
+        ReturnExpression::CountVariable(variable)
+        | ReturnExpression::CountDistinctVariable(variable) => {
             if bound_variables.iter().any(|bound| bound == variable) {
                 Ok(())
             } else {
@@ -262,6 +270,7 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
         ReturnExpression::ElementId(variable) => format!("elementId({variable})"),
         ReturnExpression::CountStar => "count(*)".to_string(),
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
+        ReturnExpression::CountDistinctVariable(variable) => format!("count(DISTINCT {variable})"),
     }
 }
 
