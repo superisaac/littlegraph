@@ -32,6 +32,7 @@ pub fn parse_query(input: &str) -> Result<Query> {
 fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     let mut pattern = None;
     let mut predicate = None;
+    let mut distinct = false;
     let mut returns = Vec::new();
     let mut order_by = Vec::new();
     let mut skip = None;
@@ -56,6 +57,10 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
                 predicate = Some(build_predicate(predicate_pair)?);
             }
             Rule::return_clause => {
+                distinct = pair
+                    .clone()
+                    .into_inner()
+                    .any(|pair| pair.as_rule() == Rule::kw_distinct);
                 returns = pair
                     .into_inner()
                     .filter(|pair| pair.as_rule() == Rule::return_item)
@@ -77,6 +82,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     Ok(Query {
         pattern: pattern.ok_or_else(|| Error::Parse("query is missing MATCH".to_string()))?,
         predicate,
+        distinct,
         returns,
         order_by,
         skip,
@@ -996,6 +1002,36 @@ mod tests {
         let query = parse_query("MATCH (n) RETURN n.name aS name").expect("parse query");
 
         assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn parses_return_distinct() {
+        let query = parse_query("MATCH (n) RETURN DISTINCT n.name").expect("parse query");
+
+        assert!(query.distinct);
+        assert_eq!(query.returns[0].variable, "n");
+        assert_eq!(query.returns[0].property.as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn parses_return_distinct_case_insensitively_with_alias_order_skip_limit() {
+        let query = parse_query(
+            "MATCH (n) RETURN dIsTiNcT n.name AS name ORDER BY name SKIP 1 LIMIT 2",
+        )
+        .expect("parse query");
+
+        assert!(query.distinct);
+        assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
+        assert_eq!(query.order_by.len(), 1);
+        assert_eq!(query.skip, Some(RowCount::Literal(1)));
+        assert_eq!(query.limit, Some(RowCount::Literal(2)));
+    }
+
+    #[test]
+    fn parses_return_without_distinct_by_default() {
+        let query = parse_query("MATCH (n) RETURN n.name").expect("parse query");
+
+        assert!(!query.distinct);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::value::Value;
 pub struct Query {
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
+    pub distinct: bool,
     pub returns: Vec<ReturnItem>,
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
