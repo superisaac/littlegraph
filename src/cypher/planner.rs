@@ -446,6 +446,17 @@ mod tests {
     }
 
     #[test]
+    fn accepts_return_graph_functions() {
+        let query =
+            parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN labels(a) AS labels, type(r) AS rel_type")
+                .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.returns.len(), 2);
+    }
+
+    #[test]
     fn rejects_order_by_scalar_expression() {
         let query = parse_query("MATCH (n:Person) RETURN n.name, 1 AS one ORDER BY 1")
             .expect("parse query");
@@ -466,12 +477,41 @@ mod tests {
     }
 
     #[test]
+    fn rejects_order_by_graph_function_expression() {
+        let query = parse_query("MATCH (n:Person) RETURN labels(n) ORDER BY labels(n)")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY graph function expression");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
     fn rejects_mixed_scalar_and_count_returns() {
         let query = parse_query("MATCH (n:Person) RETURN count(n), 1").expect("parse query");
 
         let error = plan(query).expect_err("mixed aggregate return");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+    }
+
+    #[test]
+    fn rejects_mixed_graph_function_and_count_returns() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN count(n), labels(n)").expect("parse query");
+
+        let error = plan(query).expect_err("mixed aggregate return");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+    }
+
+    #[test]
+    fn rejects_return_graph_function_unbound_variable() {
+        let query = parse_query("MATCH (n:Person) RETURN labels(m)").expect("parse query");
+
+        let error = plan(query).expect_err("unbound graph function variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("RETURN")));
     }
 
     #[test]
