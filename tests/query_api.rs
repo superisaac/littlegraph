@@ -321,6 +321,38 @@ fn query_rejects_graph_function_wrong_binding_kind() {
 }
 
 #[test]
+fn query_returns_properties_function_maps() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN properties(a) AS node_props, properties(r)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["node_props".to_string(), "properties(r)".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::Map(props([
+                    ("active", Value::Boolean(true)),
+                    ("age", Value::Integer(30)),
+                    ("name", Value::String("Alice".to_string())),
+                ])),
+                Value::Map(props([("since", Value::Integer(2020))])),
+            ],
+        }]
+    );
+}
+
+#[test]
 fn query_rejects_missing_return_parameter_without_matching_rows() {
     let fixture = Fixture::new();
 

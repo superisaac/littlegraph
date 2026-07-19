@@ -741,9 +741,14 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
             })?;
             relationship_type_value(storage, binding)
         }
-        ReturnExpression::Properties(_) => Err(Error::UnsupportedQueryFeature(
-            "RETURN properties() is planned but not executed yet".to_string(),
-        )),
+        ReturnExpression::Properties(variable) => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            properties_value(storage, binding)
+        }
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Execution(
             "count return item cannot be projected per row".to_string(),
         )),
@@ -772,6 +777,19 @@ fn relationship_type_value(storage: &Storage, binding: &Binding) -> Result<Value
     let relationship = storage_relationship(storage, *relationship_id)?;
 
     Ok(Value::String(relationship.r#type.clone()))
+}
+
+fn properties_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    match binding {
+        Binding::Node(node_id) => Ok(Value::Map(
+            storage_node(storage, *node_id)?.properties.clone(),
+        )),
+        Binding::Relationship(relationship_id) => Ok(Value::Map(
+            storage_relationship(storage, *relationship_id)?
+                .properties
+                .clone(),
+        )),
+    }
 }
 
 fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
@@ -1266,6 +1284,36 @@ mod tests {
 
         assert!(matches!(labels_error, Error::Validation(message) if message.contains("labels")));
         assert!(matches!(type_error, Error::Validation(message) if message.contains("type")));
+    }
+
+    #[test]
+    fn return_properties_function_projects_entity_properties() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN properties(a) AS node_props, properties(r)",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result.columns,
+            vec!["node_props".to_string(), "properties(r)".to_string()]
+        );
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![
+                    Value::Map(props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(30)),
+                        ("name", Value::String("Alice".to_string())),
+                    ])),
+                    Value::Map(props([("since", Value::Integer(2020))])),
+                ],
+            }]
+        );
     }
 
     #[test]
