@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{Params, QueryResult, Record};
 use crate::cypher::ast::{
-    ComparisonOperator, Direction, Expression, NodePattern, Operand, Pattern, Predicate,
-    PropertyPredicate, RelationshipPattern, ReturnItem,
+    ComparisonOperator, Direction, Expression, Limit, NodePattern, Operand, OrderDirection,
+    OrderItem, Pattern, Predicate, PropertyPredicate, RelationshipPattern, ReturnItem,
 };
 use crate::cypher::planner::Plan;
 use crate::error::{Error, Result};
@@ -100,11 +100,14 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
             .collect::<Result<Vec<_>>>()?;
     }
 
-    let columns = plan.returns.iter().map(return_column).collect();
-    let rows = rows
+    let columns = plan.returns.iter().map(return_column).collect::<Vec<_>>();
+    let mut rows = rows
         .iter()
         .map(|row| project_row(storage, row, &plan.returns))
         .collect::<Result<Vec<_>>>()?;
+
+    apply_order_by(&mut rows, &columns, &plan.order_by)?;
+    apply_limit(&mut rows, plan.limit.as_ref(), params)?;
 
     Ok(QueryResult { columns, rows })
 }
@@ -387,6 +390,99 @@ fn numeric_ordering(left: &Value, right: &Value) -> Option<Ordering> {
         (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
         _ => None,
     }
+}
+
+fn apply_order_by(rows: &mut [Record], columns: &[String], order_by: &[OrderItem]) -> Result<()> {
+    let order_columns = order_by
+        .iter()
+        .map(|item| {
+            let column = return_column(&item.item);
+            columns
+                .iter()
+                .position(|projected| projected == &column)
+                .ok_or_else(|| {
+                    Error::Execution(format!("ORDER BY item `{column}` was not projected"))
+                })
+                .map(|index| (index, item.direction))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    rows.sort_by(|left, right| compare_records(left, right, &order_columns));
+    Ok(())
+}
+
+fn compare_records(
+    left: &Record,
+    right: &Record,
+    order_columns: &[(usize, OrderDirection)],
+) -> Ordering {
+    for (index, direction) in order_columns {
+        let ordering = compare_sort_values(&left.values[*index], &right.values[*index]);
+        let ordering = match direction {
+            OrderDirection::Ascending => ordering,
+            OrderDirection::Descending => ordering.reverse(),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+
+    Ordering::Equal
+}
+
+fn compare_sort_values(left: &Value, right: &Value) -> Ordering {
+    match (left, right) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        _ => numeric_or_scalar_ordering(left, right)
+            .unwrap_or_else(|| value_sort_key(left).cmp(&value_sort_key(right))),
+    }
+}
+
+fn value_sort_key(value: &Value) -> (u8, String) {
+    let rank = match value {
+        Value::Null => 0,
+        Value::Boolean(_) => 1,
+        Value::Integer(_) | Value::Float(_) => 2,
+        Value::String(_) => 3,
+        Value::List(_) => 4,
+        Value::Map(_) => 5,
+        Value::Node(_) => 6,
+        Value::Relationship(_) => 7,
+    };
+    (rank, format!("{value:?}"))
+}
+
+fn apply_limit(rows: &mut Vec<Record>, limit: Option<&Limit>, params: &Params) -> Result<()> {
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    let limit = resolve_limit(limit, params)?;
+    rows.truncate(limit);
+    Ok(())
+}
+
+fn resolve_limit(limit: &Limit, params: &Params) -> Result<usize> {
+    match limit {
+        Limit::Literal(value) => usize_limit(*value),
+        Limit::Parameter(name) => {
+            let value = params
+                .get(name)
+                .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?;
+            match value {
+                Value::Integer(value) => usize_limit(*value),
+                _ => Err(Error::Validation(format!(
+                    "LIMIT parameter `{name}` must be a non-negative integer"
+                ))),
+            }
+        }
+    }
+}
+
+fn usize_limit(value: i64) -> Result<usize> {
+    usize::try_from(value)
+        .map_err(|_| Error::Validation("LIMIT must be a non-negative integer".to_string()))
 }
 
 fn bind_node(row: &mut Row, variable: Option<&String>, node_id: NodeId) -> Result<bool> {
@@ -745,6 +841,116 @@ mod tests {
         let error = execute(&storage, plan, &Params::new()).expect_err("missing parameter");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("name")));
+    }
+
+    #[test]
+    fn order_by_sorts_projected_rows_ascending_and_descending() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let ascending = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name");
+        let descending = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name DESC");
+
+        let ascending = execute(&storage, ascending, &Params::new()).expect("execute ascending");
+        let descending = execute(&storage, descending, &Params::new()).expect("execute descending");
+
+        assert_eq!(
+            ascending
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Alice".to_string()),
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+        assert_eq!(
+            descending
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Carol".to_string()),
+                Value::String("Bob".to_string()),
+                Value::String("Alice".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_by_uses_multiple_keys() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) RETURN n.name, n.active ORDER BY n.active DESC, n.name ASC",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Alice".to_string()),
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_by_sorts_null_before_non_null_ascending() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name, n.deleted ORDER BY n.deleted");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Alice".to_string()),
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn limit_literal_and_parameter_truncate_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let literal = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name LIMIT 2");
+        let parameter =
+            parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name LIMIT $limit");
+        let params = Params::from([("limit".to_string(), Value::Integer(1))]);
+
+        let literal = execute(&storage, literal, &Params::new()).expect("execute literal limit");
+        let parameter = execute(&storage, parameter, &params).expect("execute parameter limit");
+
+        assert_eq!(literal.rows.len(), 2);
+        assert_eq!(parameter.rows.len(), 1);
+    }
+
+    #[test]
+    fn invalid_limit_parameter_is_validation_error() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name LIMIT $limit");
+        let params = Params::from([("limit".to_string(), Value::String("two".to_string()))]);
+
+        let error = execute(&storage, plan, &params).expect_err("invalid limit");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("LIMIT")));
     }
 
     fn parse_and_plan(query: &str) -> crate::cypher::planner::Plan {

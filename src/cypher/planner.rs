@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cypher::ast::{Operand, Pattern, Predicate, Query, ReturnItem};
+use crate::cypher::ast::{Limit, Operand, OrderItem, Pattern, Predicate, Query, ReturnItem};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -10,16 +10,12 @@ pub struct Plan {
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<Limit>,
     pub bound_variables: Vec<String>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if !query.order_by.is_empty() || query.limit.is_some() {
-        return Err(Error::UnsupportedQueryFeature(
-            "ORDER BY and LIMIT clauses are parsed but not planned yet".to_string(),
-        ));
-    }
-
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
     for return_item in &query.returns {
@@ -35,13 +31,66 @@ pub fn plan(query: Query) -> Result<Plan> {
     }
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
+    validate_order_by(&query.order_by, &query.returns, &bound_variables)?;
+    validate_limit(query.limit.as_ref())?;
 
     Ok(Plan {
         pattern: query.pattern,
         predicate: query.predicate,
         returns: query.returns,
+        order_by: query.order_by,
+        limit: query.limit,
         bound_variables,
     })
+}
+
+fn validate_order_by(
+    order_by: &[OrderItem],
+    returns: &[ReturnItem],
+    bound_variables: &[String],
+) -> Result<()> {
+    for order_item in order_by {
+        if !bound_variables
+            .iter()
+            .any(|variable| variable == &order_item.item.variable)
+        {
+            return Err(Error::Validation(format!(
+                "ORDER BY variable `{}` is not bound by the MATCH pattern",
+                order_item.item.variable
+            )));
+        }
+
+        if !returns
+            .iter()
+            .any(|return_item| return_item == &order_item.item)
+        {
+            return Err(Error::Validation(format!(
+                "ORDER BY item `{}` must also appear in RETURN",
+                return_column(&order_item.item)
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_limit(limit: Option<&Limit>) -> Result<()> {
+    if let Some(Limit::Literal(value)) = limit {
+        if *value < 0 {
+            return Err(Error::Validation(
+                "LIMIT literal must be a non-negative integer".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn return_column(item: &ReturnItem) -> String {
+    item.property.as_ref().map_or_else(
+        || item.variable.clone(),
+        |property| format!("{}.{}", item.variable, property),
+    )
 }
 
 fn validate_predicate_variables(
@@ -209,6 +258,48 @@ mod tests {
         let error = plan(query).expect_err("unbound WHERE variable");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("missing")));
+    }
+
+    #[test]
+    fn accepts_order_by_returned_items_and_limit() {
+        let query = parse_query(
+            "MATCH (n:Person) RETURN n.name, n.age ORDER BY n.age DESC, n.name ASC LIMIT 2",
+        )
+        .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 2);
+        assert!(plan.limit.is_some());
+    }
+
+    #[test]
+    fn rejects_order_by_item_not_in_return() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name ORDER BY n.age").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY item must be returned");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
+    fn rejects_order_by_variable_not_bound_by_pattern() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name ORDER BY missing.name")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("unbound ORDER BY variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("missing")));
+    }
+
+    #[test]
+    fn rejects_negative_literal_limit() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name LIMIT -1").expect("parse query");
+
+        let error = plan(query).expect_err("negative limit");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("LIMIT")));
     }
 
     #[test]

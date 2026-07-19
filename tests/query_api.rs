@@ -153,13 +153,97 @@ fn query_rejects_unsupported_where_bare_operand() {
 }
 
 #[test]
+fn query_orders_results_by_property() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name ORDER BY n.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Alice".to_string()),
+            Value::String("Bob".to_string()),
+            Value::String("Carol".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_orders_and_limits_results() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name, n.age ORDER BY n.age DESC LIMIT 2",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Carol".to_string()),
+            Value::String("Alice".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_limits_with_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("limit".to_string(), Value::Integer(1))]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name ORDER BY n.name LIMIT $limit",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].values,
+        vec![Value::String("Alice".to_string())]
+    );
+}
+
+#[test]
+fn query_rejects_order_by_item_not_returned() {
+    let fixture = Fixture::new();
+
+    let error = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name ORDER BY n.age",
+            Params::new(),
+        )
+        .expect_err("ORDER BY item not returned");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+}
+
+#[test]
 fn query_rejects_unsupported_read_features() {
     let fixture = Fixture::new();
     let graph = fixture.graph();
 
     for query in [
-        "MATCH (n:Person) RETURN n.name ORDER BY n.name",
-        "MATCH (n:Person) RETURN n LIMIT 1",
         "OPTIONAL MATCH (n:Person) RETURN n",
         "MATCH (a)-[r*]->(b) RETURN a, b",
         "MATCH (a)-[*]->(b) RETURN a, b",
@@ -192,7 +276,7 @@ impl Fixture {
             [
                 r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice","age":30,"active":true}}"#,
                 r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob","age":17,"active":true}}"#,
-                r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol"}}"#,
+                r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol","age":41}}"#,
             ],
         );
         write(
