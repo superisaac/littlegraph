@@ -16,10 +16,10 @@ struct CypherParser;
 #[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
     let mut pairs = CypherParser::parse(Rule::query, input).map_err(|error| {
-        write_clause_keyword(input)
-            .map_or_else(|| Error::Parse(error.to_string()), |keyword| {
-                Error::UnsupportedWriteQuery(keyword.to_string())
-            })
+        write_clause_keyword(input).map_or_else(
+            || Error::Parse(error.to_string()),
+            |keyword| Error::UnsupportedWriteQuery(keyword.to_string()),
+        )
     })?;
     let query = pairs
         .next()
@@ -299,9 +299,11 @@ fn first_keyword(input: &str) -> Option<&'static str> {
         .trim_start()
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .next()?;
-    ["MATCH", "CREATE", "MERGE", "SET", "DELETE", "REMOVE", "FOREACH"]
-        .into_iter()
-        .find(|keyword| token.eq_ignore_ascii_case(keyword))
+    [
+        "MATCH", "CREATE", "MERGE", "SET", "DELETE", "REMOVE", "FOREACH",
+    ]
+    .into_iter()
+    .find(|keyword| token.eq_ignore_ascii_case(keyword))
 }
 
 fn write_clause_keyword(input: &str) -> Option<&'static str> {
@@ -376,7 +378,10 @@ fn flush_write_token(token: &mut String) -> Option<&'static str> {
 }
 
 fn is_write_keyword(keyword: &str) -> bool {
-    matches!(keyword, "CREATE" | "MERGE" | "SET" | "DELETE" | "REMOVE" | "FOREACH")
+    matches!(
+        keyword,
+        "CREATE" | "MERGE" | "SET" | "DELETE" | "REMOVE" | "FOREACH"
+    )
 }
 
 fn flush_non_write_token(token: &mut String) {
@@ -434,10 +439,7 @@ mod tests {
         assert_eq!(query.pattern.start.variable.as_deref(), Some("a"));
         assert_eq!(query.pattern.start.labels, vec!["Person"]);
         assert_eq!(query.pattern.chains.len(), 2);
-        assert_eq!(
-            query.pattern.chains[0].left_variable.as_deref(),
-            Some("a")
-        );
+        assert_eq!(query.pattern.chains[0].left_variable.as_deref(), Some("a"));
         assert_eq!(
             query.pattern.chains[0].relationship,
             RelationshipPattern {
@@ -458,11 +460,11 @@ mod tests {
                 properties: Vec::new(),
             }
         );
+        assert_eq!(query.pattern.chains[1].left_variable.as_deref(), Some("b"));
         assert_eq!(
-            query.pattern.chains[1].left_variable.as_deref(),
-            Some("b")
+            query.pattern.chains[1].relationship.direction,
+            Direction::Incoming
         );
-        assert_eq!(query.pattern.chains[1].relationship.direction, Direction::Incoming);
         assert_eq!(query.pattern.chains[1].relationship.variable, None);
         assert_eq!(query.pattern.chains[1].relationship.types, vec!["LIKES"]);
         assert_eq!(query.pattern.chains[1].node.variable.as_deref(), Some("c"));
@@ -492,7 +494,10 @@ mod tests {
         let undirected =
             parse_query("MATCH (a)-[:FRIEND {deleted: null}]-(b) RETURN b").expect("parse query");
 
-        assert_eq!(incoming.pattern.chains[0].relationship.direction, Direction::Incoming);
+        assert_eq!(
+            incoming.pattern.chains[0].relationship.direction,
+            Direction::Incoming
+        );
         assert_eq!(
             incoming.pattern.chains[0].relationship.properties,
             vec![PropertyPredicate {
@@ -564,7 +569,9 @@ mod tests {
         let error = parse_query("MATCH (a)-[r]->()-[s]->(b) RETURN b")
             .expect_err("anonymous intermediate node should fail");
 
-        assert!(matches!(error, Error::UnsupportedQueryFeature(message) if message.contains("anonymous")));
+        assert!(
+            matches!(error, Error::UnsupportedQueryFeature(message) if message.contains("anonymous"))
+        );
     }
 
     #[test]
@@ -572,6 +579,8 @@ mod tests {
         let error =
             parse_query("MATCH ()-[r]->(b) RETURN b").expect_err("anonymous source should fail");
 
-        assert!(matches!(error, Error::UnsupportedQueryFeature(message) if message.contains("anonymous")));
+        assert!(
+            matches!(error, Error::UnsupportedQueryFeature(message) if message.contains("anonymous"))
+        );
     }
 }

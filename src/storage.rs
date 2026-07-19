@@ -121,8 +121,13 @@ impl Storage {
 
             let id = self.nodes.len();
             let labels = normalize_labels(path, line.number, &node_json.id, node_json.labels)?;
-            let properties =
-                convert_properties(path, line.number, "node", &node_json.id, node_json.properties)?;
+            let properties = convert_properties(
+                path,
+                line.number,
+                "node",
+                &node_json.id,
+                node_json.properties,
+            )?;
             self.node_ids.insert(node_json.id.clone(), id);
             self.outgoing.push(Vec::new());
             self.incoming.push(Vec::new());
@@ -160,7 +165,8 @@ impl Storage {
                         "{} line {}: relationship {} references missing start node {}",
                         path.display(),
                         line.number,
-                        relationship_json.id, relationship_json.start
+                        relationship_json.id,
+                        relationship_json.start
                     ))
                 })?;
             let end = self
@@ -170,7 +176,8 @@ impl Storage {
                         "{} line {}: relationship {} references missing end node {}",
                         path.display(),
                         line.number,
-                        relationship_json.id, relationship_json.end
+                        relationship_json.id,
+                        relationship_json.end
                     ))
                 })?;
 
@@ -269,17 +276,19 @@ fn convert_properties(
     values
         .into_iter()
         .map(|(key, value)| {
-            Value::from_json(value).map(|value| (key.clone(), value)).map_err(|error| {
-                Error::JsonlLoad(format!(
-                    "{} line {}: {} {} property {}: {}",
-                    path.display(),
-                    line_number,
-                    entity_kind,
-                    entity_id,
-                    key,
-                    error
-                ))
-            })
+            Value::from_json(value)
+                .map(|value| (key.clone(), value))
+                .map_err(|error| {
+                    Error::JsonlLoad(format!(
+                        "{} line {}: {} {} property {}: {}",
+                        path.display(),
+                        line_number,
+                        entity_kind,
+                        entity_id,
+                        key,
+                        error
+                    ))
+                })
         })
         .collect()
 }
@@ -385,7 +394,9 @@ mod tests {
         assert!(first.properties.is_empty());
 
         let relationship_id = storage.outgoing_relationships(first_id)[0];
-        let relationship = storage.relationship(relationship_id).expect("load relationship");
+        let relationship = storage
+            .relationship(relationship_id)
+            .expect("load relationship");
         assert!(relationship.properties.is_empty());
     }
 
