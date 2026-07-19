@@ -66,9 +66,7 @@ fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result
         ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
             validate_return_variable(variable, bound_variables)
         }
-        ReturnExpression::Scalar(_) => Err(Error::UnsupportedQueryFeature(
-            "RETURN scalar expressions are parsed but not planned yet".to_string(),
-        )),
+        ReturnExpression::Scalar(_) => Ok(()),
         ReturnExpression::CountStar => Ok(()),
         ReturnExpression::CountVariable(variable) => {
             validate_return_variable(variable, bound_variables)
@@ -197,9 +195,30 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
     match expression {
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
-        ReturnExpression::Scalar(_) => "<scalar>".to_string(),
+        ReturnExpression::Scalar(expression) => scalar_expression_column(expression),
         ReturnExpression::CountStar => "count(*)".to_string(),
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
+    }
+}
+
+fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> String {
+    match expression {
+        crate::cypher::ast::Expression::Literal(value) => scalar_literal_column(value),
+        crate::cypher::ast::Expression::Parameter(name) => format!("${name}"),
+    }
+}
+
+fn scalar_literal_column(value: &crate::value::Value) -> String {
+    match value {
+        crate::value::Value::Null => "null".to_string(),
+        crate::value::Value::Boolean(value) => value.to_string(),
+        crate::value::Value::Integer(value) => value.to_string(),
+        crate::value::Value::Float(value) => value.to_string(),
+        crate::value::Value::String(value) => format!("'{value}'"),
+        crate::value::Value::List(_)
+        | crate::value::Value::Map(_)
+        | crate::value::Value::Node(_)
+        | crate::value::Value::Relationship(_) => format!("{value:?}"),
     }
 }
 
@@ -401,6 +420,35 @@ mod tests {
 
         assert_eq!(star.returns.len(), 1);
         assert_eq!(variable.returns.len(), 1);
+    }
+
+    #[test]
+    fn accepts_return_scalar_expressions() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name, 1 AS one, $tag AS tag")
+            .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.returns.len(), 3);
+    }
+
+    #[test]
+    fn rejects_order_by_scalar_expression() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name, 1 AS one ORDER BY 1")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY scalar expression");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
+    fn rejects_mixed_scalar_and_count_returns() {
+        let query = parse_query("MATCH (n:Person) RETURN count(n), 1").expect("parse query");
+
+        let error = plan(query).expect_err("mixed aggregate return");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
     }
 
     #[test]
