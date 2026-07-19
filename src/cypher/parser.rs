@@ -4,8 +4,8 @@ use pest_derive::Parser;
 
 use crate::cypher::ast::{
     ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
-    Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnItem,
-    ReturnProjection, RowCount, StringOperator,
+    Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern,
+    ReturnExpression, ReturnItem, ReturnProjection, RowCount, StringOperator,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -696,22 +696,16 @@ fn build_literal(literal: Pair<'_, Rule>) -> Result<Value> {
 }
 
 fn build_return_item(return_item: Pair<'_, Rule>) -> Result<ReturnItem> {
-    let mut variable = None;
-    let mut property = None;
+    let mut expression = None;
     let mut alias = None;
     let mut saw_as = false;
 
     for pair in return_item.into_inner() {
         match pair.as_rule() {
-            Rule::identifier if variable.is_none() => {
-                variable = Some(pair.as_str().to_string());
-            }
+            Rule::return_expression => expression = Some(build_return_expression(pair)?),
             Rule::identifier if saw_as => {
                 alias = Some(pair.as_str().to_string());
                 saw_as = false;
-            }
-            Rule::identifier => {
-                property = Some(pair.as_str().to_string());
             }
             Rule::kw_as => {
                 saw_as = true;
@@ -725,11 +719,60 @@ fn build_return_item(return_item: Pair<'_, Rule>) -> Result<ReturnItem> {
     }
 
     Ok(ReturnItem {
-        variable: variable
-            .ok_or_else(|| Error::Parse("return item is missing a variable".to_string()))?,
-        property,
+        expression: expression
+            .ok_or_else(|| Error::Parse("return item is missing an expression".to_string()))?,
         alias,
     })
+}
+
+fn build_return_expression(return_expression: Pair<'_, Rule>) -> Result<ReturnExpression> {
+    let expression = return_expression
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("return expression is empty".to_string()))?;
+
+    match expression.as_rule() {
+        Rule::variable_return => {
+            let variable = expression
+                .into_inner()
+                .next()
+                .ok_or_else(|| Error::Parse("variable return is missing a name".to_string()))?;
+            Ok(ReturnExpression::Variable(variable.as_str().to_string()))
+        }
+        Rule::property_return => {
+            let mut parts = expression.into_inner();
+            let variable = parts
+                .next()
+                .ok_or_else(|| Error::Parse("property return is missing variable".to_string()))?
+                .as_str()
+                .to_string();
+            let key = parts
+                .next()
+                .ok_or_else(|| Error::Parse("property return is missing key".to_string()))?
+                .as_str()
+                .to_string();
+            Ok(ReturnExpression::Property { variable, key })
+        }
+        Rule::count_expression => build_count_expression(expression),
+        rule => Err(Error::Parse(format!(
+            "unexpected rule while parsing return expression: {rule:?}"
+        ))),
+    }
+}
+
+fn build_count_expression(count_expression: Pair<'_, Rule>) -> Result<ReturnExpression> {
+    let argument = count_expression
+        .into_inner()
+        .find(|pair| matches!(pair.as_rule(), Rule::star_return | Rule::identifier))
+        .ok_or_else(|| Error::Parse("count expression is missing an argument".to_string()))?;
+
+    match argument.as_rule() {
+        Rule::star_return => Ok(ReturnExpression::CountStar),
+        Rule::identifier => Ok(ReturnExpression::CountVariable(
+            argument.as_str().to_string(),
+        )),
+        rule => Err(Error::Parse(format!("unexpected count argument: {rule:?}"))),
+    }
 }
 
 fn unescape_string(raw: &str) -> Result<String> {
@@ -860,7 +903,8 @@ fn flush_non_write_token(token: &mut String) {
 mod tests {
     use crate::cypher::ast::{
         Direction, Expression, NodePattern, Operand, OrderDirection, Predicate, PropertyPredicate,
-        Query, RelationshipPattern, ReturnItem, ReturnProjection, RowCount, StringOperator,
+        Query, RelationshipPattern, ReturnExpression, ReturnItem, ReturnProjection, RowCount,
+        StringOperator,
     };
     use crate::error::Error;
     use crate::value::Value;
@@ -871,6 +915,20 @@ mod tests {
         match &query.returns {
             ReturnProjection::Items(items) => items,
             ReturnProjection::Star => panic!("expected explicit return items"),
+        }
+    }
+
+    fn variable_expression(item: &ReturnItem) -> &str {
+        match &item.expression {
+            ReturnExpression::Variable(variable) => variable,
+            expression => panic!("expected variable return expression, got {expression:?}"),
+        }
+    }
+
+    fn property_expression(item: &ReturnItem) -> (&str, &str) {
+        match &item.expression {
+            ReturnExpression::Property { variable, key } => (variable, key),
+            expression => panic!("expected property return expression, got {expression:?}"),
         }
     }
 
@@ -899,8 +957,10 @@ mod tests {
         assert_eq!(
             return_items(&query),
             vec![ReturnItem {
-                variable: "person".to_string(),
-                property: Some("name".to_string()),
+                expression: ReturnExpression::Property {
+                    variable: "person".to_string(),
+                    key: "name".to_string(),
+                },
                 alias: None,
             }]
             .as_slice()
@@ -950,18 +1010,18 @@ mod tests {
             return_items(&query),
             vec![
                 ReturnItem {
-                    variable: "a".to_string(),
-                    property: None,
+                    expression: ReturnExpression::Variable("a".to_string()),
                     alias: None,
                 },
                 ReturnItem {
-                    variable: "b".to_string(),
-                    property: Some("name".to_string()),
+                    expression: ReturnExpression::Property {
+                        variable: "b".to_string(),
+                        key: "name".to_string(),
+                    },
                     alias: None,
                 },
                 ReturnItem {
-                    variable: "c".to_string(),
-                    property: None,
+                    expression: ReturnExpression::Variable("c".to_string()),
                     alias: None,
                 },
             ]
@@ -1184,8 +1244,7 @@ mod tests {
             parse_query("MATCH (n:Person) RETURN n.name ORDER BY n.name").expect("parse query");
 
         assert_eq!(query.order_by.len(), 1);
-        assert_eq!(query.order_by[0].item.variable, "n");
-        assert_eq!(query.order_by[0].item.property.as_deref(), Some("name"));
+        assert_eq!(property_expression(&query.order_by[0].item), ("n", "name"));
         assert_eq!(query.order_by[0].direction, OrderDirection::Ascending);
     }
 
@@ -1196,9 +1255,9 @@ mod tests {
                 .expect("parse query");
 
         assert_eq!(query.order_by.len(), 2);
-        assert_eq!(query.order_by[0].item.property.as_deref(), Some("age"));
+        assert_eq!(property_expression(&query.order_by[0].item), ("n", "age"));
         assert_eq!(query.order_by[0].direction, OrderDirection::Descending);
-        assert_eq!(query.order_by[1].item.property.as_deref(), Some("name"));
+        assert_eq!(property_expression(&query.order_by[1].item), ("n", "name"));
         assert_eq!(query.order_by[1].direction, OrderDirection::Ascending);
     }
 
@@ -1207,11 +1266,9 @@ mod tests {
         let query = parse_query("MATCH (n) RETURN n.name AS name, n AS node").expect("parse query");
         let returns = return_items(&query);
 
-        assert_eq!(returns[0].variable, "n");
-        assert_eq!(returns[0].property.as_deref(), Some("name"));
+        assert_eq!(property_expression(&returns[0]), ("n", "name"));
         assert_eq!(returns[0].alias.as_deref(), Some("name"));
-        assert_eq!(returns[1].variable, "n");
-        assert_eq!(returns[1].property, None);
+        assert_eq!(variable_expression(&returns[1]), "n");
         assert_eq!(returns[1].alias.as_deref(), Some("node"));
     }
 
@@ -1227,8 +1284,7 @@ mod tests {
         let query = parse_query("MATCH (n) RETURN DISTINCT n.name").expect("parse query");
 
         assert!(query.distinct);
-        assert_eq!(return_items(&query)[0].variable, "n");
-        assert_eq!(return_items(&query)[0].property.as_deref(), Some("name"));
+        assert_eq!(property_expression(&return_items(&query)[0]), ("n", "name"));
     }
 
     #[test]
@@ -1267,6 +1323,41 @@ mod tests {
             error,
             Error::Parse(_) | Error::UnsupportedQueryFeature(_)
         ));
+    }
+
+    #[test]
+    fn parses_return_count_star() {
+        let query = parse_query("MATCH (n) RETURN count(*)").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(returns[0].expression, ReturnExpression::CountStar);
+        assert_eq!(returns[0].alias, None);
+    }
+
+    #[test]
+    fn parses_return_count_variable_with_alias_case_insensitively() {
+        let query = parse_query("MATCH (n) RETURN CoUnT(n) AS total").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::CountVariable("n".to_string())
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("total"));
+    }
+
+    #[test]
+    fn rejects_unsupported_count_forms() {
+        for query in [
+            "MATCH (n) RETURN count(DISTINCT n)",
+            "MATCH (n) RETURN count(n.name)",
+        ] {
+            let error = parse_query(query).expect_err("unsupported count form");
+            assert!(matches!(
+                error,
+                Error::Parse(_) | Error::UnsupportedQueryFeature(_)
+            ));
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::api::{Params, QueryResult, Record};
 use crate::cypher::ast::{
     ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
-    Pattern, Predicate, PropertyPredicate, RelationshipPattern, ReturnItem, RowCount,
-    StringOperator,
+    Pattern, Predicate, PropertyPredicate, RelationshipPattern, ReturnExpression, ReturnItem,
+    RowCount, StringOperator,
 };
 use crate::cypher::planner::Plan;
 use crate::error::{Error, Result};
@@ -643,36 +643,57 @@ fn project_row(storage: &Storage, row: &Row, returns: &[ReturnItem]) -> Result<R
 }
 
 fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value> {
-    let binding = row.get(&item.variable).ok_or_else(|| {
-        Error::Execution(format!(
-            "RETURN variable `{}` is not bound in the current row",
-            item.variable
-        ))
-    })?;
+    match &item.expression {
+        ReturnExpression::Variable(variable) => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            binding_entity_value(storage, binding)
+        }
+        ReturnExpression::Property { variable, key } => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            binding_property_value(storage, binding, key)
+        }
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => {
+            Err(Error::UnsupportedQueryFeature(
+                "RETURN count is planned but not executed yet".to_string(),
+            ))
+        }
+    }
+}
 
+fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    match binding {
+        Binding::Node(node_id) => Ok(node_value(storage_node(storage, *node_id)?)),
+        Binding::Relationship(relationship_id) => {
+            relationship_value(storage, storage_relationship(storage, *relationship_id)?)
+        }
+    }
+}
+
+fn binding_property_value(storage: &Storage, binding: &Binding, property: &str) -> Result<Value> {
     match binding {
         Binding::Node(node_id) => {
             let node = storage_node(storage, *node_id)?;
-            Ok(item.property.as_ref().map_or_else(
-                || node_value(node),
-                |property| {
-                    node.properties
-                        .get(property)
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                },
-            ))
+            Ok(node
+                .properties
+                .get(property)
+                .cloned()
+                .unwrap_or(Value::Null))
         }
         Binding::Relationship(relationship_id) => {
             let relationship = storage_relationship(storage, *relationship_id)?;
-            match &item.property {
-                Some(property) => Ok(relationship
-                    .properties
-                    .get(property)
-                    .cloned()
-                    .unwrap_or(Value::Null)),
-                None => relationship_value(storage, relationship),
-            }
+            Ok(relationship
+                .properties
+                .get(property)
+                .cloned()
+                .unwrap_or(Value::Null))
         }
     }
 }
@@ -684,10 +705,16 @@ fn return_column(item: &ReturnItem) -> String {
 }
 
 fn expression_column(item: &ReturnItem) -> String {
-    item.property.as_ref().map_or_else(
-        || item.variable.clone(),
-        |property| format!("{}.{}", item.variable, property),
-    )
+    return_expression_column(&item.expression)
+}
+
+fn return_expression_column(expression: &ReturnExpression) -> String {
+    match expression {
+        ReturnExpression::Variable(variable) => variable.clone(),
+        ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
+        ReturnExpression::CountStar => "count(*)".to_string(),
+        ReturnExpression::CountVariable(variable) => format!("count({variable})"),
+    }
 }
 
 fn order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Result<usize> {
@@ -695,8 +722,7 @@ fn order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Result<usize
         .iter()
         .position(|return_item| {
             return_expression_matches(return_item, item)
-                || item.property.is_none()
-                    && return_item.alias.as_deref() == Some(item.variable.as_str())
+                || matches!(&item.expression, ReturnExpression::Variable(variable) if return_item.alias.as_deref() == Some(variable.as_str()))
         })
         .ok_or_else(|| {
             Error::Execution(format!(
@@ -707,7 +733,7 @@ fn order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Result<usize
 }
 
 fn return_expression_matches(left: &ReturnItem, right: &ReturnItem) -> bool {
-    left.variable == right.variable && left.property == right.property
+    left.expression == right.expression
 }
 
 fn node_value(node: &Node) -> Value {

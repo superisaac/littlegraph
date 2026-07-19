@@ -108,9 +108,16 @@ pub enum StringOperator {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReturnItem {
-    pub variable: String,
-    pub property: Option<String>,
+    pub expression: ReturnExpression,
     pub alias: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReturnExpression {
+    Variable(String),
+    Property { variable: String, key: String },
+    CountStar,
+    CountVariable(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

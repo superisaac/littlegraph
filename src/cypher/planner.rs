@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::cypher::ast::{
-    Operand, OrderItem, Pattern, Predicate, Query, ReturnItem, ReturnProjection, RowCount,
+    Operand, OrderItem, Pattern, Predicate, Query, ReturnExpression, ReturnItem, ReturnProjection,
+    RowCount,
 };
 use crate::error::{Error, Result};
 
@@ -25,15 +26,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     let returns = expand_returns(&query.returns, &bound_variables);
 
     for return_item in &returns {
-        if !bound_variables
-            .iter()
-            .any(|variable| variable == &return_item.variable)
-        {
-            return Err(Error::Validation(format!(
-                "RETURN variable `{}` is not bound by the MATCH pattern",
-                return_item.variable
-            )));
-        }
+        validate_return_item(return_item, &bound_variables)?;
     }
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
@@ -60,11 +53,33 @@ fn expand_returns(returns: &ReturnProjection, bound_variables: &[String]) -> Vec
             .iter()
             .cloned()
             .map(|variable| ReturnItem {
-                variable,
-                property: None,
+                expression: ReturnExpression::Variable(variable),
                 alias: None,
             })
             .collect(),
+    }
+}
+
+fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result<()> {
+    match &item.expression {
+        ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
+            validate_return_variable(variable, bound_variables)
+        }
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => {
+            Err(Error::UnsupportedQueryFeature(
+                "RETURN count is parsed but not planned yet".to_string(),
+            ))
+        }
+    }
+}
+
+fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Result<()> {
+    if bound_variables.iter().any(|bound| bound == variable) {
+        Ok(())
+    } else {
+        Err(Error::Validation(format!(
+            "RETURN variable `{variable}` is not bound by the MATCH pattern"
+        )))
     }
 }
 
@@ -76,15 +91,8 @@ fn validate_order_by(
     for order_item in order_by {
         let matches_alias = order_by_matches_alias(&order_item.item, returns);
 
-        if !matches_alias
-            && !bound_variables
-                .iter()
-                .any(|variable| variable == &order_item.item.variable)
-        {
-            return Err(Error::Validation(format!(
-                "ORDER BY variable `{}` is not bound by the MATCH pattern",
-                order_item.item.variable
-            )));
+        if !matches_alias {
+            validate_order_expression(&order_item.item.expression, bound_variables)?;
         }
 
         if !matches_alias
@@ -103,17 +111,37 @@ fn validate_order_by(
 }
 
 fn return_expression_matches(left: &ReturnItem, right: &ReturnItem) -> bool {
-    left.variable == right.variable && left.property == right.property
+    left.expression == right.expression
 }
 
 fn order_by_matches_alias(order_item: &ReturnItem, returns: &[ReturnItem]) -> bool {
-    if order_item.property.is_some() {
+    let ReturnExpression::Variable(alias) = &order_item.expression else {
         return false;
-    }
+    };
 
     returns
         .iter()
-        .any(|return_item| return_item.alias.as_deref() == Some(order_item.variable.as_str()))
+        .any(|return_item| return_item.alias.as_deref() == Some(alias.as_str()))
+}
+
+fn validate_order_expression(
+    expression: &ReturnExpression,
+    bound_variables: &[String],
+) -> Result<()> {
+    match expression {
+        ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
+            if bound_variables.iter().any(|bound| bound == variable) {
+                Ok(())
+            } else {
+                Err(Error::Validation(format!(
+                    "ORDER BY variable `{variable}` is not bound by the MATCH pattern"
+                )))
+            }
+        }
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Validation(
+            "ORDER BY aggregate expressions are not supported".to_string(),
+        )),
+    }
 }
 
 fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
@@ -137,15 +165,18 @@ fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
 }
 
 fn return_column(item: &ReturnItem) -> String {
-    item.alias.as_ref().map_or_else(
-        || {
-            item.property.as_ref().map_or_else(
-                || item.variable.clone(),
-                |property| format!("{}.{}", item.variable, property),
-            )
-        },
-        Clone::clone,
-    )
+    item.alias
+        .as_ref()
+        .map_or_else(|| return_expression_column(&item.expression), Clone::clone)
+}
+
+fn return_expression_column(expression: &ReturnExpression) -> String {
+    match expression {
+        ReturnExpression::Variable(variable) => variable.clone(),
+        ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
+        ReturnExpression::CountStar => "count(*)".to_string(),
+        ReturnExpression::CountVariable(variable) => format!("count({variable})"),
+    }
 }
 
 fn validate_predicate_variables(
@@ -265,11 +296,25 @@ fn bind_variable(
 
 #[cfg(test)]
 mod tests {
-    use crate::cypher::ast::{Predicate, RowCount};
+    use crate::cypher::ast::{Predicate, ReturnExpression, ReturnItem, RowCount};
     use crate::cypher::parser::parse_query;
     use crate::error::Error;
 
     use super::plan;
+
+    fn variable_expression(item: &ReturnItem) -> &str {
+        match &item.expression {
+            ReturnExpression::Variable(variable) => variable,
+            expression => panic!("expected variable return expression, got {expression:?}"),
+        }
+    }
+
+    fn property_expression(item: &ReturnItem) -> (&str, &str) {
+        match &item.expression {
+            ReturnExpression::Property { variable, key } => (variable, key),
+            expression => panic!("expected property return expression, got {expression:?}"),
+        }
+    }
 
     #[test]
     fn rejects_return_variable_not_bound_by_pattern() {
@@ -288,10 +333,9 @@ mod tests {
         let plan = plan(query).expect("plan query");
 
         assert_eq!(plan.bound_variables, vec!["a", "r", "b"]);
-        assert_eq!(plan.returns[0].variable, "a");
-        assert_eq!(plan.returns[1].variable, "r");
-        assert_eq!(plan.returns[2].variable, "b");
-        assert_eq!(plan.returns[2].property.as_deref(), Some("name"));
+        assert_eq!(variable_expression(&plan.returns[0]), "a");
+        assert_eq!(variable_expression(&plan.returns[1]), "r");
+        assert_eq!(property_expression(&plan.returns[2]), ("b", "name"));
     }
 
     #[test]
@@ -303,14 +347,14 @@ mod tests {
         assert_eq!(
             plan.returns
                 .iter()
-                .map(|item| item.variable.as_str())
+                .map(variable_expression)
                 .collect::<Vec<_>>(),
             vec!["a", "r", "b"]
         );
-        assert!(plan
-            .returns
-            .iter()
-            .all(|item| item.property.is_none() && item.alias.is_none()));
+        assert!(plan.returns.iter().all(|item| matches!(
+            item.expression,
+            ReturnExpression::Variable(_)
+        ) && item.alias.is_none()));
     }
 
     #[test]
