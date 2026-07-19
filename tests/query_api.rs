@@ -79,6 +79,30 @@ fn unbound_return_variable_is_validation_error() {
     assert!(matches!(error, Error::Validation(message) if message.contains("other")));
 }
 
+#[test]
+fn query_rejects_unsupported_read_features() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph();
+
+    for query in [
+        "MATCH (n:Person) WHERE n.name = 'Alice' RETURN n",
+        "MATCH (n:Person) RETURN n.name ORDER BY n.name",
+        "MATCH (n:Person) RETURN n LIMIT 1",
+        "OPTIONAL MATCH (n:Person) RETURN n",
+        "MATCH (a)-[r*]->(b) RETURN a, b",
+        "MATCH (a)-[*]->(b) RETURN a, b",
+    ] {
+        let error = graph
+            .query(query, Params::new())
+            .expect_err("unsupported read feature should be rejected");
+
+        assert!(
+            matches!(error, Error::Parse(_) | Error::UnsupportedQueryFeature(_)),
+            "expected Parse or UnsupportedQueryFeature for {query}, got {error:?}"
+        );
+    }
+}
+
 struct Fixture {
     _dir: TempDir,
     nodes_path: std::path::PathBuf,
