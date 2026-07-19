@@ -14,6 +14,12 @@ pub struct Plan {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
+    if !query.order_by.is_empty() || query.limit.is_some() {
+        return Err(Error::UnsupportedQueryFeature(
+            "ORDER BY and LIMIT clauses are parsed but not planned yet".to_string(),
+        ));
+    }
+
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
     for return_item in &query.returns {

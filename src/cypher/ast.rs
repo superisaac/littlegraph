@@ -5,6 +5,8 @@ pub struct Query {
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
+    pub order_by: Vec<OrderItem>,
+    pub limit: Option<Limit>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,4 +92,22 @@ pub enum ComparisonOperator {
 pub struct ReturnItem {
     pub variable: String,
     pub property: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderItem {
+    pub item: ReturnItem,
+    pub direction: OrderDirection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Literal(i64),
+    Parameter(String),
 }

@@ -3,8 +3,9 @@ use pest::Parser;
 use pest_derive::Parser;
 
 use crate::cypher::ast::{
-    ComparisonOperator, Direction, Expression, NodePattern, Operand, Pattern, PatternChain,
-    Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnItem,
+    ComparisonOperator, Direction, Expression, Limit, NodePattern, Operand, OrderDirection,
+    OrderItem, Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern,
+    ReturnItem,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -32,6 +33,8 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     let mut pattern = None;
     let mut predicate = None;
     let mut returns = Vec::new();
+    let mut order_by = Vec::new();
+    let mut limit = None;
 
     for pair in query.into_inner() {
         match pair.as_rule() {
@@ -58,6 +61,8 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
                     .map(build_return_item)
                     .collect::<Result<Vec<_>>>()?;
             }
+            Rule::order_clause => order_by = build_order_clause(pair)?,
+            Rule::limit_clause => limit = Some(build_limit_clause(pair)?),
             Rule::EOI => {}
             rule => {
                 return Err(Error::Parse(format!(
@@ -71,6 +76,8 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
         pattern: pattern.ok_or_else(|| Error::Parse("query is missing MATCH".to_string()))?,
         predicate,
         returns,
+        order_by,
+        limit,
     })
 }
 
@@ -433,6 +440,83 @@ fn build_operand(pair: Pair<'_, Rule>) -> Result<Operand> {
     }
 }
 
+fn build_order_clause(order_clause: Pair<'_, Rule>) -> Result<Vec<OrderItem>> {
+    order_clause
+        .into_inner()
+        .filter(|pair| pair.as_rule() == Rule::order_item)
+        .map(build_order_item)
+        .collect()
+}
+
+fn build_order_item(order_item: Pair<'_, Rule>) -> Result<OrderItem> {
+    let mut item = None;
+    let mut direction = OrderDirection::Ascending;
+
+    for pair in order_item.into_inner() {
+        match pair.as_rule() {
+            Rule::return_item => item = Some(build_return_item(pair)?),
+            Rule::order_direction => direction = build_order_direction(pair)?,
+            rule => {
+                return Err(Error::Parse(format!(
+                    "unexpected rule while parsing ORDER BY item: {rule:?}"
+                )))
+            }
+        }
+    }
+
+    Ok(OrderItem {
+        item: item
+            .ok_or_else(|| Error::Parse("ORDER BY item is missing expression".to_string()))?,
+        direction,
+    })
+}
+
+fn build_order_direction(order_direction: Pair<'_, Rule>) -> Result<OrderDirection> {
+    let direction = order_direction
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("ORDER BY direction is empty".to_string()))?;
+
+    match direction.as_rule() {
+        Rule::kw_asc => Ok(OrderDirection::Ascending),
+        Rule::kw_desc => Ok(OrderDirection::Descending),
+        rule => Err(Error::Parse(format!(
+            "unexpected ORDER BY direction: {rule:?}"
+        ))),
+    }
+}
+
+fn build_limit_clause(limit_clause: Pair<'_, Rule>) -> Result<Limit> {
+    let value = limit_clause
+        .into_inner()
+        .find(|pair| pair.as_rule() == Rule::limit_value)
+        .ok_or_else(|| Error::Parse("LIMIT clause is missing a value".to_string()))?;
+    build_limit(value)
+}
+
+fn build_limit(limit_value: Pair<'_, Rule>) -> Result<Limit> {
+    let inner = limit_value
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("LIMIT value is empty".to_string()))?;
+
+    match inner.as_rule() {
+        Rule::integer => inner
+            .as_str()
+            .parse::<i64>()
+            .map(Limit::Literal)
+            .map_err(|error| Error::Parse(format!("invalid LIMIT integer: {error}"))),
+        Rule::parameter => {
+            let parameter = inner
+                .into_inner()
+                .next()
+                .ok_or_else(|| Error::Parse("LIMIT parameter is missing a name".to_string()))?;
+            Ok(Limit::Parameter(parameter.as_str().to_string()))
+        }
+        rule => Err(Error::Parse(format!("unexpected LIMIT value: {rule:?}"))),
+    }
+}
+
 fn build_literal(literal: Pair<'_, Rule>) -> Result<Value> {
     let inner = literal
         .into_inner()
@@ -598,8 +682,8 @@ fn flush_non_write_token(token: &mut String) {
 #[cfg(test)]
 mod tests {
     use crate::cypher::ast::{
-        Direction, Expression, NodePattern, Predicate, PropertyPredicate, RelationshipPattern,
-        ReturnItem,
+        Direction, Expression, Limit, NodePattern, OrderDirection, Predicate, PropertyPredicate,
+        RelationshipPattern, ReturnItem,
     };
     use crate::error::Error;
     use crate::value::Value;
@@ -815,6 +899,50 @@ mod tests {
             error,
             Error::UnsupportedQueryFeature(message) if message.contains("bare")
         ));
+    }
+
+    #[test]
+    fn parses_order_by_single_property_default_ascending() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name ORDER BY n.name").expect("parse query");
+
+        assert_eq!(query.order_by.len(), 1);
+        assert_eq!(query.order_by[0].item.variable, "n");
+        assert_eq!(query.order_by[0].item.property.as_deref(), Some("name"));
+        assert_eq!(query.order_by[0].direction, OrderDirection::Ascending);
+    }
+
+    #[test]
+    fn parses_order_by_multiple_items_with_directions() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name, n.age ORDER BY n.age DESC, n.name ASC")
+                .expect("parse query");
+
+        assert_eq!(query.order_by.len(), 2);
+        assert_eq!(query.order_by[0].item.property.as_deref(), Some("age"));
+        assert_eq!(query.order_by[0].direction, OrderDirection::Descending);
+        assert_eq!(query.order_by[1].item.property.as_deref(), Some("name"));
+        assert_eq!(query.order_by[1].direction, OrderDirection::Ascending);
+    }
+
+    #[test]
+    fn parses_literal_and_parameter_limits() {
+        let literal = parse_query("MATCH (n) RETURN n LIMIT 10").expect("parse literal limit");
+        assert_eq!(literal.limit, Some(Limit::Literal(10)));
+
+        let parameter =
+            parse_query("MATCH (n) RETURN n LIMIT $limit").expect("parse parameter limit");
+        assert_eq!(parameter.limit, Some(Limit::Parameter("limit".to_string())));
+    }
+
+    #[test]
+    fn parses_order_by_before_limit() {
+        let query = parse_query("MATCH (n) RETURN n.name ORDER BY n.name DESC LIMIT $limit")
+            .expect("parse query");
+
+        assert_eq!(query.order_by.len(), 1);
+        assert_eq!(query.order_by[0].direction, OrderDirection::Descending);
+        assert_eq!(query.limit, Some(Limit::Parameter("limit".to_string())));
     }
 
     #[test]
