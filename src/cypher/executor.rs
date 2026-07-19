@@ -679,6 +679,7 @@ fn single_count_return(returns: &[ReturnItem]) -> Option<&ReturnItem> {
         ReturnExpression::CountStar
             | ReturnExpression::CountVariable(_)
             | ReturnExpression::CountDistinctVariable(_)
+            | ReturnExpression::CountProperty { .. }
     )
     .then_some(item)
 }
@@ -694,6 +695,11 @@ fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
             .filter_map(|row| row.get(variable).copied())
             .collect::<BTreeSet<_>>()
             .len(),
+        ReturnExpression::CountProperty { .. } => {
+            return Err(Error::UnsupportedQueryFeature(
+                "RETURN count(variable.property) is planned but not executed yet".to_string(),
+            ))
+        }
         ReturnExpression::Variable(_)
         | ReturnExpression::Property { .. }
         | ReturnExpression::Scalar(_)
@@ -776,7 +782,8 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
         }
         ReturnExpression::CountStar
         | ReturnExpression::CountVariable(_)
-        | ReturnExpression::CountDistinctVariable(_) => Err(Error::Execution(
+        | ReturnExpression::CountDistinctVariable(_)
+        | ReturnExpression::CountProperty { .. } => Err(Error::Execution(
             "count return item cannot be projected per row".to_string(),
         )),
     }
@@ -898,6 +905,7 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
         ReturnExpression::CountStar => "count(*)".to_string(),
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
         ReturnExpression::CountDistinctVariable(variable) => format!("count(DISTINCT {variable})"),
+        ReturnExpression::CountProperty { variable, key } => format!("count({variable}.{key})"),
     }
 }
 

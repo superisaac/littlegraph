@@ -818,7 +818,10 @@ fn build_count_expression(count_expression: Pair<'_, Rule>) -> Result<ReturnExpr
         .find(|pair| {
             matches!(
                 pair.as_rule(),
-                Rule::count_distinct_variable | Rule::star_return | Rule::identifier
+                Rule::count_distinct_variable
+                    | Rule::property_return
+                    | Rule::star_return
+                    | Rule::identifier
             )
         })
         .ok_or_else(|| Error::Parse("count expression is missing an argument".to_string()))?;
@@ -834,6 +837,20 @@ fn build_count_expression(count_expression: Pair<'_, Rule>) -> Result<ReturnExpr
             Ok(ReturnExpression::CountDistinctVariable(
                 variable.as_str().to_string(),
             ))
+        }
+        Rule::property_return => {
+            let mut parts = argument.into_inner();
+            let variable = parts
+                .next()
+                .ok_or_else(|| Error::Parse("count property is missing a variable".to_string()))?
+                .as_str()
+                .to_string();
+            let key = parts
+                .next()
+                .ok_or_else(|| Error::Parse("count property is missing a key".to_string()))?
+                .as_str()
+                .to_string();
+            Ok(ReturnExpression::CountProperty { variable, key })
         }
         Rule::star_return => Ok(ReturnExpression::CountStar),
         Rule::identifier => Ok(ReturnExpression::CountVariable(
@@ -1428,6 +1445,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_return_count_property_with_alias_case_insensitively() {
+        let query = parse_query("MATCH (n) RETURN CoUnT(n.name) AS total").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::CountProperty {
+                variable: "n".to_string(),
+                key: "name".to_string(),
+            }
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("total"));
+    }
+
+    #[test]
     fn parses_return_scalar_literals() {
         let query = parse_query("MATCH (n) RETURN 1 AS one, true AS ok, null AS none")
             .expect("parse query");
@@ -1537,7 +1569,6 @@ mod tests {
     fn rejects_unsupported_count_forms() {
         for query in [
             "MATCH (n) RETURN count(DISTINCT *)",
-            "MATCH (n) RETURN count(n.name)",
             "MATCH (n) RETURN count(DISTINCT n.name)",
         ] {
             let error = parse_query(query).expect_err("unsupported count form");

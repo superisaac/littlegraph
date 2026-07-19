@@ -125,6 +125,7 @@ pub enum ReturnExpression {
     CountStar,
     CountVariable(String),
     CountDistinctVariable(String),
+    CountProperty { variable: String, key: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -66,7 +66,7 @@ escaped_char = { "\\" ~ ANY }
 
 return_item = { return_expression ~ (kw_as ~ identifier)? }
 return_expression = { count_expression | graph_function_return | property_return | scalar_return | variable_return }
-count_expression = { kw_count ~ "(" ~ (count_distinct_variable | star_return | identifier) ~ ")" }
+count_expression = { kw_count ~ "(" ~ (count_distinct_variable | property_return | star_return | identifier) ~ ")" }
 count_distinct_variable = { kw_distinct ~ identifier }
 graph_function_return = { graph_function_name ~ "(" ~ identifier ~ ")" }
 graph_function_name = { kw_labels | kw_type | kw_properties | kw_keys | kw_element_id }
