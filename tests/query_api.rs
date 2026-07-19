@@ -138,6 +138,114 @@ fn query_filters_relationships_with_where_null_check() {
 }
 
 #[test]
+fn query_filters_with_where_in_literal_list() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.name IN ['Alice', 'Carol'] RETURN n.name ORDER BY n.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Alice".to_string()),
+            Value::String("Carol".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_filters_with_where_in_parameter_list() {
+    let fixture = Fixture::new();
+    let params = Params::from([(
+        "ages".to_string(),
+        Value::List(vec![Value::Integer(17), Value::Integer(41)]),
+    )]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.age IN $ages RETURN n.name ORDER BY n.name",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Bob".to_string()),
+            Value::String("Carol".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_rejects_where_in_non_list_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("names".to_string(), Value::String("Alice".to_string()))]);
+
+    let error = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.name IN $names RETURN n.name",
+            params,
+        )
+        .expect_err("non-list IN parameter");
+
+    assert!(
+        matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
+    );
+}
+
+#[test]
+fn query_rejects_where_in_non_list_parameter_without_matching_rows() {
+    let fixture = Fixture::new();
+    let params = Params::from([("names".to_string(), Value::String("Alice".to_string()))]);
+
+    let error = fixture
+        .graph()
+        .query(
+            "MATCH (n:Missing) WHERE n.name IN $names RETURN n.name",
+            params,
+        )
+        .expect_err("non-list IN parameter");
+
+    assert!(
+        matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
+    );
+}
+
+#[test]
+fn query_rejects_where_in_non_list_parameter_when_boolean_short_circuits() {
+    let fixture = Fixture::new();
+    let params = Params::from([("names".to_string(), Value::String("Alice".to_string()))]);
+
+    let error = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE 1 = 1 OR n.name IN $names RETURN n.name",
+            params,
+        )
+        .expect_err("non-list IN parameter");
+
+    assert!(
+        matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
+    );
+}
+
+#[test]
 fn query_rejects_unsupported_where_bare_operand() {
     let fixture = Fixture::new();
 

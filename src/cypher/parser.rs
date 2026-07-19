@@ -1046,8 +1046,8 @@ mod tests {
 
     #[test]
     fn parses_not_grouped_where_in() {
-        let query = parse_query("MATCH (n) WHERE NOT (n.name IN ['Alice']) RETURN n")
-            .expect("parse query");
+        let query =
+            parse_query("MATCH (n) WHERE NOT (n.name IN ['Alice']) RETURN n").expect("parse query");
 
         assert!(matches!(query.predicate, Some(Predicate::Not(_))));
     }

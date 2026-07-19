@@ -150,7 +150,7 @@ fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> 
         }
         Predicate::In { item, list } => {
             validate_operand_parameter_refs(item, params)?;
-            validate_operand_parameter_refs(list, params)
+            validate_in_list_parameter_ref(list, params)
         }
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             validate_predicate_parameter_refs(left, params)?;
@@ -171,6 +171,22 @@ fn validate_operand_parameter_refs(operand: &Operand, params: &Params) -> Result
     }
 
     Ok(())
+}
+
+fn validate_in_list_parameter_ref(list: &Operand, params: &Params) -> Result<()> {
+    let Operand::Parameter(name) = list else {
+        return validate_operand_parameter_refs(list, params);
+    };
+
+    match params
+        .get(name)
+        .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?
+    {
+        Value::List(_) => Ok(()),
+        _ => Err(Error::Validation(format!(
+            "IN parameter `{name}` must be a list"
+        ))),
+    }
 }
 
 fn start_node_ids(storage: &Storage, pattern: &NodePattern) -> Vec<NodeId> {
@@ -292,9 +308,11 @@ fn evaluate_predicate(
             let right = evaluate_operand(storage, row, right, params)?;
             Ok(compare_values(&left, *operator, &right))
         }
-        Predicate::In { .. } => Err(Error::UnsupportedQueryFeature(
-            "WHERE IN predicates are parsed but not executed yet".to_string(),
-        )),
+        Predicate::In { item, list } => {
+            let item = evaluate_operand(storage, row, item, params)?;
+            let list_value = evaluate_operand(storage, row, list, params)?;
+            evaluate_in_predicate(list, &item, &list_value)
+        }
         Predicate::And(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
             && evaluate_predicate(storage, row, right, params)?),
         Predicate::Or(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
@@ -381,6 +399,22 @@ fn compare_values(left: &Value, operator: ComparisonOperator, right: &Value) -> 
             Some(Ordering::Greater | Ordering::Equal)
         ),
     }
+}
+
+fn evaluate_in_predicate(list_operand: &Operand, item: &Value, list: &Value) -> Result<bool> {
+    let Value::List(values) = list else {
+        let detail = match list_operand {
+            Operand::Parameter(name) => format!("IN parameter `{name}` must be a list"),
+            _ => "IN right-hand side must be a list".to_string(),
+        };
+        return Err(Error::Validation(detail));
+    };
+
+    Ok(values.iter().any(|value| values_equal_for_in(item, value)))
+}
+
+fn values_equal_for_in(left: &Value, right: &Value) -> bool {
+    left == right || numeric_ordering(left, right) == Some(Ordering::Equal)
 }
 
 fn numeric_or_scalar_ordering(left: &Value, right: &Value) -> Option<Ordering> {
@@ -855,6 +889,135 @@ mod tests {
         assert_eq!(
             result.rows[0].values,
             vec![Value::String("Alice".to_string())]
+        );
+    }
+
+    #[test]
+    fn where_in_filters_by_literal_lists() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) WHERE n.name IN ['Alice', 'Carol'] RETURN n.name ORDER BY n.name",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Alice".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn where_in_filters_by_parameter_list_and_numeric_equality() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan =
+            parse_and_plan("MATCH (n:Person) WHERE n.age IN $ages RETURN n.name ORDER BY n.name");
+        let params = Params::from([(
+            "ages".to_string(),
+            Value::List(vec![Value::Float(17.0), Value::Integer(30)]),
+        )]);
+
+        let result = execute(&storage, plan, &params).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Alice".to_string()),
+                Value::String("Bob".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn where_in_handles_null_and_not() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let null_plan = parse_and_plan(
+            "MATCH (n:Person) WHERE n.deleted IN [null] RETURN n.name ORDER BY n.name",
+        );
+        let not_plan = parse_and_plan(
+            "MATCH (n:Person) WHERE NOT (n.name IN ['Alice']) RETURN n.name ORDER BY n.name",
+        );
+
+        let null_result = execute(&storage, null_plan, &Params::new()).expect("execute null IN");
+        let not_result = execute(&storage, not_plan, &Params::new()).expect("execute NOT IN");
+
+        assert_eq!(
+            null_result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Alice".to_string()),
+                Value::String("Bob".to_string()),
+            ]
+        );
+        assert_eq!(
+            not_result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn where_in_rejects_non_list_parameter() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE n.name IN $names RETURN n.name");
+        let params = Params::from([("names".to_string(), Value::String("Alice".to_string()))]);
+
+        let error = execute(&storage, plan, &params).expect_err("non-list IN parameter");
+
+        assert!(
+            matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
+        );
+    }
+
+    #[test]
+    fn where_in_rejects_non_list_parameter_without_matching_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Missing) WHERE n.name IN $names RETURN n.name");
+        let params = Params::from([("names".to_string(), Value::String("Alice".to_string()))]);
+
+        let error = execute(&storage, plan, &params).expect_err("non-list IN parameter");
+
+        assert!(
+            matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
+        );
+    }
+
+    #[test]
+    fn where_in_rejects_non_list_parameter_when_boolean_short_circuits() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE 1 = 1 OR n.name IN $names RETURN n.name");
+        let params = Params::from([("names".to_string(), Value::String("Alice".to_string()))]);
+
+        let error = execute(&storage, plan, &params).expect_err("non-list IN parameter");
+
+        assert!(
+            matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
         );
     }
 
