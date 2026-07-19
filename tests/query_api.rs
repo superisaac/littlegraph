@@ -1,0 +1,124 @@
+use std::fs;
+use std::path::Path;
+
+use neo4rs::{Error, Graph, Params, Record, Value};
+use tempfile::TempDir;
+
+#[test]
+fn query_matches_with_params_and_projects_properties() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph();
+    let params = Params::from([("name".to_string(), Value::String("Alice".to_string()))]);
+
+    let result = graph
+        .query(
+            "MATCH (a:Person {name: $name})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN b.name, r.since, b.missing",
+            params,
+        )
+        .expect("query should succeed");
+
+    assert_eq!(
+        result.columns,
+        vec![
+            "b.name".to_string(),
+            "r.since".to_string(),
+            "b.missing".to_string(),
+        ]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::String("Bob".to_string()),
+                Value::Integer(2020),
+                Value::Null,
+            ],
+        }]
+    );
+}
+
+#[test]
+fn write_statement_is_rejected_and_subsequent_read_still_works() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph();
+
+    let error = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) SET n.name = 'Eve' RETURN n",
+            Params::new(),
+        )
+        .expect_err("write statement should be rejected");
+
+    assert!(matches!(error, Error::UnsupportedWriteQuery(_)));
+
+    let result = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) RETURN n.name",
+            Params::new(),
+        )
+        .expect("read should still work");
+
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::String("Alice".to_string())],
+        }]
+    );
+}
+
+#[test]
+fn unbound_return_variable_is_validation_error() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph();
+
+    let error = graph
+        .query("MATCH (n:Person) RETURN other", Params::new())
+        .expect_err("unbound return variable should fail validation");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("other")));
+}
+
+struct Fixture {
+    _dir: TempDir,
+    nodes_path: std::path::PathBuf,
+    relationships_path: std::path::PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let nodes_path = dir.path().join("nodes.jsonl");
+        let relationships_path = dir.path().join("relationships.jsonl");
+
+        write(
+            &nodes_path,
+            [
+                r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice"}}"#,
+                r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob"}}"#,
+                r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol"}}"#,
+            ],
+        );
+        write(
+            &relationships_path,
+            [
+                r#"{"id":"knows-1","start":"alice","end":"bob","type":"KNOWS","properties":{"since":2020}}"#,
+                r#"{"id":"likes-1","start":"carol","end":"alice","type":"LIKES","properties":{"reason":"mentor"}}"#,
+            ],
+        );
+
+        Self {
+            _dir: dir,
+            nodes_path,
+            relationships_path,
+        }
+    }
+
+    fn graph(&self) -> Graph {
+        Graph::load(&self.nodes_path, &self.relationships_path).expect("load graph")
+    }
+}
+
+fn write(path: &Path, lines: impl IntoIterator<Item = &'static str>) {
+    fs::write(path, lines.into_iter().collect::<Vec<_>>().join("\n")).expect("write fixture");
+}

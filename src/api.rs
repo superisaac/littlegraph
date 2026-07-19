@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::cypher::executor::execute;
+use crate::cypher::parser::parse_query;
+use crate::cypher::planner::plan;
 use crate::error::Result;
 use crate::storage::Storage;
 use crate::value::Value;
@@ -32,11 +35,9 @@ impl Graph {
         Ok(Self { storage })
     }
 
-    pub fn query(&self, _query: &str, _params: Params) -> Result<QueryResult> {
-        let _storage = &self.storage;
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-        })
+    pub fn query(&self, query: &str, params: Params) -> Result<QueryResult> {
+        let query = parse_query(query)?;
+        let plan = plan(query)?;
+        execute(&self.storage, plan, &params)
     }
 }
