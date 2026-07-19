@@ -3,8 +3,8 @@ use pest::Parser;
 use pest_derive::Parser;
 
 use crate::cypher::ast::{
-    Direction, Expression, NodePattern, Pattern, PatternChain, PropertyPredicate, Query,
-    RelationshipPattern, ReturnItem,
+    ComparisonOperator, Direction, Expression, NodePattern, Operand, Pattern, PatternChain,
+    Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnItem,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -30,6 +30,7 @@ pub fn parse_query(input: &str) -> Result<Query> {
 
 fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     let mut pattern = None;
+    let mut predicate = None;
     let mut returns = Vec::new();
 
     for pair in query.into_inner() {
@@ -40,6 +41,15 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
                     .find(|pair| pair.as_rule() == Rule::pattern)
                     .ok_or_else(|| Error::Parse("MATCH clause is missing a pattern".to_string()))?;
                 pattern = Some(build_pattern(pattern_pair)?);
+            }
+            Rule::where_clause => {
+                let predicate_pair = pair
+                    .into_inner()
+                    .find(|pair| pair.as_rule() == Rule::predicate)
+                    .ok_or_else(|| {
+                        Error::Parse("WHERE clause is missing a predicate".to_string())
+                    })?;
+                predicate = Some(build_predicate(predicate_pair)?);
             }
             Rule::return_clause => {
                 returns = pair
@@ -59,6 +69,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
 
     Ok(Query {
         pattern: pattern.ok_or_else(|| Error::Parse("query is missing MATCH".to_string()))?,
+        predicate,
         returns,
     })
 }
@@ -222,6 +233,202 @@ fn build_expression(expression: Pair<'_, Rule>) -> Result<Expression> {
         Rule::literal => Ok(Expression::Literal(build_literal(inner)?)),
         rule => Err(Error::Parse(format!(
             "unexpected rule while parsing expression: {rule:?}"
+        ))),
+    }
+}
+
+fn build_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("predicate is empty".to_string()))?;
+    build_or_predicate(inner)
+}
+
+fn build_or_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut predicates = pair
+        .into_inner()
+        .filter(|pair| pair.as_rule() == Rule::and_predicate)
+        .map(build_and_predicate);
+    let mut predicate = predicates
+        .next()
+        .ok_or_else(|| Error::Parse("OR predicate is empty".to_string()))??;
+
+    for next in predicates {
+        predicate = Predicate::Or(Box::new(predicate), Box::new(next?));
+    }
+
+    Ok(predicate)
+}
+
+fn build_and_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut predicates = pair
+        .into_inner()
+        .filter(|pair| pair.as_rule() == Rule::not_predicate)
+        .map(build_not_predicate);
+    let mut predicate = predicates
+        .next()
+        .ok_or_else(|| Error::Parse("AND predicate is empty".to_string()))??;
+
+    for next in predicates {
+        predicate = Predicate::And(Box::new(predicate), Box::new(next?));
+    }
+
+    Ok(predicate)
+}
+
+fn build_not_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut negated = false;
+    let mut child = None;
+
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::kw_not => negated = true,
+            Rule::not_predicate | Rule::comparison_predicate => child = Some(inner),
+            rule => {
+                return Err(Error::Parse(format!(
+                    "unexpected rule while parsing NOT predicate: {rule:?}"
+                )))
+            }
+        }
+    }
+
+    let child = child.ok_or_else(|| Error::Parse("NOT predicate is empty".to_string()))?;
+    let predicate = match child.as_rule() {
+        Rule::not_predicate => build_not_predicate(child)?,
+        Rule::comparison_predicate => build_comparison_predicate(child)?,
+        rule => {
+            return Err(Error::Parse(format!(
+                "unexpected NOT predicate child rule: {rule:?}"
+            )))
+        }
+    };
+
+    Ok(if negated {
+        Predicate::Not(Box::new(predicate))
+    } else {
+        predicate
+    })
+}
+
+fn build_comparison_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("comparison predicate is empty".to_string()))?;
+
+    match inner.as_rule() {
+        Rule::grouped_predicate => {
+            let predicate = inner
+                .into_inner()
+                .find(|pair| pair.as_rule() == Rule::predicate)
+                .ok_or_else(|| Error::Parse("grouped predicate is empty".to_string()))?;
+            build_predicate(predicate)
+        }
+        Rule::null_predicate => build_null_predicate(inner),
+        Rule::comparison => build_comparison(inner),
+        Rule::bare_operand_predicate => Err(Error::UnsupportedQueryFeature(
+            "bare WHERE operands are not supported".to_string(),
+        )),
+        rule => Err(Error::Parse(format!("unexpected predicate rule: {rule:?}"))),
+    }
+}
+
+fn build_null_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut operand = None;
+    let mut negated = false;
+
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::operand => operand = Some(build_operand(inner)?),
+            Rule::kw_not => negated = true,
+            _ => {}
+        }
+    }
+
+    let operand =
+        operand.ok_or_else(|| Error::Parse("null predicate is missing operand".to_string()))?;
+    Ok(if negated {
+        Predicate::IsNotNull(operand)
+    } else {
+        Predicate::IsNull(operand)
+    })
+}
+
+fn build_comparison(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut operands = Vec::new();
+    let mut operator = None;
+
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::operand => operands.push(build_operand(inner)?),
+            Rule::comparison_operator => operator = Some(build_comparison_operator(inner)?),
+            rule => {
+                return Err(Error::Parse(format!(
+                    "unexpected rule while parsing comparison: {rule:?}"
+                )))
+            }
+        }
+    }
+
+    if operands.len() != 2 {
+        return Err(Error::Parse("comparison requires two operands".to_string()));
+    }
+
+    Ok(Predicate::Comparison {
+        left: operands.remove(0),
+        operator: operator
+            .ok_or_else(|| Error::Parse("comparison is missing operator".to_string()))?,
+        right: operands.remove(0),
+    })
+}
+
+fn build_comparison_operator(pair: Pair<'_, Rule>) -> Result<ComparisonOperator> {
+    match pair.as_str() {
+        "=" => Ok(ComparisonOperator::Equal),
+        "<>" | "!=" => Ok(ComparisonOperator::NotEqual),
+        "<" => Ok(ComparisonOperator::LessThan),
+        "<=" => Ok(ComparisonOperator::LessThanOrEqual),
+        ">" => Ok(ComparisonOperator::GreaterThan),
+        ">=" => Ok(ComparisonOperator::GreaterThanOrEqual),
+        other => Err(Error::Parse(format!(
+            "unknown comparison operator `{other}`"
+        ))),
+    }
+}
+
+fn build_operand(pair: Pair<'_, Rule>) -> Result<Operand> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("operand is empty".to_string()))?;
+
+    match inner.as_rule() {
+        Rule::property_operand => {
+            let mut parts = inner.into_inner();
+            let variable = parts
+                .next()
+                .ok_or_else(|| Error::Parse("property operand is missing variable".to_string()))?
+                .as_str()
+                .to_string();
+            let key = parts
+                .next()
+                .ok_or_else(|| Error::Parse("property operand is missing key".to_string()))?
+                .as_str()
+                .to_string();
+            Ok(Operand::Property { variable, key })
+        }
+        Rule::parameter => {
+            let parameter = inner
+                .into_inner()
+                .next()
+                .ok_or_else(|| Error::Parse("parameter is missing a name".to_string()))?;
+            Ok(Operand::Parameter(parameter.as_str().to_string()))
+        }
+        Rule::literal => Ok(Operand::Literal(build_literal(inner)?)),
+        Rule::variable_operand => Ok(Operand::Variable(inner.as_str().to_string())),
+        rule => Err(Error::Parse(format!(
+            "unexpected rule while parsing operand: {rule:?}"
         ))),
     }
 }
@@ -391,7 +598,8 @@ fn flush_non_write_token(token: &mut String) {
 #[cfg(test)]
 mod tests {
     use crate::cypher::ast::{
-        Direction, Expression, NodePattern, PropertyPredicate, RelationshipPattern, ReturnItem,
+        Direction, Expression, NodePattern, Predicate, PropertyPredicate, RelationshipPattern,
+        ReturnItem,
     };
     use crate::error::Error;
     use crate::value::Value;
@@ -562,6 +770,51 @@ mod tests {
         assert!(query.pattern.start.properties.is_empty());
         assert!(query.pattern.chains[0].relationship.properties.is_empty());
         assert!(query.pattern.chains[0].node.properties.is_empty());
+    }
+
+    #[test]
+    fn parses_where_property_equality_with_parameter() {
+        let query = parse_query("MATCH (n:Person) WHERE n.name = $name RETURN n.name")
+            .expect("parse query");
+
+        assert!(matches!(
+            query.predicate,
+            Some(Predicate::Comparison { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_where_boolean_precedence_and_grouping() {
+        let query = parse_query(
+            "MATCH (n) WHERE NOT (n.deleted IS NOT NULL) OR n.age >= 18 AND n.active = true RETURN n",
+        )
+        .expect("parse query");
+
+        assert!(matches!(query.predicate, Some(Predicate::Or(_, _))));
+    }
+
+    #[test]
+    fn parses_where_null_checks() {
+        let is_null =
+            parse_query("MATCH (n) WHERE n.deleted IS NULL RETURN n").expect("parse query");
+        assert!(matches!(is_null.predicate, Some(Predicate::IsNull(_))));
+
+        let is_not_null =
+            parse_query("MATCH (n) WHERE n.deleted IS NOT NULL RETURN n").expect("parse query");
+        assert!(matches!(
+            is_not_null.predicate,
+            Some(Predicate::IsNotNull(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_where_bare_operand() {
+        let error = parse_query("MATCH (n) WHERE n.name RETURN n").expect_err("bare operand");
+
+        assert!(matches!(
+            error,
+            Error::UnsupportedQueryFeature(message) if message.contains("bare")
+        ));
     }
 
     #[test]

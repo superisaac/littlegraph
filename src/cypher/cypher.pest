@@ -1,10 +1,25 @@
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 spacing = _{ (" " | "\t" | "\r" | "\n")* }
 
-query = { SOI ~ match_clause ~ return_clause ~ EOI }
+query = { SOI ~ match_clause ~ where_clause? ~ return_clause ~ EOI }
 
 match_clause = { kw_match ~ pattern }
+where_clause = { kw_where ~ predicate }
 return_clause = { kw_return ~ return_item ~ ("," ~ return_item)* }
+
+predicate = { or_predicate }
+or_predicate = { and_predicate ~ (kw_or ~ and_predicate)* }
+and_predicate = { not_predicate ~ (kw_and ~ not_predicate)* }
+not_predicate = { kw_not ~ not_predicate | comparison_predicate }
+comparison_predicate = { null_predicate | comparison | grouped_predicate | bare_operand_predicate }
+grouped_predicate = { "(" ~ predicate ~ ")" }
+null_predicate = { operand ~ kw_is ~ kw_not? ~ kw_null }
+comparison = { operand ~ comparison_operator ~ operand }
+comparison_operator = { "<=" | ">=" | "<>" | "!=" | "=" | "<" | ">" }
+bare_operand_predicate = { operand }
+operand = { property_operand | parameter | literal | variable_operand }
+property_operand = { identifier ~ "." ~ identifier }
+variable_operand = { identifier }
 
 pattern = { node_pattern ~ pattern_chain* ~ spacing }
 pattern_chain = { relationship_pattern ~ node_pattern }
@@ -42,7 +57,12 @@ identifier_start = _{ ASCII_ALPHA | "_" }
 identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
 
 kw_match = @{ ^"match" ~ !identifier_continue }
+kw_where = @{ ^"where" ~ !identifier_continue }
 kw_return = @{ ^"return" ~ !identifier_continue }
+kw_and = @{ ^"and" ~ !identifier_continue }
+kw_or = @{ ^"or" ~ !identifier_continue }
+kw_not = @{ ^"not" ~ !identifier_continue }
+kw_is = @{ ^"is" ~ !identifier_continue }
 kw_true = @{ ^"true" ~ !identifier_continue }
 kw_false = @{ ^"false" ~ !identifier_continue }
 kw_null = @{ ^"null" ~ !identifier_continue }

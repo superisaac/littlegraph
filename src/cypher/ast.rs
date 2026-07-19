@@ -3,6 +3,7 @@ use crate::value::Value;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub pattern: Pattern,
+    pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
 }
 
@@ -51,6 +52,38 @@ pub struct PropertyPredicate {
 pub enum Expression {
     Literal(Value),
     Parameter(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Predicate {
+    Comparison {
+        left: Operand,
+        operator: ComparisonOperator,
+        right: Operand,
+    },
+    And(Box<Predicate>, Box<Predicate>),
+    Or(Box<Predicate>, Box<Predicate>),
+    Not(Box<Predicate>),
+    IsNull(Operand),
+    IsNotNull(Operand),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Literal(Value),
+    Parameter(String),
+    Property { variable: String, key: String },
+    Variable(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComparisonOperator {
+    Equal,
+    NotEqual,
+    LessThan,
+    LessThanOrEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
