@@ -805,6 +805,7 @@ fn build_graph_function_return(graph_function_return: Pair<'_, Rule>) -> Result<
         "type" => Ok(ReturnExpression::Type(variable)),
         "properties" => Ok(ReturnExpression::Properties(variable)),
         "keys" => Ok(ReturnExpression::Keys(variable)),
+        "elementid" => Ok(ReturnExpression::ElementId(variable)),
         _ => Err(Error::Parse(format!(
             "unsupported graph function `{function}`"
         ))),
@@ -1482,6 +1483,24 @@ mod tests {
         assert_eq!(
             returns[1].expression,
             ReturnExpression::Keys("r".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_return_element_id_function() {
+        let query =
+            parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN elementId(a) AS node_id, elementId(r)")
+                .expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::ElementId("a".to_string())
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("node_id"));
+        assert_eq!(
+            returns[1].expression,
+            ReturnExpression::ElementId("r".to_string())
         );
     }
 

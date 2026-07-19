@@ -121,6 +121,7 @@ pub enum ReturnExpression {
     Type(String),
     Properties(String),
     Keys(String),
+    ElementId(String),
     CountStar,
     CountVariable(String),
 }
