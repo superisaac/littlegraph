@@ -473,6 +473,16 @@ mod tests {
     }
 
     #[test]
+    fn accepts_return_keys_function() {
+        let query =
+            parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN keys(a), keys(r)").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.returns.len(), 2);
+    }
+
+    #[test]
     fn rejects_order_by_scalar_expression() {
         let query = parse_query("MATCH (n:Person) RETURN n.name, 1 AS one ORDER BY 1")
             .expect("parse query");
@@ -513,6 +523,16 @@ mod tests {
     }
 
     #[test]
+    fn rejects_order_by_keys_expression() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN keys(n) ORDER BY keys(n)").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY keys expression");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
     fn rejects_mixed_scalar_and_count_returns() {
         let query = parse_query("MATCH (n:Person) RETURN count(n), 1").expect("parse query");
 
@@ -542,6 +562,15 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mixed_keys_and_count_returns() {
+        let query = parse_query("MATCH (n:Person) RETURN count(n), keys(n)").expect("parse query");
+
+        let error = plan(query).expect_err("mixed aggregate return");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+    }
+
+    #[test]
     fn rejects_return_graph_function_unbound_variable() {
         let query = parse_query("MATCH (n:Person) RETURN labels(m)").expect("parse query");
 
@@ -555,6 +584,15 @@ mod tests {
         let query = parse_query("MATCH (n:Person) RETURN properties(m)").expect("parse query");
 
         let error = plan(query).expect_err("unbound properties variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("RETURN")));
+    }
+
+    #[test]
+    fn rejects_return_keys_unbound_variable() {
+        let query = parse_query("MATCH (n:Person) RETURN keys(m)").expect("parse query");
+
+        let error = plan(query).expect_err("unbound keys variable");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("RETURN")));
     }
