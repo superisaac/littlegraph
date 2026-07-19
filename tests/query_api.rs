@@ -192,6 +192,62 @@ fn query_returns_mixed_star_with_distinct_order_skip_and_limit() {
 }
 
 #[test]
+fn query_executes_with_star_pass_through() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WITH * RETURN n.name ORDER BY n.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["n.name".to_string()]);
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Alice".to_string()),
+            Value::String("Bob".to_string()),
+            Value::String("Carol".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_executes_where_before_with_star_and_return_star() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.active = true WITH * RETURN * ORDER BY n SKIP 1 LIMIT 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["n".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Node(NodeValue::new(
+                "bob".to_string(),
+                vec!["Person".to_string()],
+                props([
+                    ("active", Value::Boolean(true)),
+                    ("age", Value::Integer(17)),
+                    ("name", Value::String("Bob".to_string())),
+                ]),
+            ))],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_count_star() {
     let fixture = Fixture::new();
 
@@ -1442,7 +1498,6 @@ fn query_rejects_unsupported_read_features() {
         "MATCH (n:Person) RETURN n.*",
         "MATCH (n:Person) RETURN count(n), n",
         "MATCH (n:Person) RETURN count(n) ORDER BY count(*)",
-        "MATCH (n:Person) WITH * RETURN n",
     ] {
         let error = graph
             .query(query, Params::new())
