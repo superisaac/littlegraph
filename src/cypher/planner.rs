@@ -163,9 +163,7 @@ fn validate_order_expression(
                 )))
             }
         }
-        ReturnExpression::Scalar(_) => Err(Error::Validation(
-            "ORDER BY scalar expressions are not supported".to_string(),
-        )),
+        ReturnExpression::Scalar(_) => Ok(()),
         ReturnExpression::Labels(_)
         | ReturnExpression::Type(_)
         | ReturnExpression::Properties(_)
@@ -524,11 +522,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_order_by_scalar_expression() {
-        let query = parse_query("MATCH (n:Person) RETURN n.name, 1 AS one ORDER BY 1")
-            .expect("parse query");
+    fn accepts_order_by_returned_scalar_literal_expression() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name, 1 ORDER BY 1").expect("parse query");
 
-        let error = plan(query).expect_err("ORDER BY scalar expression");
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn accepts_order_by_returned_scalar_parameter_expression() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name, $tag ORDER BY $tag").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn rejects_order_by_scalar_expression_not_returned() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name ORDER BY 1").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY scalar expression not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }

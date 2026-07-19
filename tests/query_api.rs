@@ -908,6 +908,59 @@ fn query_orders_by_returned_graph_function_original_expression_with_alias() {
 }
 
 #[test]
+fn query_orders_by_returned_scalar_literal_expression() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name, 1 ORDER BY 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["n.name".to_string(), "1".to_string()]);
+    assert_eq!(result.rows.len(), 3);
+    assert!(result
+        .rows
+        .iter()
+        .all(|row| row.values[1] == Value::Integer(1)));
+}
+
+#[test]
+fn query_orders_by_returned_scalar_parameter_expression() {
+    let fixture = Fixture::new();
+    let params = Params::from([("tag".to_string(), Value::String("person".to_string()))]);
+
+    let result = fixture
+        .graph()
+        .query("MATCH (n:Person) RETURN n.name, $tag ORDER BY $tag", params)
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["n.name".to_string(), "$tag".to_string()]
+    );
+    assert_eq!(result.rows.len(), 3);
+    assert!(result
+        .rows
+        .iter()
+        .all(|row| row.values[1] == Value::String("person".to_string())));
+}
+
+#[test]
+fn query_rejects_missing_return_parameter_with_direct_order_by() {
+    let fixture = Fixture::new();
+
+    let error = fixture
+        .graph()
+        .query("MATCH (n:Missing) RETURN $tag ORDER BY $tag", Params::new())
+        .expect_err("missing return parameter");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("tag")));
+}
+
+#[test]
 fn query_returns_multiple_alias_columns() {
     let fixture = Fixture::new();
 
