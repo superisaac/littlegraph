@@ -516,9 +516,43 @@ mod tests {
     }
 
     #[test]
+    fn expands_mixed_return_star_in_item_order() {
+        let query = parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN a.name, *, type(r) AS rel_type")
+            .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(property_expression(&plan.returns[0]), ("a", "name"));
+        assert_eq!(
+            plan.returns
+                .iter()
+                .skip(1)
+                .take(3)
+                .map(variable_expression)
+                .collect::<Vec<_>>(),
+            vec!["a", "r", "b"]
+        );
+        assert!(matches!(
+            plan.returns[4].expression,
+            ReturnExpression::Type(_)
+        ));
+        assert_eq!(plan.returns[4].alias.as_deref(), Some("rel_type"));
+    }
+
+    #[test]
     fn accepts_order_by_expanded_return_star_variable() {
         let query =
             parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN * ORDER BY a").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn accepts_order_by_expanded_mixed_return_star_variable() {
+        let query = parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN a.name, * ORDER BY b")
+            .expect("parse query");
 
         let plan = plan(query).expect("plan query");
 

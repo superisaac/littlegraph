@@ -119,6 +119,79 @@ fn query_returns_star_with_distinct_order_skip_and_limit() {
 }
 
 #[test]
+fn query_returns_mixed_star_and_items() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS]->(b:Person) RETURN *, b.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec![
+            "a".to_string(),
+            "r".to_string(),
+            "b".to_string(),
+            "b.name".to_string(),
+        ]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::Node(NodeValue::new(
+                    "alice".to_string(),
+                    vec!["Person".to_string()],
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(30)),
+                        ("name", Value::String("Alice".to_string())),
+                    ]),
+                )),
+                Value::Relationship(RelationshipValue::new(
+                    "knows-1".to_string(),
+                    "alice".to_string(),
+                    "bob".to_string(),
+                    "KNOWS".to_string(),
+                    props([("since", Value::Integer(2020))]),
+                )),
+                Value::Node(NodeValue::new(
+                    "bob".to_string(),
+                    vec!["Person".to_string()],
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(17)),
+                        ("name", Value::String("Bob".to_string())),
+                    ]),
+                )),
+                Value::String("Bob".to_string()),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_mixed_star_with_distinct_order_skip_and_limit() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN DISTINCT *, n.active AS active ORDER BY n SKIP 1 LIMIT 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["n".to_string(), "active".to_string()]);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0].values[1], Value::Boolean(true));
+}
+
+#[test]
 fn query_returns_count_star() {
     let fixture = Fixture::new();
 
@@ -1366,7 +1439,6 @@ fn query_rejects_unsupported_read_features() {
         "OPTIONAL MATCH (n:Person) RETURN n",
         "MATCH (a)-[r*]->(b) RETURN a, b",
         "MATCH (a)-[*]->(b) RETURN a, b",
-        "MATCH (n:Person) RETURN *, n",
         "MATCH (n:Person) RETURN n.*",
         "MATCH (n:Person) RETURN count(n), n",
         "MATCH (n:Person) RETURN count(n) ORDER BY count(*)",
