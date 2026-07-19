@@ -353,6 +353,38 @@ fn query_returns_properties_function_maps() {
 }
 
 #[test]
+fn query_returns_keys_function_lists() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN keys(a) AS node_keys, keys(r)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["node_keys".to_string(), "keys(r)".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::List(vec![
+                    Value::String("active".to_string()),
+                    Value::String("age".to_string()),
+                    Value::String("name".to_string()),
+                ]),
+                Value::List(vec![Value::String("since".to_string())]),
+            ],
+        }]
+    );
+}
+
+#[test]
 fn query_rejects_missing_return_parameter_without_matching_rows() {
     let fixture = Fixture::new();
 
