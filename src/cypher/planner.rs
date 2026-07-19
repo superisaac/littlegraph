@@ -170,12 +170,38 @@ fn validate_order_expression(
         | ReturnExpression::Type(_)
         | ReturnExpression::Properties(_)
         | ReturnExpression::Keys(_)
-        | ReturnExpression::ElementId(_) => Err(Error::Validation(
-            "ORDER BY graph function expressions are not supported".to_string(),
-        )),
+        | ReturnExpression::ElementId(_) => {
+            validate_order_graph_function(expression, bound_variables)
+        }
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Validation(
             "ORDER BY aggregate expressions are not supported".to_string(),
         )),
+    }
+}
+
+fn validate_order_graph_function(
+    expression: &ReturnExpression,
+    bound_variables: &[String],
+) -> Result<()> {
+    let variable = match expression {
+        ReturnExpression::Labels(variable)
+        | ReturnExpression::Type(variable)
+        | ReturnExpression::Properties(variable)
+        | ReturnExpression::Keys(variable)
+        | ReturnExpression::ElementId(variable) => variable,
+        _ => {
+            return Err(Error::Execution(
+                "non-graph function passed to graph function validation".to_string(),
+            ))
+        }
+    };
+
+    if bound_variables.iter().any(|bound| bound == variable) {
+        Ok(())
+    } else {
+        Err(Error::Validation(format!(
+            "ORDER BY variable `{variable}` is not bound by the MATCH pattern"
+        )))
     }
 }
 
@@ -519,20 +545,20 @@ mod tests {
 
     #[test]
     fn rejects_order_by_graph_function_expression() {
-        let query = parse_query("MATCH (n:Person) RETURN labels(n) ORDER BY labels(n)")
-            .expect("parse query");
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name ORDER BY labels(n)").expect("parse query");
 
-        let error = plan(query).expect_err("ORDER BY graph function expression");
+        let error = plan(query).expect_err("ORDER BY graph function not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
 
     #[test]
     fn rejects_order_by_properties_expression() {
-        let query = parse_query("MATCH (n:Person) RETURN properties(n) ORDER BY properties(n)")
+        let query = parse_query("MATCH (n:Person) RETURN n.name ORDER BY properties(n)")
             .expect("parse query");
 
-        let error = plan(query).expect_err("ORDER BY properties expression");
+        let error = plan(query).expect_err("ORDER BY properties not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
@@ -540,19 +566,39 @@ mod tests {
     #[test]
     fn rejects_order_by_keys_expression() {
         let query =
-            parse_query("MATCH (n:Person) RETURN keys(n) ORDER BY keys(n)").expect("parse query");
+            parse_query("MATCH (n:Person) RETURN n.name ORDER BY keys(n)").expect("parse query");
 
-        let error = plan(query).expect_err("ORDER BY keys expression");
+        let error = plan(query).expect_err("ORDER BY keys not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
 
     #[test]
     fn rejects_order_by_element_id_expression() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name ORDER BY elementId(n)")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY elementId not returned");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
+    fn accepts_order_by_returned_graph_function_expression() {
         let query = parse_query("MATCH (n:Person) RETURN elementId(n) ORDER BY elementId(n)")
             .expect("parse query");
 
-        let error = plan(query).expect_err("ORDER BY elementId expression");
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn rejects_order_by_graph_function_not_returned() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name ORDER BY elementId(n)")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY graph function not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }

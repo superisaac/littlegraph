@@ -860,6 +860,54 @@ fn query_orders_by_original_expression_when_return_has_alias() {
 }
 
 #[test]
+fn query_orders_by_returned_graph_function_expression() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN elementId(n) ORDER BY elementId(n) DESC",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["elementId(n)".to_string()]);
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("carol".to_string()),
+            Value::String("bob".to_string()),
+            Value::String("alice".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_orders_by_returned_graph_function_original_expression_with_alias() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a)-[r]->(b) RETURN type(r) AS rel_type ORDER BY type(r) DESC LIMIT 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["rel_type".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::String("LIKES".to_string())],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_multiple_alias_columns() {
     let fixture = Fixture::new();
 
