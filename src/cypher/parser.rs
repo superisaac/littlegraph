@@ -30,6 +30,7 @@ pub fn parse_query(input: &str) -> Result<Query> {
 }
 
 fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
+    let mut optional_match = false;
     let mut pattern = None;
     let mut predicate = None;
     let mut distinct = false;
@@ -41,6 +42,10 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     for pair in query.into_inner() {
         match pair.as_rule() {
             Rule::match_clause => {
+                optional_match = pair
+                    .clone()
+                    .into_inner()
+                    .any(|pair| pair.as_rule() == Rule::kw_optional);
                 let pattern_pair = pair
                     .into_inner()
                     .find(|pair| pair.as_rule() == Rule::pattern)
@@ -77,6 +82,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     }
 
     Ok(Query {
+        optional_match,
         pattern: pattern.ok_or_else(|| Error::Parse("query is missing MATCH".to_string()))?,
         predicate,
         distinct,
@@ -1076,6 +1082,7 @@ mod tests {
             parse_query("MATCH (person:Person {name: 'Alice', active: true}) RETURN person.name")
                 .expect("parse query");
 
+        assert!(!query.optional_match);
         assert_eq!(query.pattern.start.variable.as_deref(), Some("person"));
         assert_eq!(query.pattern.start.labels, vec!["Person"]);
         assert_eq!(
@@ -1103,6 +1110,15 @@ mod tests {
             }]
             .as_slice()
         );
+    }
+
+    #[test]
+    fn parses_optional_match_clause() {
+        let query = parse_query("OPTIONAL MATCH (n:Person) RETURN n").expect("parse query");
+
+        assert!(query.optional_match);
+        assert_eq!(query.pattern.start.variable.as_deref(), Some("n"));
+        assert_eq!(query.pattern.start.labels, vec!["Person"]);
     }
 
     #[test]

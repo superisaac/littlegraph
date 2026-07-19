@@ -2,6 +2,7 @@ use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
+    pub optional_match: bool,
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
     pub distinct: bool,

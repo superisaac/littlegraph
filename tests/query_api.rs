@@ -713,6 +713,72 @@ fn query_matches_typed_variable_length_relationships() {
 }
 
 #[test]
+fn query_optional_match_returns_null_for_missing_node() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query("OPTIONAL MATCH (n:Missing) RETURN n, n.name", Params::new())
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["n".to_string(), "n.name".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Null, Value::Null],
+        }]
+    );
+}
+
+#[test]
+fn query_optional_match_returns_nulls_for_missing_relationship_pattern() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "OPTIONAL MATCH (a:Person {name: 'Alice'})-[r:LIKES]->(b) RETURN a, r, b",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["a".to_string(), "r".to_string(), "b".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Null, Value::Null, Value::Null],
+        }]
+    );
+}
+
+#[test]
+fn query_optional_match_counts_null_binding_rows() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "OPTIONAL MATCH (n:Missing) RETURN count(n), count(*)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["count(n)".to_string(), "count(*)".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(0), Value::Integer(1)],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_multiple_count_expressions() {
     let fixture = Fixture::new();
 
@@ -1708,25 +1774,6 @@ fn query_rejects_order_by_parameter() {
         .expect_err("ORDER BY parameter");
 
     assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
-}
-
-#[test]
-fn query_rejects_unsupported_read_features() {
-    let fixture = Fixture::new();
-    let graph = fixture.graph();
-
-    let query = "OPTIONAL MATCH (n:Person) RETURN n";
-    let error = graph
-        .query(query, Params::new())
-        .expect_err("unsupported read feature should be rejected");
-
-    assert!(
-        matches!(
-            error,
-            Error::Parse(_) | Error::UnsupportedQueryFeature(_) | Error::Validation(_)
-        ),
-        "expected Parse, UnsupportedQueryFeature, or Validation for {query}, got {error:?}"
-    );
 }
 
 struct Fixture {

@@ -20,8 +20,15 @@ pub struct Executor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Binding {
+    Null,
     Node(NodeId),
     Relationship(RelationshipId),
+}
+
+impl Binding {
+    fn is_null(self) -> bool {
+        matches!(self, Binding::Null)
+    }
 }
 
 type Row = BTreeMap<String, Binding>;
@@ -65,6 +72,10 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
         }
 
         rows = next_rows;
+    }
+
+    if plan.optional_match && rows.is_empty() {
+        rows.push(null_row(&plan.bound_variables));
     }
 
     if let Some(predicate) = &plan.predicate {
@@ -468,6 +479,7 @@ fn evaluate_operand(
 
 fn property_value(storage: &Storage, row: &Row, variable: &str, key: &str) -> Result<Value> {
     match row.get(variable) {
+        Some(Binding::Null) => Ok(Value::Null),
         Some(Binding::Node(node_id)) => Ok(storage_node(storage, *node_id)?
             .properties
             .get(key)
@@ -488,6 +500,7 @@ fn property_value(storage: &Storage, row: &Row, variable: &str, key: &str) -> Re
 
 fn binding_value(storage: &Storage, row: &Row, variable: &str) -> Result<Value> {
     match row.get(variable) {
+        Some(Binding::Null) => Ok(Value::Null),
         Some(Binding::Node(node_id)) => Ok(node_value(storage_node(storage, *node_id)?)),
         Some(Binding::Relationship(relationship_id)) => {
             relationship_value(storage, storage_relationship(storage, *relationship_id)?)
@@ -722,6 +735,7 @@ fn bind_relationship(
 fn bind(row: &mut Row, variable: &str, binding: Binding) -> Result<bool> {
     match row.get(variable) {
         Some(existing) if existing == &binding => Ok(true),
+        Some(Binding::Null) => Ok(false),
         Some(Binding::Node(_)) | Some(Binding::Relationship(_)) => Ok(false),
         None => {
             row.insert(variable.to_string(), binding);
@@ -733,6 +747,9 @@ fn bind(row: &mut Row, variable: &str, binding: Binding) -> Result<bool> {
 fn bound_node(row: &Row, variable: &str) -> Result<NodeId> {
     match row.get(variable) {
         Some(Binding::Node(node_id)) => Ok(*node_id),
+        Some(Binding::Null) => Err(Error::Execution(format!(
+            "variable `{variable}` is bound to null, not a node"
+        ))),
         Some(Binding::Relationship(_)) => Err(Error::Execution(format!(
             "variable `{variable}` is bound to a relationship, not a node"
         ))),
@@ -740,6 +757,13 @@ fn bound_node(row: &Row, variable: &str) -> Result<NodeId> {
             "variable `{variable}` is not bound in the current row"
         ))),
     }
+}
+
+fn null_row(bound_variables: &[String]) -> Row {
+    bound_variables
+        .iter()
+        .map(|variable| (variable.clone(), Binding::Null))
+        .collect()
 }
 
 fn project_row(
@@ -924,12 +948,14 @@ fn sort_aggregate_projections(projections: &mut [AggregateProjection], order_by:
 fn count_value(storage: &Storage, rows: &[Row], expression: &ReturnExpression) -> Result<i64> {
     let count = match expression {
         ReturnExpression::CountStar => rows.len(),
-        ReturnExpression::CountVariable(variable) => {
-            rows.iter().filter(|row| row.contains_key(variable)).count()
-        }
+        ReturnExpression::CountVariable(variable) => rows
+            .iter()
+            .filter(|row| matches!(row.get(variable), Some(binding) if !binding.is_null()))
+            .count(),
         ReturnExpression::CountDistinctVariable(variable) => rows
             .iter()
             .filter_map(|row| row.get(variable).copied())
+            .filter(|binding| !binding.is_null())
             .collect::<BTreeSet<_>>()
             .len(),
         ReturnExpression::CountProperty { variable, key } => {
@@ -1072,6 +1098,9 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
 }
 
 fn labels_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    if binding.is_null() {
+        return Ok(Value::Null);
+    }
     let Binding::Node(node_id) = binding else {
         return Err(Error::Validation(
             "labels() requires a node variable".to_string(),
@@ -1085,6 +1114,9 @@ fn labels_value(storage: &Storage, binding: &Binding) -> Result<Value> {
 }
 
 fn relationship_type_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    if binding.is_null() {
+        return Ok(Value::Null);
+    }
     let Binding::Relationship(relationship_id) = binding else {
         return Err(Error::Validation(
             "type() requires a relationship variable".to_string(),
@@ -1097,6 +1129,7 @@ fn relationship_type_value(storage: &Storage, binding: &Binding) -> Result<Value
 
 fn properties_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     match binding {
+        Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(Value::Map(
             storage_node(storage, *node_id)?.properties.clone(),
         )),
@@ -1110,6 +1143,7 @@ fn properties_value(storage: &Storage, binding: &Binding) -> Result<Value> {
 
 fn keys_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     let properties = match binding {
+        Binding::Null => return Ok(Value::Null),
         Binding::Node(node_id) => &storage_node(storage, *node_id)?.properties,
         Binding::Relationship(relationship_id) => {
             &storage_relationship(storage, *relationship_id)?.properties
@@ -1123,6 +1157,7 @@ fn keys_value(storage: &Storage, binding: &Binding) -> Result<Value> {
 
 fn element_id_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     match binding {
+        Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(Value::String(
             storage_node(storage, *node_id)?.external_id.clone(),
         )),
@@ -1136,6 +1171,7 @@ fn element_id_value(storage: &Storage, binding: &Binding) -> Result<Value> {
 
 fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     match binding {
+        Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(node_value(storage_node(storage, *node_id)?)),
         Binding::Relationship(relationship_id) => {
             relationship_value(storage, storage_relationship(storage, *relationship_id)?)
@@ -1145,6 +1181,7 @@ fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
 
 fn binding_property_value(storage: &Storage, binding: &Binding, property: &str) -> Result<Value> {
     match binding {
+        Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => {
             let node = storage_node(storage, *node_id)?;
             Ok(node

@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
+    pub optional_match: bool,
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
     pub distinct: bool,
@@ -35,6 +36,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     validate_row_count("LIMIT", query.limit.as_ref())?;
 
     Ok(Plan {
+        optional_match: query.optional_match,
         pattern: query.pattern,
         predicate: query.predicate,
         distinct: query.distinct,
@@ -497,6 +499,16 @@ mod tests {
         assert_eq!(variable_expression(&plan.returns[0]), "a");
         assert_eq!(variable_expression(&plan.returns[1]), "r");
         assert_eq!(property_expression(&plan.returns[2]), ("b", "name"));
+    }
+
+    #[test]
+    fn carries_optional_match_into_plan() {
+        let query = parse_query("OPTIONAL MATCH (n:Person) RETURN n").expect("parse query");
+
+        let plan = plan(query).expect("plan optional match");
+
+        assert!(plan.optional_match);
+        assert_eq!(plan.bound_variables, vec!["n"]);
     }
 
     #[test]

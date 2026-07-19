@@ -3,7 +3,7 @@ spacing = _{ (" " | "\t" | "\r" | "\n")* }
 
 query = { SOI ~ match_clause ~ where_clause? ~ with_star_clause? ~ return_clause ~ order_clause? ~ skip_clause? ~ limit_clause? ~ EOI }
 
-match_clause = { kw_match ~ pattern }
+match_clause = { kw_optional? ~ kw_match ~ pattern }
 where_clause = { kw_where ~ predicate }
 with_star_clause = { kw_with ~ star_return }
 return_clause = { kw_return ~ kw_distinct? ~ return_projection }
@@ -82,6 +82,7 @@ identifier_start = _{ ASCII_ALPHA | "_" }
 identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
 
 kw_match = @{ ^"match" ~ !identifier_continue }
+kw_optional = @{ ^"optional" ~ !identifier_continue }
 kw_where = @{ ^"where" ~ !identifier_continue }
 kw_return = @{ ^"return" ~ !identifier_continue }
 kw_distinct = @{ ^"distinct" ~ !identifier_continue }
