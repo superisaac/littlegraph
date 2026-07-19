@@ -322,6 +322,45 @@ fn query_returns_multiple_alias_columns() {
 }
 
 #[test]
+fn query_returns_distinct_alias_rows() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN DISTINCT n.active AS active ORDER BY active",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["active".to_string()]);
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Null, Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn query_applies_distinct_before_skip_and_limit() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN DISTINCT n.active AS active ORDER BY active SKIP 1 LIMIT 2",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0].values, vec![Value::Boolean(true)]);
+}
+
+#[test]
 fn query_rejects_unknown_order_by_alias() {
     let fixture = Fixture::new();
 

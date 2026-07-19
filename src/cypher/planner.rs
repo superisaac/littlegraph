@@ -321,9 +321,8 @@ mod tests {
 
     #[test]
     fn validates_order_by_alias_with_return_distinct() {
-        let query =
-            parse_query("MATCH (n:Person) RETURN DISTINCT n.name AS name ORDER BY name")
-                .expect("parse query");
+        let query = parse_query("MATCH (n:Person) RETURN DISTINCT n.name AS name ORDER BY name")
+            .expect("parse query");
 
         let plan = plan(query).expect("plan query");
 

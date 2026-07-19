@@ -1015,10 +1015,9 @@ mod tests {
 
     #[test]
     fn parses_return_distinct_case_insensitively_with_alias_order_skip_limit() {
-        let query = parse_query(
-            "MATCH (n) RETURN dIsTiNcT n.name AS name ORDER BY name SKIP 1 LIMIT 2",
-        )
-        .expect("parse query");
+        let query =
+            parse_query("MATCH (n) RETURN dIsTiNcT n.name AS name ORDER BY name SKIP 1 LIMIT 2")
+                .expect("parse query");
 
         assert!(query.distinct);
         assert_eq!(query.returns[0].alias.as_deref(), Some("name"));

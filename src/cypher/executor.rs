@@ -106,6 +106,7 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
         .map(|row| project_row(storage, row, &plan.returns))
         .collect::<Result<Vec<_>>>()?;
 
+    apply_distinct(&mut rows, plan.distinct);
     apply_order_by(&mut rows, &columns, &plan.returns, &plan.order_by)?;
     apply_skip(&mut rows, plan.skip.as_ref(), params)?;
     apply_limit(&mut rows, plan.limit.as_ref(), params)?;
@@ -391,6 +392,22 @@ fn numeric_ordering(left: &Value, right: &Value) -> Option<Ordering> {
         (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
         _ => None,
     }
+}
+
+fn apply_distinct(rows: &mut Vec<Record>, distinct: bool) {
+    if !distinct {
+        return;
+    }
+
+    let mut seen = Vec::<Vec<Value>>::new();
+    rows.retain(|row| {
+        if seen.iter().any(|values| values == &row.values) {
+            false
+        } else {
+            seen.push(row.values.clone());
+            true
+        }
+    });
 }
 
 fn apply_order_by(
@@ -1030,6 +1047,66 @@ mod tests {
                 Value::String("Alice".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn return_distinct_removes_duplicate_single_column_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN DISTINCT n.active ORDER BY n.active");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Boolean(false), Value::Boolean(true)]
+        );
+    }
+
+    #[test]
+    fn return_distinct_removes_duplicate_multi_column_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) RETURN DISTINCT n.active AS active, n.deleted AS deleted ORDER BY active, deleted",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(
+            result.columns,
+            vec!["active".to_string(), "deleted".to_string()]
+        );
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![Value::Boolean(false), Value::Boolean(true)],
+                vec![Value::Boolean(true), Value::Null],
+            ]
+        );
+    }
+
+    #[test]
+    fn return_distinct_is_applied_before_skip_and_limit() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) RETURN DISTINCT n.active AS active ORDER BY active SKIP 1 LIMIT 2",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, vec![Value::Boolean(true)]);
     }
 
     #[test]
