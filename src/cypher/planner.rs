@@ -150,6 +150,13 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
             validate_operand(item, bound_variables)?;
             validate_operand(list, bound_variables)
         }
+        Predicate::StringPredicate { left, right, .. } => {
+            validate_operand(left, bound_variables)?;
+            validate_operand(right, bound_variables)?;
+            Err(Error::UnsupportedQueryFeature(
+                "WHERE string predicates are parsed but not planned yet".to_string(),
+            ))
+        }
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             validate_predicate(left, bound_variables)?;
             validate_predicate(right, bound_variables)

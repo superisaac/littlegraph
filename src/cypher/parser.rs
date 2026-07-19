@@ -5,7 +5,7 @@ use pest_derive::Parser;
 use crate::cypher::ast::{
     ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
     Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnItem,
-    RowCount,
+    RowCount, StringOperator,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -343,6 +343,7 @@ fn build_comparison_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
         }
         Rule::null_predicate => build_null_predicate(inner),
         Rule::in_predicate => build_in_predicate(inner),
+        Rule::string_predicate => build_string_predicate(inner),
         Rule::comparison => build_comparison(inner),
         Rule::bare_operand_predicate => Err(Error::UnsupportedQueryFeature(
             "bare WHERE operands are not supported".to_string(),
@@ -401,6 +402,52 @@ fn build_list_literal(pair: Pair<'_, Rule>) -> Result<Value> {
         .map(build_literal)
         .collect::<Result<Vec<_>>>()
         .map(Value::List)
+}
+
+fn build_string_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut operands = Vec::new();
+    let mut operator = None;
+
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::operand => operands.push(build_operand(inner)?),
+            Rule::string_operator => operator = Some(build_string_operator(inner)?),
+            rule => {
+                return Err(Error::Parse(format!(
+                    "unexpected rule while parsing string predicate: {rule:?}"
+                )));
+            }
+        }
+    }
+
+    if operands.len() != 2 {
+        return Err(Error::Parse(
+            "string predicate requires two operands".to_string(),
+        ));
+    }
+
+    Ok(Predicate::StringPredicate {
+        left: operands.remove(0),
+        operator: operator
+            .ok_or_else(|| Error::Parse("string predicate is missing operator".to_string()))?,
+        right: operands.remove(0),
+    })
+}
+
+fn build_string_operator(pair: Pair<'_, Rule>) -> Result<StringOperator> {
+    let rules = pair
+        .into_inner()
+        .map(|pair| pair.as_rule())
+        .collect::<Vec<_>>();
+
+    match rules.as_slice() {
+        [Rule::kw_starts, Rule::kw_with] => Ok(StringOperator::StartsWith),
+        [Rule::kw_ends, Rule::kw_with] => Ok(StringOperator::EndsWith),
+        [Rule::kw_contains] => Ok(StringOperator::Contains),
+        _ => Err(Error::Parse(
+            "unknown string predicate operator".to_string(),
+        )),
+    }
 }
 
 fn build_null_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
@@ -792,7 +839,7 @@ fn flush_non_write_token(token: &mut String) {
 mod tests {
     use crate::cypher::ast::{
         Direction, Expression, NodePattern, Operand, OrderDirection, Predicate, PropertyPredicate,
-        RelationshipPattern, ReturnItem, RowCount,
+        RelationshipPattern, ReturnItem, RowCount, StringOperator,
     };
     use crate::error::Error;
     use crate::value::Value;
@@ -1048,6 +1095,47 @@ mod tests {
     fn parses_not_grouped_where_in() {
         let query =
             parse_query("MATCH (n) WHERE NOT (n.name IN ['Alice']) RETURN n").expect("parse query");
+
+        assert!(matches!(query.predicate, Some(Predicate::Not(_))));
+    }
+
+    #[test]
+    fn parses_where_string_predicates() {
+        let starts =
+            parse_query("MATCH (n) WHERE n.name STARTS WITH 'Al' RETURN n").expect("parse");
+        let ends =
+            parse_query("MATCH (n) WHERE n.name ENDS WITH $suffix RETURN n").expect("parse");
+        let contains =
+            parse_query("MATCH (n) WHERE n.name CONTAINS 'li' RETURN n").expect("parse");
+
+        assert!(matches!(
+            starts.predicate,
+            Some(Predicate::StringPredicate {
+                operator: StringOperator::StartsWith,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ends.predicate,
+            Some(Predicate::StringPredicate {
+                operator: StringOperator::EndsWith,
+                right: Operand::Parameter(ref name),
+                ..
+            }) if name == "suffix"
+        ));
+        assert!(matches!(
+            contains.predicate,
+            Some(Predicate::StringPredicate {
+                operator: StringOperator::Contains,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_where_string_predicate_keywords_case_insensitively_and_not_grouped() {
+        let query =
+            parse_query("MATCH (n) WHERE NOT (n.name sTaRtS wItH 'A') RETURN n").expect("parse");
 
         assert!(matches!(query.predicate, Some(Predicate::Not(_))));
     }

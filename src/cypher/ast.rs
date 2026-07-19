@@ -69,6 +69,11 @@ pub enum Predicate {
         item: Operand,
         list: Operand,
     },
+    StringPredicate {
+        left: Operand,
+        operator: StringOperator,
+        right: Operand,
+    },
     And(Box<Predicate>, Box<Predicate>),
     Or(Box<Predicate>, Box<Predicate>),
     Not(Box<Predicate>),
@@ -92,6 +97,13 @@ pub enum ComparisonOperator {
     LessThanOrEqual,
     GreaterThan,
     GreaterThanOrEqual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringOperator {
+    StartsWith,
+    EndsWith,
+    Contains,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
