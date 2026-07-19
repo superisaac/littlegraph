@@ -152,10 +152,7 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
         }
         Predicate::StringPredicate { left, right, .. } => {
             validate_operand(left, bound_variables)?;
-            validate_operand(right, bound_variables)?;
-            Err(Error::UnsupportedQueryFeature(
-                "WHERE string predicates are parsed but not planned yet".to_string(),
-            ))
+            validate_operand(right, bound_variables)
         }
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             validate_predicate(left, bound_variables)?;
@@ -297,6 +294,29 @@ mod tests {
         let plan = plan(query).expect("plan query");
 
         assert!(matches!(plan.predicate, Some(Predicate::In { .. })));
+    }
+
+    #[test]
+    fn accepts_where_string_predicate_bound_operands() {
+        let query = parse_query("MATCH (n:Person) WHERE n.name STARTS WITH $prefix RETURN n.name")
+            .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert!(matches!(
+            plan.predicate,
+            Some(Predicate::StringPredicate { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_where_string_predicate_unbound_variable() {
+        let query = parse_query("MATCH (n:Person) WHERE missing.name CONTAINS 'A' RETURN n.name")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("unbound string predicate variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("missing")));
     }
 
     #[test]
