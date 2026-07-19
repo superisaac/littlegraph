@@ -107,6 +107,7 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
         .collect::<Result<Vec<_>>>()?;
 
     apply_order_by(&mut rows, &columns, &plan.order_by)?;
+    apply_skip(&mut rows, plan.skip.as_ref(), params)?;
     apply_limit(&mut rows, plan.limit.as_ref(), params)?;
 
     Ok(QueryResult { columns, rows })
@@ -458,34 +459,47 @@ fn apply_limit(rows: &mut Vec<Record>, limit: Option<&RowCount>, params: &Params
     let Some(limit) = limit else {
         return Ok(());
     };
-    let limit = resolve_limit(limit, params)?;
+    let limit = resolve_row_count("LIMIT", limit, params)?;
     rows.truncate(limit);
     Ok(())
 }
 
-fn resolve_limit(limit: &RowCount, params: &Params) -> Result<usize> {
-    match limit {
-        RowCount::Literal(value) => usize_limit(*value),
+fn apply_skip(rows: &mut Vec<Record>, skip: Option<&RowCount>, params: &Params) -> Result<()> {
+    let Some(skip) = skip else {
+        return Ok(());
+    };
+    let skip = resolve_row_count("SKIP", skip, params)?;
+    if skip >= rows.len() {
+        rows.clear();
+    } else {
+        rows.drain(0..skip);
+    }
+    Ok(())
+}
+
+fn resolve_row_count(name: &str, row_count: &RowCount, params: &Params) -> Result<usize> {
+    match row_count {
+        RowCount::Literal(value) => usize_row_count(name, *value),
         RowCount::InvalidLiteral(value) => Err(Error::Validation(format!(
-            "LIMIT literal `{value}` must be a non-negative integer"
+            "{name} literal `{value}` must be a non-negative integer"
         ))),
-        RowCount::Parameter(name) => {
-            let value = params
-                .get(name)
-                .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?;
+        RowCount::Parameter(parameter_name) => {
+            let value = params.get(parameter_name).ok_or_else(|| {
+                Error::Validation(format!("missing query parameter `{parameter_name}`"))
+            })?;
             match value {
-                Value::Integer(value) => usize_limit(*value),
+                Value::Integer(value) => usize_row_count(name, *value),
                 _ => Err(Error::Validation(format!(
-                    "LIMIT parameter `{name}` must be a non-negative integer"
+                    "{name} parameter `{parameter_name}` must be a non-negative integer"
                 ))),
             }
         }
     }
 }
 
-fn usize_limit(value: i64) -> Result<usize> {
+fn usize_row_count(name: &str, value: i64) -> Result<usize> {
     usize::try_from(value)
-        .map_err(|_| Error::Validation("LIMIT must be a non-negative integer".to_string()))
+        .map_err(|_| Error::Validation(format!("{name} must be a non-negative integer")))
 }
 
 fn bind_node(row: &mut Row, variable: Option<&String>, node_id: NodeId) -> Result<bool> {
@@ -954,6 +968,87 @@ mod tests {
         let error = execute(&storage, plan, &params).expect_err("invalid limit");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("LIMIT")));
+    }
+
+    #[test]
+    fn skip_literal_and_parameter_drop_projected_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let literal = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name SKIP 1");
+        let parameter = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name SKIP $skip");
+        let params = Params::from([("skip".to_string(), Value::Integer(2))]);
+
+        let literal = execute(&storage, literal, &Params::new()).expect("execute literal skip");
+        let parameter = execute(&storage, parameter, &params).expect("execute parameter skip");
+
+        assert_eq!(
+            literal
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+        assert_eq!(
+            parameter
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::String("Carol".to_string())]
+        );
+    }
+
+    #[test]
+    fn skip_is_applied_before_limit() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name SKIP 1 LIMIT 1");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            vec![Value::String("Bob".to_string())]
+        );
+    }
+
+    #[test]
+    fn skip_beyond_row_count_returns_no_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name ORDER BY n.name SKIP 99");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert!(result.rows.is_empty());
+    }
+
+    #[test]
+    fn missing_skip_parameter_is_validation_error() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name SKIP $skip");
+
+        let error = execute(&storage, plan, &Params::new()).expect_err("missing skip");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("skip")));
+    }
+
+    #[test]
+    fn invalid_skip_parameter_is_validation_error() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name SKIP $skip");
+        let params = Params::from([("skip".to_string(), Value::String("two".to_string()))]);
+
+        let error = execute(&storage, plan, &params).expect_err("invalid skip");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("SKIP")));
     }
 
     fn parse_and_plan(query: &str) -> crate::cypher::planner::Plan {

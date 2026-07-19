@@ -11,17 +11,12 @@ pub struct Plan {
     pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
     pub order_by: Vec<OrderItem>,
+    pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
     pub bound_variables: Vec<String>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if query.skip.is_some() {
-        return Err(Error::UnsupportedQueryFeature(
-            "SKIP clauses are parsed but not planned yet".to_string(),
-        ));
-    }
-
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
     for return_item in &query.returns {
@@ -38,13 +33,15 @@ pub fn plan(query: Query) -> Result<Plan> {
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
     validate_order_by(&query.order_by, &query.returns, &bound_variables)?;
-    validate_limit(query.limit.as_ref())?;
+    validate_row_count("SKIP", query.skip.as_ref())?;
+    validate_row_count("LIMIT", query.limit.as_ref())?;
 
     Ok(Plan {
         pattern: query.pattern,
         predicate: query.predicate,
         returns: query.returns,
         order_by: query.order_by,
+        skip: query.skip,
         limit: query.limit,
         bound_variables,
     })
@@ -80,17 +77,17 @@ fn validate_order_by(
     Ok(())
 }
 
-fn validate_limit(limit: Option<&RowCount>) -> Result<()> {
-    if let Some(limit) = limit {
-        match limit {
+fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
+    if let Some(row_count) = row_count {
+        match row_count {
             RowCount::Literal(value) if *value < 0 => {
-                return Err(Error::Validation(
-                    "LIMIT literal must be a non-negative integer".to_string(),
-                ))
+                return Err(Error::Validation(format!(
+                    "{name} literal must be a non-negative integer"
+                )))
             }
             RowCount::InvalidLiteral(value) => {
                 return Err(Error::Validation(format!(
-                    "LIMIT literal `{value}` must be a non-negative integer"
+                    "{name} literal `{value}` must be a non-negative integer"
                 )))
             }
             RowCount::Literal(_) | RowCount::Parameter(_) => {}
@@ -216,6 +213,7 @@ fn bind_variable(
 
 #[cfg(test)]
 mod tests {
+    use crate::cypher::ast::RowCount;
     use crate::cypher::parser::parse_query;
     use crate::error::Error;
 
@@ -329,6 +327,40 @@ mod tests {
             let error = plan(query).expect_err("invalid limit literal");
 
             assert!(matches!(error, Error::Validation(message) if message.contains("LIMIT")));
+        }
+    }
+
+    #[test]
+    fn accepts_non_negative_literal_skip() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name SKIP 1").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.skip, Some(RowCount::Literal(1)));
+    }
+
+    #[test]
+    fn rejects_negative_literal_skip() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name SKIP -1").expect("parse query");
+
+        let error = plan(query).expect_err("negative skip");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("SKIP")));
+    }
+
+    #[test]
+    fn rejects_invalid_literal_skip_types_as_validation_errors() {
+        for query in [
+            "MATCH (n:Person) RETURN n.name SKIP 1.5",
+            "MATCH (n:Person) RETURN n.name SKIP true",
+            "MATCH (n:Person) RETURN n.name SKIP null",
+            "MATCH (n:Person) RETURN n.name SKIP 'two'",
+        ] {
+            let query = parse_query(query).expect("parse query");
+
+            let error = plan(query).expect_err("invalid skip literal");
+
+            assert!(matches!(error, Error::Validation(message) if message.contains("SKIP")));
         }
     }
 

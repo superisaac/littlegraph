@@ -224,6 +224,77 @@ fn query_limits_with_parameter() {
 }
 
 #[test]
+fn query_skips_ordered_results() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name ORDER BY n.name SKIP 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Bob".to_string()),
+            Value::String("Carol".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_skips_with_parameter_before_limit() {
+    let fixture = Fixture::new();
+    let params = Params::from([("skip".to_string(), Value::Integer(1))]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name ORDER BY n.name SKIP $skip LIMIT 1",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].values,
+        vec![Value::String("Bob".to_string())]
+    );
+}
+
+#[test]
+fn query_rejects_invalid_skip_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("skip".to_string(), Value::String("two".to_string()))]);
+
+    let error = fixture
+        .graph()
+        .query("MATCH (n:Person) RETURN n.name SKIP $skip", params)
+        .expect_err("invalid SKIP parameter");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("SKIP")));
+}
+
+#[test]
+fn query_rejects_negative_skip_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("skip".to_string(), Value::Integer(-1))]);
+
+    let error = fixture
+        .graph()
+        .query("MATCH (n:Person) RETURN n.name SKIP $skip", params)
+        .expect_err("negative SKIP parameter");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("SKIP")));
+}
+
+#[test]
 fn query_rejects_order_by_item_not_returned() {
     let fixture = Fixture::new();
 
