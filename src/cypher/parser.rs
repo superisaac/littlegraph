@@ -3,9 +3,9 @@ use pest::Parser;
 use pest_derive::Parser;
 
 use crate::cypher::ast::{
-    ComparisonOperator, Direction, Expression, Limit, NodePattern, Operand, OrderDirection,
-    OrderItem, Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern,
-    ReturnItem,
+    ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
+    Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnItem,
+    RowCount,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -34,6 +34,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
     let mut predicate = None;
     let mut returns = Vec::new();
     let mut order_by = Vec::new();
+    let mut skip = None;
     let mut limit = None;
 
     for pair in query.into_inner() {
@@ -62,6 +63,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
                     .collect::<Result<Vec<_>>>()?;
             }
             Rule::order_clause => order_by = build_order_clause(pair)?,
+            Rule::skip_clause => skip = Some(build_skip_clause(pair)?),
             Rule::limit_clause => limit = Some(build_limit_clause(pair)?),
             Rule::EOI => {}
             rule => {
@@ -77,6 +79,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
         predicate,
         returns,
         order_by,
+        skip,
         limit,
     })
 }
@@ -486,46 +489,56 @@ fn build_order_direction(order_direction: Pair<'_, Rule>) -> Result<OrderDirecti
     }
 }
 
-fn build_limit_clause(limit_clause: Pair<'_, Rule>) -> Result<Limit> {
-    let value = limit_clause
+fn build_skip_clause(skip_clause: Pair<'_, Rule>) -> Result<RowCount> {
+    let value = skip_clause
         .into_inner()
-        .find(|pair| pair.as_rule() == Rule::limit_value)
-        .ok_or_else(|| Error::Parse("LIMIT clause is missing a value".to_string()))?;
-    build_limit(value)
+        .find(|pair| pair.as_rule() == Rule::row_count_value)
+        .ok_or_else(|| Error::Parse("SKIP clause is missing a value".to_string()))?;
+    build_row_count(value)
 }
 
-fn build_limit(limit_value: Pair<'_, Rule>) -> Result<Limit> {
-    let inner = limit_value
+fn build_limit_clause(limit_clause: Pair<'_, Rule>) -> Result<RowCount> {
+    let value = limit_clause
+        .into_inner()
+        .find(|pair| pair.as_rule() == Rule::row_count_value)
+        .ok_or_else(|| Error::Parse("LIMIT clause is missing a value".to_string()))?;
+    build_row_count(value)
+}
+
+fn build_row_count(row_count_value: Pair<'_, Rule>) -> Result<RowCount> {
+    let inner = row_count_value
         .into_inner()
         .next()
-        .ok_or_else(|| Error::Parse("LIMIT value is empty".to_string()))?;
+        .ok_or_else(|| Error::Parse("row count value is empty".to_string()))?;
 
     match inner.as_rule() {
-        Rule::literal => build_limit_literal(inner),
+        Rule::literal => build_row_count_literal(inner),
         Rule::parameter => {
             let parameter = inner
                 .into_inner()
                 .next()
-                .ok_or_else(|| Error::Parse("LIMIT parameter is missing a name".to_string()))?;
-            Ok(Limit::Parameter(parameter.as_str().to_string()))
+                .ok_or_else(|| Error::Parse("row count parameter is missing a name".to_string()))?;
+            Ok(RowCount::Parameter(parameter.as_str().to_string()))
         }
-        rule => Err(Error::Parse(format!("unexpected LIMIT value: {rule:?}"))),
+        rule => Err(Error::Parse(format!(
+            "unexpected row count value: {rule:?}"
+        ))),
     }
 }
 
-fn build_limit_literal(literal: Pair<'_, Rule>) -> Result<Limit> {
+fn build_row_count_literal(literal: Pair<'_, Rule>) -> Result<RowCount> {
     let inner = literal
         .into_inner()
         .next()
-        .ok_or_else(|| Error::Parse("LIMIT literal is empty".to_string()))?;
+        .ok_or_else(|| Error::Parse("row count literal is empty".to_string()))?;
 
     match inner.as_rule() {
         Rule::integer => inner
             .as_str()
             .parse::<i64>()
-            .map(Limit::Literal)
-            .map_err(|error| Error::Parse(format!("invalid LIMIT integer: {error}"))),
-        _ => Ok(Limit::InvalidLiteral(inner.as_str().to_string())),
+            .map(RowCount::Literal)
+            .map_err(|error| Error::Parse(format!("invalid row count integer: {error}"))),
+        _ => Ok(RowCount::InvalidLiteral(inner.as_str().to_string())),
     }
 }
 
@@ -694,8 +707,8 @@ fn flush_non_write_token(token: &mut String) {
 #[cfg(test)]
 mod tests {
     use crate::cypher::ast::{
-        Direction, Expression, Limit, NodePattern, OrderDirection, Predicate, PropertyPredicate,
-        RelationshipPattern, ReturnItem,
+        Direction, Expression, NodePattern, OrderDirection, Predicate, PropertyPredicate,
+        RelationshipPattern, ReturnItem, RowCount,
     };
     use crate::error::Error;
     use crate::value::Value;
@@ -940,11 +953,14 @@ mod tests {
     #[test]
     fn parses_literal_and_parameter_limits() {
         let literal = parse_query("MATCH (n) RETURN n LIMIT 10").expect("parse literal limit");
-        assert_eq!(literal.limit, Some(Limit::Literal(10)));
+        assert_eq!(literal.limit, Some(RowCount::Literal(10)));
 
         let parameter =
             parse_query("MATCH (n) RETURN n LIMIT $limit").expect("parse parameter limit");
-        assert_eq!(parameter.limit, Some(Limit::Parameter("limit".to_string())));
+        assert_eq!(
+            parameter.limit,
+            Some(RowCount::Parameter("limit".to_string()))
+        );
     }
 
     #[test]
@@ -954,7 +970,45 @@ mod tests {
 
         assert_eq!(query.order_by.len(), 1);
         assert_eq!(query.order_by[0].direction, OrderDirection::Descending);
-        assert_eq!(query.limit, Some(Limit::Parameter("limit".to_string())));
+        assert_eq!(query.limit, Some(RowCount::Parameter("limit".to_string())));
+    }
+
+    #[test]
+    fn parses_literal_and_parameter_skips() {
+        let literal = parse_query("MATCH (n) RETURN n SKIP 10").expect("parse literal skip");
+        assert_eq!(literal.skip, Some(RowCount::Literal(10)));
+
+        let parameter = parse_query("MATCH (n) RETURN n SKIP $skip").expect("parse parameter skip");
+        assert_eq!(
+            parameter.skip,
+            Some(RowCount::Parameter("skip".to_string()))
+        );
+    }
+
+    #[test]
+    fn parses_order_by_skip_before_limit() {
+        let query = parse_query("MATCH (n) RETURN n.name ORDER BY n.name DESC SKIP $skip LIMIT 2")
+            .expect("parse query");
+
+        assert_eq!(query.order_by.len(), 1);
+        assert_eq!(query.order_by[0].direction, OrderDirection::Descending);
+        assert_eq!(query.skip, Some(RowCount::Parameter("skip".to_string())));
+        assert_eq!(query.limit, Some(RowCount::Literal(2)));
+    }
+
+    #[test]
+    fn parses_invalid_skip_scalar_literals_for_planner_validation() {
+        let float = parse_query("MATCH (n) RETURN n SKIP 1.5").expect("parse float skip");
+        assert_eq!(
+            float.skip,
+            Some(RowCount::InvalidLiteral("1.5".to_string()))
+        );
+
+        let boolean = parse_query("MATCH (n) RETURN n SKIP true").expect("parse boolean skip");
+        assert_eq!(
+            boolean.skip,
+            Some(RowCount::InvalidLiteral("true".to_string()))
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{Params, QueryResult, Record};
 use crate::cypher::ast::{
-    ComparisonOperator, Direction, Expression, Limit, NodePattern, Operand, OrderDirection,
-    OrderItem, Pattern, Predicate, PropertyPredicate, RelationshipPattern, ReturnItem,
+    ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
+    Pattern, Predicate, PropertyPredicate, RelationshipPattern, ReturnItem, RowCount,
 };
 use crate::cypher::planner::Plan;
 use crate::error::{Error, Result};
@@ -454,7 +454,7 @@ fn value_sort_key(value: &Value) -> (u8, String) {
     (rank, format!("{value:?}"))
 }
 
-fn apply_limit(rows: &mut Vec<Record>, limit: Option<&Limit>, params: &Params) -> Result<()> {
+fn apply_limit(rows: &mut Vec<Record>, limit: Option<&RowCount>, params: &Params) -> Result<()> {
     let Some(limit) = limit else {
         return Ok(());
     };
@@ -463,13 +463,13 @@ fn apply_limit(rows: &mut Vec<Record>, limit: Option<&Limit>, params: &Params) -
     Ok(())
 }
 
-fn resolve_limit(limit: &Limit, params: &Params) -> Result<usize> {
+fn resolve_limit(limit: &RowCount, params: &Params) -> Result<usize> {
     match limit {
-        Limit::Literal(value) => usize_limit(*value),
-        Limit::InvalidLiteral(value) => Err(Error::Validation(format!(
+        RowCount::Literal(value) => usize_limit(*value),
+        RowCount::InvalidLiteral(value) => Err(Error::Validation(format!(
             "LIMIT literal `{value}` must be a non-negative integer"
         ))),
-        Limit::Parameter(name) => {
+        RowCount::Parameter(name) => {
             let value = params
                 .get(name)
                 .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?;

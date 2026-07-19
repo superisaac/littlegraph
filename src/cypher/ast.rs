@@ -6,7 +6,8 @@ pub struct Query {
     pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
     pub order_by: Vec<OrderItem>,
-    pub limit: Option<Limit>,
+    pub skip: Option<RowCount>,
+    pub limit: Option<RowCount>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,7 +108,7 @@ pub enum OrderDirection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Limit {
+pub enum RowCount {
     Literal(i64),
     Parameter(String),
     InvalidLiteral(String),

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cypher::ast::{Limit, Operand, OrderItem, Pattern, Predicate, Query, ReturnItem};
+use crate::cypher::ast::{Operand, OrderItem, Pattern, Predicate, Query, ReturnItem, RowCount};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -11,11 +11,17 @@ pub struct Plan {
     pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
     pub order_by: Vec<OrderItem>,
-    pub limit: Option<Limit>,
+    pub limit: Option<RowCount>,
     pub bound_variables: Vec<String>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
+    if query.skip.is_some() {
+        return Err(Error::UnsupportedQueryFeature(
+            "SKIP clauses are parsed but not planned yet".to_string(),
+        ));
+    }
+
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
     for return_item in &query.returns {
@@ -74,20 +80,20 @@ fn validate_order_by(
     Ok(())
 }
 
-fn validate_limit(limit: Option<&Limit>) -> Result<()> {
+fn validate_limit(limit: Option<&RowCount>) -> Result<()> {
     if let Some(limit) = limit {
         match limit {
-            Limit::Literal(value) if *value < 0 => {
+            RowCount::Literal(value) if *value < 0 => {
                 return Err(Error::Validation(
                     "LIMIT literal must be a non-negative integer".to_string(),
                 ))
             }
-            Limit::InvalidLiteral(value) => {
+            RowCount::InvalidLiteral(value) => {
                 return Err(Error::Validation(format!(
                     "LIMIT literal `{value}` must be a non-negative integer"
                 )))
             }
-            Limit::Literal(_) | Limit::Parameter(_) => {}
+            RowCount::Literal(_) | RowCount::Parameter(_) => {}
         }
     }
 

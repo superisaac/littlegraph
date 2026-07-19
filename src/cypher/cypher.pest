@@ -1,7 +1,7 @@
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 spacing = _{ (" " | "\t" | "\r" | "\n")* }
 
-query = { SOI ~ match_clause ~ where_clause? ~ return_clause ~ order_clause? ~ limit_clause? ~ EOI }
+query = { SOI ~ match_clause ~ where_clause? ~ return_clause ~ order_clause? ~ skip_clause? ~ limit_clause? ~ EOI }
 
 match_clause = { kw_match ~ pattern }
 where_clause = { kw_where ~ predicate }
@@ -9,8 +9,9 @@ return_clause = { kw_return ~ return_item ~ ("," ~ return_item)* }
 order_clause = { kw_order ~ kw_by ~ order_item ~ ("," ~ order_item)* }
 order_item = { return_item ~ order_direction? }
 order_direction = { kw_asc | kw_desc }
-limit_clause = { kw_limit ~ limit_value }
-limit_value = { parameter | literal }
+skip_clause = { kw_skip ~ row_count_value }
+limit_clause = { kw_limit ~ row_count_value }
+row_count_value = { parameter | literal }
 
 predicate = { or_predicate }
 or_predicate = { and_predicate ~ (kw_or ~ and_predicate)* }
@@ -68,6 +69,7 @@ kw_order = @{ ^"order" ~ !identifier_continue }
 kw_by = @{ ^"by" ~ !identifier_continue }
 kw_asc = @{ ^"asc" ~ !identifier_continue }
 kw_desc = @{ ^"desc" ~ !identifier_continue }
+kw_skip = @{ ^"skip" ~ !identifier_continue }
 kw_limit = @{ ^"limit" ~ !identifier_continue }
 kw_and = @{ ^"and" ~ !identifier_continue }
 kw_or = @{ ^"or" ~ !identifier_continue }
