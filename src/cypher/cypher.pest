@@ -1,0 +1,48 @@
+WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
+spacing = _{ (" " | "\t" | "\r" | "\n")* }
+
+query = { SOI ~ match_clause ~ return_clause ~ EOI }
+
+match_clause = { kw_match ~ pattern }
+return_clause = { kw_return ~ return_item ~ ("," ~ return_item)* }
+
+pattern = { node_pattern ~ pattern_chain* ~ spacing }
+pattern_chain = { relationship_pattern ~ node_pattern }
+
+node_pattern = { "(" ~ identifier? ~ label* ~ property_map? ~ ")" }
+label = { ":" ~ identifier }
+
+relationship_pattern = { incoming_relationship | outgoing_relationship | undirected_relationship }
+incoming_relationship = { "<-" ~ relationship_detail ~ "-" }
+outgoing_relationship = { "-" ~ relationship_detail ~ "->" }
+undirected_relationship = { "-" ~ relationship_detail ~ "-" }
+relationship_detail = { "[" ~ identifier? ~ relationship_types? ~ property_map? ~ "]" }
+relationship_types = { ":" ~ identifier ~ ("|" ~ ":"? ~ identifier)* }
+
+property_map = { "{" ~ (property_pair ~ ("," ~ property_pair)*)? ~ "}" }
+property_pair = { identifier ~ ":" ~ expression }
+expression = { parameter | literal }
+parameter = { "$" ~ identifier }
+
+literal = { float | integer | string | boolean | null }
+boolean = { kw_true | kw_false }
+null = { kw_null }
+float = @{ "-"? ~ (ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ ~ exponent? | ASCII_DIGIT+ ~ exponent) }
+integer = @{ "-"? ~ ASCII_DIGIT+ }
+exponent = _{ (^"e") ~ ("+" | "-")? ~ ASCII_DIGIT+ }
+string = @{ single_quoted_string | double_quoted_string }
+single_quoted_string = { "'" ~ (escaped_char | !("'" | "\\") ~ ANY)* ~ "'" }
+double_quoted_string = { "\"" ~ (escaped_char | !("\"" | "\\") ~ ANY)* ~ "\"" }
+escaped_char = { "\\" ~ ANY }
+
+return_item = { identifier ~ ("." ~ identifier)? }
+
+identifier = @{ identifier_start ~ identifier_continue* }
+identifier_start = _{ ASCII_ALPHA | "_" }
+identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
+
+kw_match = @{ ^"match" ~ !identifier_continue }
+kw_return = @{ ^"return" ~ !identifier_continue }
+kw_true = @{ ^"true" ~ !identifier_continue }
+kw_false = @{ ^"false" ~ !identifier_continue }
+kw_null = @{ ^"null" ~ !identifier_continue }
