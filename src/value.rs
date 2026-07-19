@@ -1,15 +1,129 @@
+use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
     Null,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    String(String),
+    List(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    Node(NodeValue),
+    Relationship(RelationshipValue),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeValue {
     pub id: String,
+    pub labels: Vec<String>,
+    pub properties: Properties,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelationshipValue {
     pub id: String,
+    pub start: String,
+    pub end: String,
+    pub r#type: String,
+    pub properties: Properties,
+}
+
+impl Value {
+    pub fn from_json(value: serde_json::Value) -> Result<Self> {
+        match value {
+            serde_json::Value::Null => Ok(Value::Null),
+            serde_json::Value::Bool(value) => Ok(Value::Boolean(value)),
+            serde_json::Value::Number(value) => number_from_json(value),
+            serde_json::Value::String(value) => Ok(Value::String(value)),
+            serde_json::Value::Array(values) => values
+                .into_iter()
+                .map(Value::from_json)
+                .collect::<Result<Vec<_>>>()
+                .map(Value::List),
+            serde_json::Value::Object(values) => values
+                .into_iter()
+                .map(|(key, value)| Value::from_json(value).map(|value| (key, value)))
+                .collect::<Result<BTreeMap<_, _>>>()
+                .map(Value::Map),
+        }
+    }
+}
+
+fn number_from_json(value: serde_json::Number) -> Result<Value> {
+    if let Some(integer) = value.as_i64() {
+        return Ok(Value::Integer(integer));
+    }
+
+    let raw = value.to_string();
+    if value.as_u64().is_some() || !raw.contains(['.', 'e', 'E']) {
+        return Err(Error::JsonlLoad(format!("unsupported JSON number {value}")));
+    }
+
+    value
+        .as_f64()
+        .map(Value::Float)
+        .ok_or_else(|| Error::JsonlLoad(format!("unsupported JSON number {value}")))
+}
+
+pub type Properties = BTreeMap<String, Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::Value;
+
+    #[test]
+    fn converts_json_scalars_and_collections() {
+        let json = serde_json::json!({
+            "none": null,
+            "active": true,
+            "age": 42,
+            "score": 9.5,
+            "name": "Alice",
+            "tags": ["a", "b"],
+            "nested": {"x": 1}
+        });
+
+        let value = Value::from_json(json).expect("convert JSON value");
+
+        match value {
+            Value::Map(map) => {
+                assert_eq!(map["none"], Value::Null);
+                assert_eq!(map["active"], Value::Boolean(true));
+                assert_eq!(map["age"], Value::Integer(42));
+                assert_eq!(map["score"], Value::Float(9.5));
+                assert_eq!(map["name"], Value::String("Alice".to_string()));
+                assert_eq!(
+                    map["tags"],
+                    Value::List(vec![
+                        Value::String("a".to_string()),
+                        Value::String("b".to_string())
+                    ])
+                );
+            }
+            other => panic!("expected map, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unsigned_integers_outside_i64_range() {
+        let json = serde_json::json!(9223372036854775808u64);
+
+        let error = Value::from_json(json).expect_err("out of range unsigned integer");
+
+        assert!(error.to_string().contains("unsupported JSON number"));
+    }
+
+    #[test]
+    fn rejects_integer_literals_larger_than_u64_range() {
+        let json: serde_json::Value =
+            serde_json::from_str("18446744073709551616").expect("parse JSON number");
+
+        let error = Value::from_json(json).expect_err("out of range integer literal");
+
+        assert!(error.to_string().contains("unsupported JSON number"));
+    }
 }
