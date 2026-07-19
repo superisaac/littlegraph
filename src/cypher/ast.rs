@@ -93,6 +93,7 @@ pub enum ComparisonOperator {
 pub struct ReturnItem {
     pub variable: String,
     pub property: Option<String>,
+    pub alias: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

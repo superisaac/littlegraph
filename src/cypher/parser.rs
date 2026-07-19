@@ -569,15 +569,40 @@ fn build_literal(literal: Pair<'_, Rule>) -> Result<Value> {
 }
 
 fn build_return_item(return_item: Pair<'_, Rule>) -> Result<ReturnItem> {
-    let mut inner = return_item.into_inner();
-    let variable = inner
-        .next()
-        .ok_or_else(|| Error::Parse("return item is missing a variable".to_string()))?
-        .as_str()
-        .to_string();
-    let property = inner.next().map(|pair| pair.as_str().to_string());
+    let mut variable = None;
+    let mut property = None;
+    let mut alias = None;
+    let mut saw_as = false;
 
-    Ok(ReturnItem { variable, property })
+    for pair in return_item.into_inner() {
+        match pair.as_rule() {
+            Rule::identifier if variable.is_none() => {
+                variable = Some(pair.as_str().to_string());
+            }
+            Rule::identifier if saw_as => {
+                alias = Some(pair.as_str().to_string());
+                saw_as = false;
+            }
+            Rule::identifier => {
+                property = Some(pair.as_str().to_string());
+            }
+            Rule::kw_as => {
+                saw_as = true;
+            }
+            rule => {
+                return Err(Error::Parse(format!(
+                    "unexpected rule while parsing return item: {rule:?}"
+                )));
+            }
+        }
+    }
+
+    Ok(ReturnItem {
+        variable: variable
+            .ok_or_else(|| Error::Parse("return item is missing a variable".to_string()))?,
+        property,
+        alias,
+    })
 }
 
 fn unescape_string(raw: &str) -> Result<String> {
@@ -742,6 +767,7 @@ mod tests {
             vec![ReturnItem {
                 variable: "person".to_string(),
                 property: Some("name".to_string()),
+                alias: None,
             }]
         );
     }
@@ -791,14 +817,17 @@ mod tests {
                 ReturnItem {
                     variable: "a".to_string(),
                     property: None,
+                    alias: None,
                 },
                 ReturnItem {
                     variable: "b".to_string(),
                     property: Some("name".to_string()),
+                    alias: None,
                 },
                 ReturnItem {
                     variable: "c".to_string(),
                     property: None,
+                    alias: None,
                 },
             ]
         );
@@ -948,6 +977,26 @@ mod tests {
         assert_eq!(query.order_by[0].direction, OrderDirection::Descending);
         assert_eq!(query.order_by[1].item.property.as_deref(), Some("name"));
         assert_eq!(query.order_by[1].direction, OrderDirection::Ascending);
+    }
+
+    #[test]
+    fn parses_return_aliases() {
+        let query =
+            parse_query("MATCH (n) RETURN n.name AS name, n AS node").expect("parse query");
+
+        assert_eq!(query.returns[0].variable, "n");
+        assert_eq!(query.returns[0].property.as_deref(), Some("name"));
+        assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
+        assert_eq!(query.returns[1].variable, "n");
+        assert_eq!(query.returns[1].property, None);
+        assert_eq!(query.returns[1].alias.as_deref(), Some("node"));
+    }
+
+    #[test]
+    fn parses_return_alias_keyword_case_insensitively() {
+        let query = parse_query("MATCH (n) RETURN n.name aS name").expect("parse query");
+
+        assert_eq!(query.returns[0].alias.as_deref(), Some("name"));
     }
 
     #[test]
