@@ -176,6 +176,119 @@ fn query_returns_count_zero_for_no_matches() {
 }
 
 #[test]
+fn query_returns_scalar_literals() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name, 1 AS one, true AS ok ORDER BY n.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["n.name".to_string(), "one".to_string(), "ok".to_string()]
+    );
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            vec![
+                Value::String("Alice".to_string()),
+                Value::Integer(1),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::String("Bob".to_string()),
+                Value::Integer(1),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::String("Carol".to_string()),
+                Value::Integer(1),
+                Value::Boolean(true),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn query_returns_scalar_parameter_with_alias() {
+    let fixture = Fixture::new();
+    let params = Params::from([("tag".to_string(), Value::String("person".to_string()))]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name, $tag AS tag ORDER BY n.name",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["n.name".to_string(), "tag".to_string()]
+    );
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[1].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("person".to_string()),
+            Value::String("person".to_string()),
+            Value::String("person".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_returns_default_scalar_column_names() {
+    let fixture = Fixture::new();
+    let params = Params::from([("tag".to_string(), Value::String("person".to_string()))]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) RETURN 'Alice\\'s', $tag",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["'Alice\\'s'".to_string(), "$tag".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::String("Alice's".to_string()),
+                Value::String("person".to_string()),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn query_rejects_missing_return_parameter_without_matching_rows() {
+    let fixture = Fixture::new();
+
+    let error = fixture
+        .graph()
+        .query("MATCH (n:Missing) RETURN $tag AS tag", Params::new())
+        .expect_err("missing return parameter");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("tag")));
+}
+
+#[test]
 fn write_statement_is_rejected_and_subsequent_read_still_works() {
     let fixture = Fixture::new();
     let graph = fixture.graph();
@@ -740,6 +853,19 @@ fn query_rejects_order_by_item_not_returned() {
             Params::new(),
         )
         .expect_err("ORDER BY item not returned");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+}
+
+#[test]
+fn query_rejects_order_by_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("tag".to_string(), Value::String("person".to_string()))]);
+
+    let error = fixture
+        .graph()
+        .query("MATCH (n:Person) RETURN n.name ORDER BY $tag", params)
+        .expect_err("ORDER BY parameter");
 
     assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
 }

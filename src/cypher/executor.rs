@@ -29,6 +29,7 @@ type Row = BTreeMap<String, Binding>;
 pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryResult> {
     validate_params(&plan.pattern, params)?;
     validate_predicate_params(plan.predicate.as_ref(), params)?;
+    validate_return_params(&plan.returns, params)?;
 
     let mut rows = Vec::new();
     for node_id in start_node_ids(storage, &plan.pattern.start) {
@@ -113,7 +114,7 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
 
     let mut rows = rows
         .iter()
-        .map(|row| project_row(storage, row, &plan.returns))
+        .map(|row| project_row(storage, row, &plan.returns, params))
         .collect::<Result<Vec<_>>>()?;
 
     apply_distinct(&mut rows, plan.distinct);
@@ -175,6 +176,18 @@ fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> 
             validate_operand_parameter_refs(operand, params)
         }
     }
+}
+
+fn validate_return_params(returns: &[ReturnItem], params: &Params) -> Result<()> {
+    for item in returns {
+        if let ReturnExpression::Scalar(Expression::Parameter(name)) = &item.expression {
+            params
+                .get(name)
+                .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?;
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_operand_parameter_refs(operand: &Operand, params: &Params) -> Result<()> {
@@ -643,10 +656,15 @@ fn bound_node(row: &Row, variable: &str) -> Result<NodeId> {
     }
 }
 
-fn project_row(storage: &Storage, row: &Row, returns: &[ReturnItem]) -> Result<Record> {
+fn project_row(
+    storage: &Storage,
+    row: &Row,
+    returns: &[ReturnItem],
+    params: &Params,
+) -> Result<Record> {
     returns
         .iter()
-        .map(|item| project_item(storage, row, item))
+        .map(|item| project_item(storage, row, item, params))
         .collect::<Result<Vec<_>>>()
         .map(|values| Record { values })
 }
@@ -685,7 +703,7 @@ fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
     })
 }
 
-fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value> {
+fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params) -> Result<Value> {
     match &item.expression {
         ReturnExpression::Variable(variable) => {
             let binding = row.get(variable).ok_or_else(|| {
@@ -703,9 +721,7 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value
             })?;
             binding_property_value(storage, binding, key)
         }
-        ReturnExpression::Scalar(_) => Err(Error::UnsupportedQueryFeature(
-            "RETURN scalar expressions are planned but not executed yet".to_string(),
-        )),
+        ReturnExpression::Scalar(expression) => evaluate_expression(expression, params),
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Execution(
             "count return item cannot be projected per row".to_string(),
         )),
@@ -756,10 +772,35 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
     match expression {
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
-        ReturnExpression::Scalar(_) => "<scalar>".to_string(),
+        ReturnExpression::Scalar(expression) => scalar_expression_column(expression),
         ReturnExpression::CountStar => "count(*)".to_string(),
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
     }
+}
+
+fn scalar_expression_column(expression: &Expression) -> String {
+    match expression {
+        Expression::Literal(value) => scalar_literal_column(value),
+        Expression::Parameter(name) => format!("${name}"),
+    }
+}
+
+fn scalar_literal_column(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Integer(value) => value.to_string(),
+        Value::Float(value) => value.to_string(),
+        Value::String(value) => quoted_string_column(value),
+        Value::List(_) | Value::Map(_) | Value::Node(_) | Value::Relationship(_) => {
+            format!("{value:?}")
+        }
+    }
+}
+
+fn quoted_string_column(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{escaped}'")
 }
 
 fn order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Result<usize> {
@@ -1052,6 +1093,92 @@ mod tests {
                 values: vec![Value::Integer(2)],
             }]
         );
+    }
+
+    #[test]
+    fn return_scalar_literals_are_projected_per_row() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan =
+            parse_and_plan("MATCH (n:Person) RETURN n.name, 1 AS one, true AS ok ORDER BY n.name");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result.columns,
+            vec!["n.name".to_string(), "one".to_string(), "ok".to_string()]
+        );
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![
+                    Value::String("Alice".to_string()),
+                    Value::Integer(1),
+                    Value::Boolean(true),
+                ],
+                vec![
+                    Value::String("Bob".to_string()),
+                    Value::Integer(1),
+                    Value::Boolean(true),
+                ],
+                vec![
+                    Value::String("Carol".to_string()),
+                    Value::Integer(1),
+                    Value::Boolean(true),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn return_scalar_parameter_is_projected_per_row() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name, $tag AS tag ORDER BY n.name");
+        let params = Params::from([("tag".to_string(), Value::String("person".to_string()))]);
+
+        let result = execute(&storage, plan, &params).expect("execute query");
+
+        assert_eq!(
+            result.columns,
+            vec!["n.name".to_string(), "tag".to_string()]
+        );
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![
+                    Value::String("Alice".to_string()),
+                    Value::String("person".to_string()),
+                ],
+                vec![
+                    Value::String("Bob".to_string()),
+                    Value::String("person".to_string()),
+                ],
+                vec![
+                    Value::String("Carol".to_string()),
+                    Value::String("person".to_string()),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_return_parameter_is_validation_error_without_matching_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Missing) RETURN $tag AS tag");
+
+        let error = execute(&storage, plan, &Params::new()).expect_err("missing return parameter");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("tag")));
     }
 
     #[test]

@@ -214,12 +214,17 @@ fn scalar_literal_column(value: &crate::value::Value) -> String {
         crate::value::Value::Boolean(value) => value.to_string(),
         crate::value::Value::Integer(value) => value.to_string(),
         crate::value::Value::Float(value) => value.to_string(),
-        crate::value::Value::String(value) => format!("'{value}'"),
+        crate::value::Value::String(value) => quoted_string_column(value),
         crate::value::Value::List(_)
         | crate::value::Value::Map(_)
         | crate::value::Value::Node(_)
         | crate::value::Value::Relationship(_) => format!("{value:?}"),
     }
+}
+
+fn quoted_string_column(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{escaped}'")
 }
 
 fn validate_predicate_variables(
@@ -438,6 +443,16 @@ mod tests {
             .expect("parse query");
 
         let error = plan(query).expect_err("ORDER BY scalar expression");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
+    fn rejects_order_by_parameter() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name ORDER BY $tag").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY parameter");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
