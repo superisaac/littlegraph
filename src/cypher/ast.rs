@@ -117,6 +117,7 @@ pub enum ReturnExpression {
     Star,
     Variable(String),
     Property { variable: String, key: String },
+    PropertyWildcard(String),
     Scalar(Expression),
     Labels(String),
     Type(String),

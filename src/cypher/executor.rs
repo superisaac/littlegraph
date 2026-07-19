@@ -705,6 +705,7 @@ fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Re
         ReturnExpression::Variable(_)
         | ReturnExpression::Star
         | ReturnExpression::Property { .. }
+        | ReturnExpression::PropertyWildcard(_)
         | ReturnExpression::Scalar(_)
         | ReturnExpression::Labels(_)
         | ReturnExpression::Type(_)
@@ -778,6 +779,14 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
                 ))
             })?;
             binding_property_value(storage, binding, key)
+        }
+        ReturnExpression::PropertyWildcard(variable) => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            properties_value(storage, binding)
         }
         ReturnExpression::Scalar(expression) => evaluate_expression(expression, params),
         ReturnExpression::Labels(variable) => {
@@ -938,6 +947,7 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
         ReturnExpression::Star => "*".to_string(),
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
+        ReturnExpression::PropertyWildcard(variable) => format!("{variable}.*"),
         ReturnExpression::Scalar(expression) => scalar_expression_column(expression),
         ReturnExpression::Labels(variable) => format!("labels({variable})"),
         ReturnExpression::Type(variable) => format!("type({variable})"),

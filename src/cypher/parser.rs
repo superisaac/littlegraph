@@ -767,6 +767,17 @@ fn build_return_expression(return_expression: Pair<'_, Rule>) -> Result<ReturnEx
                 .to_string();
             Ok(ReturnExpression::Property { variable, key })
         }
+        Rule::property_wildcard_return => {
+            let variable = expression
+                .into_inner()
+                .find(|pair| pair.as_rule() == Rule::identifier)
+                .ok_or_else(|| {
+                    Error::Parse("property wildcard return is missing variable".to_string())
+                })?
+                .as_str()
+                .to_string();
+            Ok(ReturnExpression::PropertyWildcard(variable))
+        }
         Rule::scalar_return => build_scalar_return(expression),
         Rule::count_expression => build_count_expression(expression),
         Rule::graph_function_return => build_graph_function_return(expression),
@@ -1478,6 +1489,18 @@ mod tests {
                 key: "name".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn parses_return_property_wildcard_with_alias() {
+        let query = parse_query("MATCH (n) RETURN n.* AS props").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::PropertyWildcard("n".to_string())
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("props"));
     }
 
     #[test]

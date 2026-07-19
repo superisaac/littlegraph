@@ -74,7 +74,9 @@ fn expanded_star_items(bound_variables: &[String]) -> Vec<ReturnItem> {
 fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result<()> {
     match &item.expression {
         ReturnExpression::Star => Ok(()),
-        ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
+        ReturnExpression::Variable(variable)
+        | ReturnExpression::Property { variable, .. }
+        | ReturnExpression::PropertyWildcard(variable) => {
             validate_return_variable(variable, bound_variables)
         }
         ReturnExpression::Labels(variable)
@@ -179,7 +181,9 @@ fn validate_order_expression(
 ) -> Result<()> {
     match expression {
         ReturnExpression::Star => Err(Error::Validation("ORDER BY * is not supported".to_string())),
-        ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
+        ReturnExpression::Variable(variable)
+        | ReturnExpression::Property { variable, .. }
+        | ReturnExpression::PropertyWildcard(variable) => {
             if bound_variables.iter().any(|bound| bound == variable) {
                 Ok(())
             } else {
@@ -295,6 +299,7 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
         ReturnExpression::Star => "*".to_string(),
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
+        ReturnExpression::PropertyWildcard(variable) => format!("{variable}.*"),
         ReturnExpression::Scalar(expression) => scalar_expression_column(expression),
         ReturnExpression::Labels(variable) => format!("labels({variable})"),
         ReturnExpression::Type(variable) => format!("type({variable})"),
