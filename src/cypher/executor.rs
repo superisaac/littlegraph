@@ -104,7 +104,7 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
 
     let columns = plan.returns.iter().map(return_column).collect::<Vec<_>>();
     if let Some(count_item) = single_count_return(&plan.returns) {
-        let mut rows = vec![count_record(&rows, count_item)?];
+        let mut rows = vec![count_record(storage, &rows, count_item)?];
         apply_distinct(&mut rows, plan.distinct);
         apply_order_by(&mut rows, &columns, &plan.returns, &plan.order_by)?;
         apply_skip(&mut rows, plan.skip.as_ref(), params)?;
@@ -684,7 +684,7 @@ fn single_count_return(returns: &[ReturnItem]) -> Option<&ReturnItem> {
     .then_some(item)
 }
 
-fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
+fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Record> {
     let count = match &item.expression {
         ReturnExpression::CountStar => rows.len(),
         ReturnExpression::CountVariable(variable) => {
@@ -695,10 +695,8 @@ fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
             .filter_map(|row| row.get(variable).copied())
             .collect::<BTreeSet<_>>()
             .len(),
-        ReturnExpression::CountProperty { .. } => {
-            return Err(Error::UnsupportedQueryFeature(
-                "RETURN count(variable.property) is planned but not executed yet".to_string(),
-            ))
+        ReturnExpression::CountProperty { variable, key } => {
+            count_property_values(storage, rows, variable, key)?
         }
         ReturnExpression::Variable(_)
         | ReturnExpression::Property { .. }
@@ -718,6 +716,21 @@ fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
 
     Ok(Record {
         values: vec![Value::Integer(count)],
+    })
+}
+
+fn count_property_values(
+    storage: &Storage,
+    rows: &[Row],
+    variable: &str,
+    key: &str,
+) -> Result<usize> {
+    rows.iter().try_fold(0, |count, row| {
+        let Some(binding) = row.get(variable) else {
+            return Ok(count);
+        };
+        let value = binding_property_value(storage, binding, key)?;
+        Ok(count + usize::from(value != Value::Null))
     })
 }
 
@@ -1256,6 +1269,40 @@ mod tests {
             result.rows,
             vec![Record {
                 values: vec![Value::Integer(3)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_property_counts_non_null_property_values() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN count(n.deleted) AS deleted");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["deleted".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(1)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_property_zero_for_no_matches() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Missing) RETURN count(n.name)");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["count(n.name)".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(0)],
             }]
         );
     }
