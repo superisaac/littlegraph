@@ -759,9 +759,14 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
             })?;
             keys_value(storage, binding)
         }
-        ReturnExpression::ElementId(_) => Err(Error::UnsupportedQueryFeature(
-            "RETURN elementId() is planned but not executed yet".to_string(),
-        )),
+        ReturnExpression::ElementId(variable) => {
+            let binding = row.get(variable).ok_or_else(|| {
+                Error::Execution(format!(
+                    "RETURN variable `{variable}` is not bound in the current row"
+                ))
+            })?;
+            element_id_value(storage, binding)
+        }
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Execution(
             "count return item cannot be projected per row".to_string(),
         )),
@@ -816,6 +821,19 @@ fn keys_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     Ok(Value::List(
         properties.keys().cloned().map(Value::String).collect(),
     ))
+}
+
+fn element_id_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+    match binding {
+        Binding::Node(node_id) => Ok(Value::String(
+            storage_node(storage, *node_id)?.external_id.clone(),
+        )),
+        Binding::Relationship(relationship_id) => Ok(Value::String(
+            storage_relationship(storage, *relationship_id)?
+                .external_id
+                .clone(),
+        )),
+    }
 }
 
 fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
@@ -1369,6 +1387,32 @@ mod tests {
                         Value::String("name".to_string()),
                     ]),
                     Value::List(vec![Value::String("since".to_string())]),
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_element_id_function_projects_external_ids() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN elementId(a) AS node_id, elementId(r)",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result.columns,
+            vec!["node_id".to_string(), "elementId(r)".to_string()]
+        );
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![
+                    Value::String("alice".to_string()),
+                    Value::String("knows-1".to_string()),
                 ],
             }]
         );

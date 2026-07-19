@@ -385,6 +385,34 @@ fn query_returns_keys_function_lists() {
 }
 
 #[test]
+fn query_returns_element_id_function_values() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN elementId(a) AS node_id, elementId(r)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["node_id".to_string(), "elementId(r)".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::String("alice".to_string()),
+                Value::String("knows-1".to_string()),
+            ],
+        }]
+    );
+}
+
+#[test]
 fn query_rejects_missing_return_parameter_without_matching_rows() {
     let fixture = Fixture::new();
 
