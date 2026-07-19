@@ -104,12 +104,15 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
 
     let columns = plan.returns.iter().map(return_column).collect::<Vec<_>>();
     if let Some(count_item) = single_count_return(&plan.returns) {
-        let mut rows = vec![count_record(storage, &rows, count_item)?];
-        apply_distinct(&mut rows, plan.distinct);
-        apply_order_by(&mut rows, &columns, &plan.returns, &plan.order_by)?;
-        apply_skip(&mut rows, plan.skip.as_ref(), params)?;
-        apply_limit(&mut rows, plan.limit.as_ref(), params)?;
-        return Ok(QueryResult { columns, rows });
+        apply_aggregate_order_by(storage, &rows, &plan.order_by)?;
+        let mut projected_rows = vec![count_record(storage, &rows, count_item)?];
+        apply_distinct(&mut projected_rows, plan.distinct);
+        apply_skip(&mut projected_rows, plan.skip.as_ref(), params)?;
+        apply_limit(&mut projected_rows, plan.limit.as_ref(), params)?;
+        return Ok(QueryResult {
+            columns,
+            rows: projected_rows,
+        });
     }
 
     let mut rows = rows
@@ -686,7 +689,15 @@ fn single_count_return(returns: &[ReturnItem]) -> Option<&ReturnItem> {
 }
 
 fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Record> {
-    let count = match &item.expression {
+    let count = count_value(storage, rows, &item.expression)?;
+
+    Ok(Record {
+        values: vec![Value::Integer(count)],
+    })
+}
+
+fn count_value(storage: &Storage, rows: &[Row], expression: &ReturnExpression) -> Result<i64> {
+    let count = match expression {
         ReturnExpression::CountStar => rows.len(),
         ReturnExpression::CountVariable(variable) => {
             rows.iter().filter(|row| row.contains_key(variable)).count()
@@ -717,12 +728,21 @@ fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Re
             ))
         }
     };
-    let count = i64::try_from(count)
-        .map_err(|_| Error::Execution("count result exceeds i64 range".to_string()))?;
 
-    Ok(Record {
-        values: vec![Value::Integer(count)],
-    })
+    i64::try_from(count).map_err(|_| Error::Execution("count result exceeds i64 range".to_string()))
+}
+
+fn apply_aggregate_order_by(storage: &Storage, rows: &[Row], order_by: &[OrderItem]) -> Result<()> {
+    for order_item in order_by {
+        match &order_item.item.expression {
+            ReturnExpression::Variable(_) => {}
+            expression => {
+                count_value(storage, rows, expression)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn count_property_values(

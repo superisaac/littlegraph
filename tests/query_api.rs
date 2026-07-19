@@ -555,6 +555,27 @@ fn query_orders_by_returned_count_expressions() {
 }
 
 #[test]
+fn query_orders_by_non_projected_count_expression_for_aggregate_return() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN count(n) AS total ORDER BY count(*)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["total".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_scalar_literals() {
     let fixture = Fixture::new();
 
@@ -1528,7 +1549,6 @@ fn query_rejects_unsupported_read_features() {
         "MATCH (a)-[r*]->(b) RETURN a, b",
         "MATCH (a)-[*]->(b) RETURN a, b",
         "MATCH (n:Person) RETURN count(n), n",
-        "MATCH (n:Person) RETURN count(n) ORDER BY count(*)",
     ] {
         let error = graph
             .query(query, Params::new())

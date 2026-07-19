@@ -114,8 +114,12 @@ fn validate_aggregate_returns(returns: &[ReturnItem]) -> Result<()> {
 }
 
 fn return_item_is_aggregate(item: &ReturnItem) -> bool {
+    return_expression_is_count(&item.expression)
+}
+
+fn return_expression_is_count(expression: &ReturnExpression) -> bool {
     matches!(
-        item.expression,
+        expression,
         ReturnExpression::CountStar
             | ReturnExpression::CountVariable(_)
             | ReturnExpression::CountDistinctVariable(_)
@@ -146,11 +150,14 @@ fn validate_order_by(
             validate_order_expression(&order_item.item.expression, bound_variables)?;
         }
 
-        if !matches_alias
-            && !returns
-                .iter()
-                .any(|return_item| return_expression_matches(return_item, &order_item.item))
-        {
+        let matches_return = returns
+            .iter()
+            .any(|return_item| return_expression_matches(return_item, &order_item.item));
+        let allowed_non_projected_aggregate =
+            return_expression_is_count(&order_item.item.expression)
+                && returns.iter().all(return_item_is_aggregate);
+
+        if !matches_alias && !matches_return && !allowed_non_projected_aggregate {
             return Err(Error::Validation(format!(
                 "ORDER BY item `{}` must also appear in RETURN",
                 return_column(&order_item.item)
@@ -932,9 +939,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_order_by_count_expression() {
+    fn accepts_non_projected_order_by_count_expression_for_aggregate_returns() {
         let query =
             parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(*)").expect("parse query");
+
+        let plan = plan(query).expect("plan aggregate order");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn accepts_non_projected_order_by_count_forms_for_aggregate_returns() {
+        for query in [
+            "MATCH (n:Person) RETURN count(*) ORDER BY count(n)",
+            "MATCH (n:Person) RETURN count(*) ORDER BY count(DISTINCT n)",
+            "MATCH (n:Person) RETURN count(*) ORDER BY count(n.name)",
+            "MATCH (n:Person) RETURN count(*) ORDER BY count(DISTINCT n.name)",
+        ] {
+            let plan = plan(parse_query(query).expect("parse query")).expect("plan query");
+
+            assert_eq!(plan.order_by.len(), 1);
+        }
+    }
+
+    #[test]
+    fn rejects_non_projected_order_by_count_expression_for_non_aggregate_returns() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN n.name ORDER BY count(*)").expect("parse query");
 
         let error = plan(query).expect_err("ORDER BY aggregate expression");
 
@@ -977,36 +1008,6 @@ mod tests {
             parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(m)").expect("parse query");
 
         let error = plan(query).expect_err("ORDER BY count unbound variable");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
-    }
-
-    #[test]
-    fn rejects_order_by_count_distinct_expression_not_returned() {
-        let query = parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(DISTINCT n)")
-            .expect("parse query");
-
-        let error = plan(query).expect_err("ORDER BY count distinct not returned");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
-    }
-
-    #[test]
-    fn rejects_order_by_count_property_expression_not_returned() {
-        let query =
-            parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(n.name)").expect("parse");
-
-        let error = plan(query).expect_err("ORDER BY count property not returned");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
-    }
-
-    #[test]
-    fn rejects_order_by_count_distinct_property_expression_not_returned() {
-        let query = parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(DISTINCT n.name)")
-            .expect("parse");
-
-        let error = plan(query).expect_err("ORDER BY count distinct property not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
