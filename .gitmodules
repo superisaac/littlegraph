@@ -1,0 +1,3 @@
+[submodule "vendors/neo4j"]
+	path = vendors/neo4j
+	url = https://github.com/neo4j/neo4j.git
