@@ -176,6 +176,40 @@ fn query_returns_count_zero_for_no_matches() {
 }
 
 #[test]
+fn query_orders_by_returned_count_expressions() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph();
+
+    let star = graph
+        .query(
+            "MATCH (n:Person) RETURN count(*) ORDER BY count(*)",
+            Params::new(),
+        )
+        .expect("query");
+    let variable = graph
+        .query(
+            "MATCH (n:Person) RETURN count(n) AS total ORDER BY count(n)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(star.columns, vec!["count(*)".to_string()]);
+    assert_eq!(
+        star.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+    assert_eq!(variable.columns, vec!["total".to_string()]);
+    assert_eq!(
+        variable.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_scalar_literals() {
     let fixture = Fixture::new();
 

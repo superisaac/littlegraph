@@ -171,9 +171,9 @@ fn validate_order_expression(
         | ReturnExpression::ElementId(_) => {
             validate_order_graph_function(expression, bound_variables)
         }
-        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Validation(
-            "ORDER BY aggregate expressions are not supported".to_string(),
-        )),
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => {
+            validate_order_count_expression(expression, bound_variables)
+        }
     }
 }
 
@@ -200,6 +200,27 @@ fn validate_order_graph_function(
         Err(Error::Validation(format!(
             "ORDER BY variable `{variable}` is not bound by the MATCH pattern"
         )))
+    }
+}
+
+fn validate_order_count_expression(
+    expression: &ReturnExpression,
+    bound_variables: &[String],
+) -> Result<()> {
+    match expression {
+        ReturnExpression::CountStar => Ok(()),
+        ReturnExpression::CountVariable(variable) => {
+            if bound_variables.iter().any(|bound| bound == variable) {
+                Ok(())
+            } else {
+                Err(Error::Validation(format!(
+                    "ORDER BY variable `{variable}` is not bound by the MATCH pattern"
+                )))
+            }
+        }
+        _ => Err(Error::Execution(
+            "non-count expression passed to count validation".to_string(),
+        )),
     }
 }
 
@@ -728,6 +749,30 @@ mod tests {
             parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(*)").expect("parse query");
 
         let error = plan(query).expect_err("ORDER BY aggregate expression");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
+    fn accepts_order_by_returned_count_expressions() {
+        let star =
+            parse_query("MATCH (n:Person) RETURN count(*) ORDER BY count(*)").expect("parse query");
+        let variable =
+            parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(n)").expect("parse query");
+
+        let star_plan = plan(star).expect("plan count star order");
+        let variable_plan = plan(variable).expect("plan count variable order");
+
+        assert_eq!(star_plan.order_by.len(), 1);
+        assert_eq!(variable_plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn rejects_order_by_count_unbound_variable() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(m)").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY count unbound variable");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
