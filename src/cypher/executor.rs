@@ -148,6 +148,10 @@ fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> 
             validate_operand_parameter_refs(left, params)?;
             validate_operand_parameter_refs(right, params)
         }
+        Predicate::In { item, list } => {
+            validate_operand_parameter_refs(item, params)?;
+            validate_operand_parameter_refs(list, params)
+        }
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             validate_predicate_parameter_refs(left, params)?;
             validate_predicate_parameter_refs(right, params)
@@ -288,6 +292,9 @@ fn evaluate_predicate(
             let right = evaluate_operand(storage, row, right, params)?;
             Ok(compare_values(&left, *operator, &right))
         }
+        Predicate::In { .. } => Err(Error::UnsupportedQueryFeature(
+            "WHERE IN predicates are parsed but not executed yet".to_string(),
+        )),
         Predicate::And(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
             && evaluate_predicate(storage, row, right, params)?),
         Predicate::Or(left, right) => Ok(evaluate_predicate(storage, row, left, params)?

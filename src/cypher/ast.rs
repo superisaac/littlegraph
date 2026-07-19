@@ -65,6 +65,10 @@ pub enum Predicate {
         operator: ComparisonOperator,
         right: Operand,
     },
+    In {
+        item: Operand,
+        list: Operand,
+    },
     And(Box<Predicate>, Box<Predicate>),
     Or(Box<Predicate>, Box<Predicate>),
     Not(Box<Predicate>),

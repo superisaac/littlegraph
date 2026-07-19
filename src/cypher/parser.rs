@@ -342,12 +342,65 @@ fn build_comparison_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
             build_predicate(predicate)
         }
         Rule::null_predicate => build_null_predicate(inner),
+        Rule::in_predicate => build_in_predicate(inner),
         Rule::comparison => build_comparison(inner),
         Rule::bare_operand_predicate => Err(Error::UnsupportedQueryFeature(
             "bare WHERE operands are not supported".to_string(),
         )),
         rule => Err(Error::Parse(format!("unexpected predicate rule: {rule:?}"))),
     }
+}
+
+fn build_in_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
+    let mut item = None;
+    let mut list = None;
+
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::operand => item = Some(build_operand(inner)?),
+            Rule::in_rhs => list = Some(build_in_rhs(inner)?),
+            Rule::kw_in => {}
+            rule => {
+                return Err(Error::Parse(format!(
+                    "unexpected rule while parsing IN predicate: {rule:?}"
+                )))
+            }
+        }
+    }
+
+    Ok(Predicate::In {
+        item: item.ok_or_else(|| Error::Parse("IN predicate is missing item".to_string()))?,
+        list: list.ok_or_else(|| Error::Parse("IN predicate is missing list".to_string()))?,
+    })
+}
+
+fn build_in_rhs(pair: Pair<'_, Rule>) -> Result<Operand> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("IN right-hand side is empty".to_string()))?;
+
+    match inner.as_rule() {
+        Rule::parameter => {
+            let parameter = inner
+                .into_inner()
+                .next()
+                .ok_or_else(|| Error::Parse("IN parameter is missing a name".to_string()))?;
+            Ok(Operand::Parameter(parameter.as_str().to_string()))
+        }
+        Rule::list_literal => build_list_literal(inner).map(Operand::Literal),
+        rule => Err(Error::Parse(format!(
+            "unexpected IN right-hand side: {rule:?}"
+        ))),
+    }
+}
+
+fn build_list_literal(pair: Pair<'_, Rule>) -> Result<Value> {
+    pair.into_inner()
+        .filter(|pair| pair.as_rule() == Rule::literal)
+        .map(build_literal)
+        .collect::<Result<Vec<_>>>()
+        .map(Value::List)
 }
 
 fn build_null_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
@@ -738,7 +791,7 @@ fn flush_non_write_token(token: &mut String) {
 #[cfg(test)]
 mod tests {
     use crate::cypher::ast::{
-        Direction, Expression, NodePattern, OrderDirection, Predicate, PropertyPredicate,
+        Direction, Expression, NodePattern, Operand, OrderDirection, Predicate, PropertyPredicate,
         RelationshipPattern, ReturnItem, RowCount,
     };
     use crate::error::Error;
@@ -949,6 +1002,54 @@ mod tests {
             is_not_null.predicate,
             Some(Predicate::IsNotNull(_))
         ));
+    }
+
+    #[test]
+    fn parses_where_in_list_literal() {
+        let query = parse_query("MATCH (n) WHERE n.name IN ['Alice', 'Bob'] RETURN n")
+            .expect("parse query");
+
+        assert!(matches!(
+            query.predicate,
+            Some(Predicate::In {
+                item: Operand::Property { .. },
+                list: Operand::Literal(Value::List(_)),
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_where_in_parameter() {
+        let query = parse_query("MATCH (n) WHERE n.name IN $names RETURN n").expect("parse query");
+
+        assert!(matches!(
+            query.predicate,
+            Some(Predicate::In {
+                list: Operand::Parameter(ref name),
+                ..
+            }) if name == "names"
+        ));
+    }
+
+    #[test]
+    fn parses_where_in_empty_list_and_case_insensitive_keyword() {
+        let query = parse_query("MATCH (n) WHERE n.name iN [] RETURN n").expect("parse query");
+
+        assert!(matches!(
+            query.predicate,
+            Some(Predicate::In {
+                list: Operand::Literal(Value::List(ref values)),
+                ..
+            }) if values.is_empty()
+        ));
+    }
+
+    #[test]
+    fn parses_not_grouped_where_in() {
+        let query = parse_query("MATCH (n) WHERE NOT (n.name IN ['Alice']) RETURN n")
+            .expect("parse query");
+
+        assert!(matches!(query.predicate, Some(Predicate::Not(_))));
     }
 
     #[test]
