@@ -7,6 +7,7 @@ use crate::api::{Params, QueryResult, Record};
 use crate::cypher::ast::{
     ComparisonOperator, Direction, Expression, NodePattern, Operand, OrderDirection, OrderItem,
     Pattern, Predicate, PropertyPredicate, RelationshipPattern, ReturnItem, RowCount,
+    StringOperator,
 };
 use crate::cypher::planner::Plan;
 use crate::error::{Error, Result};
@@ -152,7 +153,7 @@ fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> 
             validate_operand_parameter_refs(item, params)?;
             validate_in_list_parameter_ref(list, params)
         }
-        Predicate::StringPredicate { left, right, .. } => {
+        Predicate::StringMatch { left, right, .. } => {
             validate_operand_parameter_refs(left, params)?;
             validate_operand_parameter_refs(right, params)
         }
@@ -317,9 +318,15 @@ fn evaluate_predicate(
             let list_value = evaluate_operand(storage, row, list, params)?;
             evaluate_in_predicate(list, &item, &list_value)
         }
-        Predicate::StringPredicate { .. } => Err(Error::UnsupportedQueryFeature(
-            "WHERE string predicates are parsed but not executed yet".to_string(),
-        )),
+        Predicate::StringMatch {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_operand(storage, row, left, params)?;
+            let right = evaluate_operand(storage, row, right, params)?;
+            Ok(evaluate_string_predicate(&left, *operator, &right))
+        }
         Predicate::And(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
             && evaluate_predicate(storage, row, right, params)?),
         Predicate::Or(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
@@ -422,6 +429,18 @@ fn evaluate_in_predicate(list_operand: &Operand, item: &Value, list: &Value) -> 
 
 fn values_equal_for_in(left: &Value, right: &Value) -> bool {
     left == right || numeric_ordering(left, right) == Some(Ordering::Equal)
+}
+
+fn evaluate_string_predicate(left: &Value, operator: StringOperator, right: &Value) -> bool {
+    let (Value::String(left), Value::String(right)) = (left, right) else {
+        return false;
+    };
+
+    match operator {
+        StringOperator::StartsWith => left.starts_with(right),
+        StringOperator::EndsWith => left.ends_with(right),
+        StringOperator::Contains => left.contains(right),
+    }
 }
 
 fn numeric_or_scalar_ordering(left: &Value, right: &Value) -> Option<Ordering> {
@@ -1025,6 +1044,108 @@ mod tests {
 
         assert!(
             matches!(error, Error::Validation(message) if message.contains("IN") && message.contains("names"))
+        );
+    }
+
+    #[test]
+    fn where_string_predicates_filter_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let starts = parse_and_plan("MATCH (n:Person) WHERE n.name STARTS WITH 'A' RETURN n.name");
+        let ends = parse_and_plan("MATCH (n:Person) WHERE n.name ENDS WITH 'l' RETURN n.name");
+        let contains = parse_and_plan(
+            "MATCH (n:Person) WHERE n.name CONTAINS 'o' RETURN n.name ORDER BY n.name",
+        );
+
+        let starts = execute(&storage, starts, &Params::new()).expect("starts");
+        let ends = execute(&storage, ends, &Params::new()).expect("ends");
+        let contains = execute(&storage, contains, &Params::new()).expect("contains");
+
+        assert_eq!(
+            starts
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::String("Alice".to_string())]
+        );
+        assert_eq!(
+            ends.rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::String("Carol".to_string())]
+        );
+        assert_eq!(
+            contains
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn where_string_predicate_uses_parameter_and_not() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) WHERE NOT (n.name STARTS WITH $prefix) RETURN n.name ORDER BY n.name",
+        );
+        let params = Params::from([("prefix".to_string(), Value::String("A".to_string()))]);
+
+        let result = execute(&storage, plan, &params).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Bob".to_string()),
+                Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn where_string_predicate_non_string_operands_are_false() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let left_non_string =
+            parse_and_plan("MATCH (n:Person) WHERE n.age CONTAINS '3' RETURN n.name");
+        let right_non_string =
+            parse_and_plan("MATCH (n:Person) WHERE n.name CONTAINS n.age RETURN n.name");
+
+        let left_non_string =
+            execute(&storage, left_non_string, &Params::new()).expect("execute query");
+        let right_non_string =
+            execute(&storage, right_non_string, &Params::new()).expect("execute query");
+
+        assert!(left_non_string.rows.is_empty());
+        assert!(right_non_string.rows.is_empty());
+    }
+
+    #[test]
+    fn where_string_predicate_allows_operands_on_both_sides() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE 'Alice' ENDS WITH n.name RETURN n.name");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::String("Alice".to_string())]
         );
     }
 

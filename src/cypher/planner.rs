@@ -150,7 +150,7 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
             validate_operand(item, bound_variables)?;
             validate_operand(list, bound_variables)
         }
-        Predicate::StringPredicate { left, right, .. } => {
+        Predicate::StringMatch { left, right, .. } => {
             validate_operand(left, bound_variables)?;
             validate_operand(right, bound_variables)
         }
@@ -305,7 +305,7 @@ mod tests {
 
         assert!(matches!(
             plan.predicate,
-            Some(Predicate::StringPredicate { .. })
+            Some(Predicate::StringMatch { .. })
         ));
     }
 

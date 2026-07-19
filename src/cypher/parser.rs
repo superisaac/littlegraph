@@ -426,7 +426,7 @@ fn build_string_predicate(pair: Pair<'_, Rule>) -> Result<Predicate> {
         ));
     }
 
-    Ok(Predicate::StringPredicate {
+    Ok(Predicate::StringMatch {
         left: operands.remove(0),
         operator: operator
             .ok_or_else(|| Error::Parse("string predicate is missing operator".to_string()))?,
@@ -1103,21 +1103,19 @@ mod tests {
     fn parses_where_string_predicates() {
         let starts =
             parse_query("MATCH (n) WHERE n.name STARTS WITH 'Al' RETURN n").expect("parse");
-        let ends =
-            parse_query("MATCH (n) WHERE n.name ENDS WITH $suffix RETURN n").expect("parse");
-        let contains =
-            parse_query("MATCH (n) WHERE n.name CONTAINS 'li' RETURN n").expect("parse");
+        let ends = parse_query("MATCH (n) WHERE n.name ENDS WITH $suffix RETURN n").expect("parse");
+        let contains = parse_query("MATCH (n) WHERE n.name CONTAINS 'li' RETURN n").expect("parse");
 
         assert!(matches!(
             starts.predicate,
-            Some(Predicate::StringPredicate {
+            Some(Predicate::StringMatch {
                 operator: StringOperator::StartsWith,
                 ..
             })
         ));
         assert!(matches!(
             ends.predicate,
-            Some(Predicate::StringPredicate {
+            Some(Predicate::StringMatch {
                 operator: StringOperator::EndsWith,
                 right: Operand::Parameter(ref name),
                 ..
@@ -1125,7 +1123,7 @@ mod tests {
         ));
         assert!(matches!(
             contains.predicate,
-            Some(Predicate::StringPredicate {
+            Some(Predicate::StringMatch {
                 operator: StringOperator::Contains,
                 ..
             })

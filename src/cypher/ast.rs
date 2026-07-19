@@ -69,7 +69,7 @@ pub enum Predicate {
         item: Operand,
         list: Operand,
     },
-    StringPredicate {
+    StringMatch {
         left: Operand,
         operator: StringOperator,
         right: Operand,

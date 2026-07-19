@@ -246,6 +246,69 @@ fn query_rejects_where_in_non_list_parameter_when_boolean_short_circuits() {
 }
 
 #[test]
+fn query_filters_with_where_string_predicates() {
+    let fixture = Fixture::new();
+
+    let starts = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.name STARTS WITH 'A' RETURN n.name",
+            Params::new(),
+        )
+        .expect("starts");
+    let contains = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.name CONTAINS 'o' RETURN n.name ORDER BY n.name",
+            Params::new(),
+        )
+        .expect("contains");
+
+    assert_eq!(
+        starts
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::String("Alice".to_string())]
+    );
+    assert_eq!(
+        contains
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Bob".to_string()),
+            Value::String("Carol".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_filters_with_where_string_predicate_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("suffix".to_string(), Value::String("l".to_string()))]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.name ENDS WITH $suffix RETURN n.name",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::String("Carol".to_string())]
+    );
+}
+
+#[test]
 fn query_rejects_unsupported_where_bare_operand() {
     let fixture = Fixture::new();
 
