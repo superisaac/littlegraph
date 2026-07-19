@@ -22,9 +22,9 @@ pub struct Plan {
 pub fn plan(query: Query) -> Result<Plan> {
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
-    let returns = explicit_returns(&query.returns)?;
+    let returns = expand_returns(&query.returns, &bound_variables);
 
-    for return_item in returns {
+    for return_item in &returns {
         if !bound_variables
             .iter()
             .any(|variable| variable == &return_item.variable)
@@ -37,7 +37,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     }
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
-    validate_order_by(&query.order_by, returns, &bound_variables)?;
+    validate_order_by(&query.order_by, &returns, &bound_variables)?;
     validate_row_count("SKIP", query.skip.as_ref())?;
     validate_row_count("LIMIT", query.limit.as_ref())?;
 
@@ -45,7 +45,7 @@ pub fn plan(query: Query) -> Result<Plan> {
         pattern: query.pattern,
         predicate: query.predicate,
         distinct: query.distinct,
-        returns: returns.to_vec(),
+        returns,
         order_by: query.order_by,
         skip: query.skip,
         limit: query.limit,
@@ -53,12 +53,18 @@ pub fn plan(query: Query) -> Result<Plan> {
     })
 }
 
-fn explicit_returns(returns: &ReturnProjection) -> Result<&[ReturnItem]> {
+fn expand_returns(returns: &ReturnProjection, bound_variables: &[String]) -> Vec<ReturnItem> {
     match returns {
-        ReturnProjection::Items(items) => Ok(items),
-        ReturnProjection::Star => Err(Error::UnsupportedQueryFeature(
-            "RETURN * is parsed but not planned yet".to_string(),
-        )),
+        ReturnProjection::Items(items) => items.clone(),
+        ReturnProjection::Star => bound_variables
+            .iter()
+            .cloned()
+            .map(|variable| ReturnItem {
+                variable,
+                property: None,
+                alias: None,
+            })
+            .collect(),
     }
 }
 
@@ -286,6 +292,44 @@ mod tests {
         assert_eq!(plan.returns[1].variable, "r");
         assert_eq!(plan.returns[2].variable, "b");
         assert_eq!(plan.returns[2].property.as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn expands_return_star_to_bound_variables() {
+        let query = parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN *").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(
+            plan.returns
+                .iter()
+                .map(|item| item.variable.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "r", "b"]
+        );
+        assert!(plan
+            .returns
+            .iter()
+            .all(|item| item.property.is_none() && item.alias.is_none()));
+    }
+
+    #[test]
+    fn accepts_order_by_expanded_return_star_variable() {
+        let query =
+            parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN * ORDER BY a").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn rejects_order_by_property_with_return_star_only() {
+        let query = parse_query("MATCH (n:Person) RETURN * ORDER BY n.name").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY property is not projected");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
 
     #[test]
