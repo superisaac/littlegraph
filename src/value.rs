@@ -32,6 +32,34 @@ pub struct RelationshipValue {
     pub properties: Properties,
 }
 
+impl NodeValue {
+    pub fn new(id: String, labels: Vec<String>, properties: Properties) -> Self {
+        Self {
+            id,
+            labels,
+            properties,
+        }
+    }
+}
+
+impl RelationshipValue {
+    pub fn new(
+        id: String,
+        start: String,
+        end: String,
+        r#type: String,
+        properties: Properties,
+    ) -> Self {
+        Self {
+            id,
+            start,
+            end,
+            r#type,
+            properties,
+        }
+    }
+}
+
 impl Value {
     pub fn from_json(value: serde_json::Value) -> Result<Self> {
         match value {
