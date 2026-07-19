@@ -119,6 +119,7 @@ pub enum ReturnExpression {
     Scalar(Expression),
     Labels(String),
     Type(String),
+    Properties(String),
     CountStar,
     CountVariable(String),
 }
