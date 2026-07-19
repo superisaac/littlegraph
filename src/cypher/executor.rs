@@ -703,6 +703,7 @@ fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Re
             count_distinct_property_values(storage, rows, variable, key)?
         }
         ReturnExpression::Variable(_)
+        | ReturnExpression::Star
         | ReturnExpression::Property { .. }
         | ReturnExpression::Scalar(_)
         | ReturnExpression::Labels(_)
@@ -759,6 +760,9 @@ fn count_distinct_property_values(
 
 fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params) -> Result<Value> {
     match &item.expression {
+        ReturnExpression::Star => Err(Error::Execution(
+            "RETURN * should be expanded before execution".to_string(),
+        )),
         ReturnExpression::Variable(variable) => {
             let binding = row.get(variable).ok_or_else(|| {
                 Error::Execution(format!(
@@ -931,6 +935,7 @@ fn expression_column(item: &ReturnItem) -> String {
 
 fn return_expression_column(expression: &ReturnExpression) -> String {
     match expression {
+        ReturnExpression::Star => "*".to_string(),
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
         ReturnExpression::Scalar(expression) => scalar_expression_column(expression),

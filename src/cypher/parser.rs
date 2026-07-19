@@ -582,19 +582,31 @@ fn build_return_projection(return_clause: Pair<'_, Rule>) -> Result<ReturnProjec
         .into_inner()
         .find(|pair| pair.as_rule() == Rule::return_projection)
         .ok_or_else(|| Error::Parse("RETURN clause is missing projection".to_string()))?;
-    let projection = projection
+    let items = projection
         .into_inner()
         .next()
         .ok_or_else(|| Error::Parse("RETURN projection is empty".to_string()))?;
 
-    match projection.as_rule() {
-        Rule::star_return => Ok(ReturnProjection::Star),
-        Rule::return_items => projection
-            .into_inner()
-            .filter(|pair| pair.as_rule() == Rule::return_item)
-            .map(build_return_item)
-            .collect::<Result<Vec<_>>>()
-            .map(ReturnProjection::Items),
+    match items.as_rule() {
+        Rule::return_items => {
+            let items = items
+                .into_inner()
+                .filter(|pair| pair.as_rule() == Rule::return_item)
+                .map(build_return_item)
+                .collect::<Result<Vec<_>>>()?;
+
+            if matches!(
+                items.as_slice(),
+                [ReturnItem {
+                    expression: ReturnExpression::Star,
+                    alias: None
+                }]
+            ) {
+                Ok(ReturnProjection::Star)
+            } else {
+                Ok(ReturnProjection::Items(items))
+            }
+        }
         rule => Err(Error::Parse(format!(
             "unexpected RETURN projection: {rule:?}"
         ))),
@@ -702,6 +714,7 @@ fn build_return_item(return_item: Pair<'_, Rule>) -> Result<ReturnItem> {
 
     for pair in return_item.into_inner() {
         match pair.as_rule() {
+            Rule::star_return => expression = Some(ReturnExpression::Star),
             Rule::return_expression => expression = Some(build_return_expression(pair)?),
             Rule::identifier if saw_as => {
                 alias = Some(pair.as_str().to_string());
@@ -1426,13 +1439,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mixed_return_star_and_items() {
-        let error = parse_query("MATCH (n) RETURN *, n").expect_err("mixed star return");
+    fn parses_mixed_return_star_and_items() {
+        let query = parse_query("MATCH (n) RETURN *, n.name").expect("parse query");
+        let returns = return_items(&query);
 
-        assert!(matches!(
-            error,
-            Error::Parse(_) | Error::UnsupportedQueryFeature(_)
-        ));
+        assert_eq!(returns[0].expression, ReturnExpression::Star);
+        assert_eq!(
+            returns[1].expression,
+            ReturnExpression::Property {
+                variable: "n".to_string(),
+                key: "name".to_string(),
+            }
+        );
     }
 
     #[test]

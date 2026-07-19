@@ -114,6 +114,7 @@ pub struct ReturnItem {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReturnExpression {
+    Star,
     Variable(String),
     Property { variable: String, key: String },
     Scalar(Expression),

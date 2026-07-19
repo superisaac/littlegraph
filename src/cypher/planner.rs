@@ -49,20 +49,31 @@ pub fn plan(query: Query) -> Result<Plan> {
 
 fn expand_returns(returns: &ReturnProjection, bound_variables: &[String]) -> Vec<ReturnItem> {
     match returns {
-        ReturnProjection::Items(items) => items.clone(),
-        ReturnProjection::Star => bound_variables
+        ReturnProjection::Items(items) => items
             .iter()
-            .cloned()
-            .map(|variable| ReturnItem {
-                expression: ReturnExpression::Variable(variable),
-                alias: None,
+            .flat_map(|item| match item.expression {
+                ReturnExpression::Star => expanded_star_items(bound_variables),
+                _ => vec![item.clone()],
             })
             .collect(),
+        ReturnProjection::Star => expanded_star_items(bound_variables),
     }
+}
+
+fn expanded_star_items(bound_variables: &[String]) -> Vec<ReturnItem> {
+    bound_variables
+        .iter()
+        .cloned()
+        .map(|variable| ReturnItem {
+            expression: ReturnExpression::Variable(variable),
+            alias: None,
+        })
+        .collect()
 }
 
 fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result<()> {
     match &item.expression {
+        ReturnExpression::Star => Ok(()),
         ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
             validate_return_variable(variable, bound_variables)
         }
@@ -167,6 +178,7 @@ fn validate_order_expression(
     bound_variables: &[String],
 ) -> Result<()> {
     match expression {
+        ReturnExpression::Star => Err(Error::Validation("ORDER BY * is not supported".to_string())),
         ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
             if bound_variables.iter().any(|bound| bound == variable) {
                 Ok(())
@@ -280,6 +292,7 @@ fn return_column(item: &ReturnItem) -> String {
 
 fn return_expression_column(expression: &ReturnExpression) -> String {
     match expression {
+        ReturnExpression::Star => "*".to_string(),
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
         ReturnExpression::Scalar(expression) => scalar_expression_column(expression),
