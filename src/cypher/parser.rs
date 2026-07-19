@@ -178,6 +178,7 @@ fn build_relationship_pattern(relationship: Pair<'_, Rule>) -> Result<Relationsh
 
     let mut variable = None;
     let mut types = Vec::new();
+    let mut variable_length = false;
     let mut properties = Vec::new();
 
     for pair in detail.into_inner() {
@@ -190,6 +191,7 @@ fn build_relationship_pattern(relationship: Pair<'_, Rule>) -> Result<Relationsh
                     .map(|pair| pair.as_str().to_string())
                     .collect();
             }
+            Rule::variable_length => variable_length = true,
             Rule::property_map => properties = build_property_map(pair)?,
             rule => {
                 return Err(Error::Parse(format!(
@@ -203,6 +205,7 @@ fn build_relationship_pattern(relationship: Pair<'_, Rule>) -> Result<Relationsh
         variable,
         types,
         direction,
+        variable_length,
         properties,
     })
 }
@@ -1119,6 +1122,7 @@ mod tests {
                 variable: Some("r".to_string()),
                 types: vec!["KNOWS".to_string()],
                 direction: Direction::Outgoing,
+                variable_length: false,
                 properties: vec![PropertyPredicate {
                     key: "since".to_string(),
                     expression: Expression::Parameter("since".to_string()),
@@ -1196,6 +1200,29 @@ mod tests {
                 key: "deleted".to_string(),
                 expression: Expression::Literal(Value::Null),
             }]
+        );
+    }
+
+    #[test]
+    fn parses_variable_length_relationship_patterns() {
+        let anonymous =
+            parse_query("MATCH (a)-[*]->(b) RETURN b").expect("parse anonymous variable length");
+        let named =
+            parse_query("MATCH (a)-[r*]->(b) RETURN b").expect("parse named variable length");
+        let typed =
+            parse_query("MATCH (a)-[:KNOWS*]->(b) RETURN b").expect("parse typed variable length");
+
+        assert!(anonymous.pattern.chains[0].relationship.variable_length);
+        assert_eq!(anonymous.pattern.chains[0].relationship.variable, None);
+        assert!(named.pattern.chains[0].relationship.variable_length);
+        assert_eq!(
+            named.pattern.chains[0].relationship.variable.as_deref(),
+            Some("r")
+        );
+        assert!(typed.pattern.chains[0].relationship.variable_length);
+        assert_eq!(
+            typed.pattern.chains[0].relationship.types,
+            vec!["KNOWS".to_string()]
         );
     }
 

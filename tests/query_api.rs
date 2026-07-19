@@ -666,6 +666,53 @@ fn query_groups_count_by_node_entity() {
 }
 
 #[test]
+fn query_matches_variable_length_relationship_endpoints() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Carol'})-[*]->(b:Person) RETURN b.name ORDER BY b.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["b.name".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![
+            Record {
+                values: vec![Value::String("Alice".to_string())],
+            },
+            Record {
+                values: vec![Value::String("Bob".to_string())],
+            },
+        ]
+    );
+}
+
+#[test]
+fn query_matches_typed_variable_length_relationships() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[:KNOWS*]->(b:Person) RETURN b.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["b.name".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::String("Bob".to_string())],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_multiple_count_expressions() {
     let fixture = Fixture::new();
 
@@ -1668,23 +1715,18 @@ fn query_rejects_unsupported_read_features() {
     let fixture = Fixture::new();
     let graph = fixture.graph();
 
-    for query in [
-        "OPTIONAL MATCH (n:Person) RETURN n",
-        "MATCH (a)-[r*]->(b) RETURN a, b",
-        "MATCH (a)-[*]->(b) RETURN a, b",
-    ] {
-        let error = graph
-            .query(query, Params::new())
-            .expect_err("unsupported read feature should be rejected");
+    let query = "OPTIONAL MATCH (n:Person) RETURN n";
+    let error = graph
+        .query(query, Params::new())
+        .expect_err("unsupported read feature should be rejected");
 
-        assert!(
-            matches!(
-                error,
-                Error::Parse(_) | Error::UnsupportedQueryFeature(_) | Error::Validation(_)
-            ),
-            "expected Parse, UnsupportedQueryFeature, or Validation for {query}, got {error:?}"
-        );
-    }
+    assert!(
+        matches!(
+            error,
+            Error::Parse(_) | Error::UnsupportedQueryFeature(_) | Error::Validation(_)
+        ),
+        "expected Parse, UnsupportedQueryFeature, or Validation for {query}, got {error:?}"
+    );
 }
 
 struct Fixture {

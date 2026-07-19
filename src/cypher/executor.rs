@@ -50,39 +50,17 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
             })?;
             let source_id = bound_node(row, left_variable)?;
 
-            for relationship_id in
-                relationship_ids_for_direction(storage, source_id, chain.relationship.direction)
-            {
-                let relationship = storage_relationship(storage, relationship_id)?;
-                let Some(endpoint_id) =
-                    endpoint_for_direction(relationship, source_id, chain.relationship.direction)
-                else {
-                    return Err(Error::Execution(format!(
-                        "relationship {} is not connected to node {}",
-                        relationship.id, source_id
-                    )));
-                };
-                let endpoint = storage_node(storage, endpoint_id)?;
-
-                if !relationship_matches(relationship, &chain.relationship, params)? {
-                    continue;
-                }
-                if !node_matches(endpoint, &chain.node, params)? {
-                    continue;
-                }
-
-                let mut next_row = row.clone();
-                if !bind_relationship(
-                    &mut next_row,
-                    chain.relationship.variable.as_ref(),
-                    relationship.id,
-                )? {
-                    continue;
-                }
-                if !bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
-                    continue;
-                }
-                next_rows.push(next_row);
+            if chain.relationship.variable_length {
+                expand_variable_length_chain(
+                    storage,
+                    params,
+                    chain,
+                    row,
+                    source_id,
+                    &mut next_rows,
+                )?;
+            } else {
+                expand_fixed_length_chain(storage, params, chain, row, source_id, &mut next_rows)?;
             }
         }
 
@@ -249,6 +227,111 @@ fn relationship_ids_for_direction(
             ids
         }
     }
+}
+
+fn expand_fixed_length_chain(
+    storage: &Storage,
+    params: &Params,
+    chain: &crate::cypher::ast::PatternChain,
+    row: &Row,
+    source_id: NodeId,
+    next_rows: &mut Vec<Row>,
+) -> Result<()> {
+    for relationship_id in
+        relationship_ids_for_direction(storage, source_id, chain.relationship.direction)
+    {
+        let relationship = storage_relationship(storage, relationship_id)?;
+        let Some(endpoint_id) =
+            endpoint_for_direction(relationship, source_id, chain.relationship.direction)
+        else {
+            return Err(Error::Execution(format!(
+                "relationship {} is not connected to node {}",
+                relationship.id, source_id
+            )));
+        };
+        let endpoint = storage_node(storage, endpoint_id)?;
+
+        if !relationship_matches(relationship, &chain.relationship, params)? {
+            continue;
+        }
+        if !node_matches(endpoint, &chain.node, params)? {
+            continue;
+        }
+
+        let mut next_row = row.clone();
+        if !bind_relationship(
+            &mut next_row,
+            chain.relationship.variable.as_ref(),
+            relationship.id,
+        )? {
+            continue;
+        }
+        if !bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
+            continue;
+        }
+        next_rows.push(next_row);
+    }
+
+    Ok(())
+}
+
+fn expand_variable_length_chain(
+    storage: &Storage,
+    params: &Params,
+    chain: &crate::cypher::ast::PatternChain,
+    row: &Row,
+    source_id: NodeId,
+    next_rows: &mut Vec<Row>,
+) -> Result<()> {
+    let mut path = Vec::new();
+    expand_variable_length_from(storage, params, chain, row, source_id, &mut path, next_rows)
+}
+
+fn expand_variable_length_from(
+    storage: &Storage,
+    params: &Params,
+    chain: &crate::cypher::ast::PatternChain,
+    row: &Row,
+    source_id: NodeId,
+    path: &mut Vec<RelationshipId>,
+    next_rows: &mut Vec<Row>,
+) -> Result<()> {
+    for relationship_id in
+        relationship_ids_for_direction(storage, source_id, chain.relationship.direction)
+    {
+        if path.contains(&relationship_id) {
+            continue;
+        }
+
+        let relationship = storage_relationship(storage, relationship_id)?;
+        if !relationship_matches(relationship, &chain.relationship, params)? {
+            continue;
+        }
+
+        let Some(endpoint_id) =
+            endpoint_for_direction(relationship, source_id, chain.relationship.direction)
+        else {
+            return Err(Error::Execution(format!(
+                "relationship {} is not connected to node {}",
+                relationship.id, source_id
+            )));
+        };
+
+        path.push(relationship_id);
+
+        let endpoint = storage_node(storage, endpoint_id)?;
+        if node_matches(endpoint, &chain.node, params)? {
+            let mut next_row = row.clone();
+            if bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
+                next_rows.push(next_row);
+            }
+        }
+
+        expand_variable_length_from(storage, params, chain, row, endpoint_id, path, next_rows)?;
+        path.pop();
+    }
+
+    Ok(())
 }
 
 fn endpoint_for_direction(

@@ -36,6 +36,7 @@ pub struct RelationshipPattern {
     pub variable: Option<String>,
     pub types: Vec<String>,
     pub direction: Direction,
+    pub variable_length: bool,
     pub properties: Vec<PropertyPredicate>,
 }
 

@@ -46,8 +46,9 @@ relationship_pattern = { incoming_relationship | outgoing_relationship | undirec
 incoming_relationship = { "<-" ~ relationship_detail ~ "-" }
 outgoing_relationship = { "-" ~ relationship_detail ~ "->" }
 undirected_relationship = { "-" ~ relationship_detail ~ "-" }
-relationship_detail = { "[" ~ identifier? ~ relationship_types? ~ property_map? ~ "]" }
+relationship_detail = { "[" ~ identifier? ~ relationship_types? ~ variable_length? ~ property_map? ~ "]" }
 relationship_types = { ":" ~ identifier ~ ("|" ~ ":"? ~ identifier)* }
+variable_length = { "*" }
 
 property_map = { "{" ~ (property_pair ~ ("," ~ property_pair)*)? ~ "}" }
 property_pair = { identifier ~ ":" ~ expression }
