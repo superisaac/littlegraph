@@ -53,7 +53,10 @@ fn validate_order_by(
     bound_variables: &[String],
 ) -> Result<()> {
     for order_item in order_by {
-        if !bound_variables
+        let matches_alias = order_by_matches_alias(&order_item.item, returns);
+
+        if !matches_alias
+            && !bound_variables
             .iter()
             .any(|variable| variable == &order_item.item.variable)
         {
@@ -63,9 +66,10 @@ fn validate_order_by(
             )));
         }
 
-        if !returns
+        if !matches_alias
+            && !returns
             .iter()
-            .any(|return_item| return_item == &order_item.item)
+            .any(|return_item| return_expression_matches(return_item, &order_item.item))
         {
             return Err(Error::Validation(format!(
                 "ORDER BY item `{}` must also appear in RETURN",
@@ -75,6 +79,20 @@ fn validate_order_by(
     }
 
     Ok(())
+}
+
+fn return_expression_matches(left: &ReturnItem, right: &ReturnItem) -> bool {
+    left.variable == right.variable && left.property == right.property
+}
+
+fn order_by_matches_alias(order_item: &ReturnItem, returns: &[ReturnItem]) -> bool {
+    if order_item.property.is_some() {
+        return false;
+    }
+
+    returns
+        .iter()
+        .any(|return_item| return_item.alias.as_deref() == Some(order_item.variable.as_str()))
 }
 
 fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
@@ -98,9 +116,14 @@ fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
 }
 
 fn return_column(item: &ReturnItem) -> String {
-    item.property.as_ref().map_or_else(
-        || item.variable.clone(),
-        |property| format!("{}.{}", item.variable, property),
+    item.alias.as_ref().map_or_else(
+        || {
+            item.property.as_ref().map_or_else(
+                || item.variable.clone(),
+                |property| format!("{}.{}", item.variable, property),
+            )
+        },
+        Clone::clone,
     )
 }
 
@@ -283,6 +306,36 @@ mod tests {
 
         assert_eq!(plan.order_by.len(), 2);
         assert!(plan.limit.is_some());
+    }
+
+    #[test]
+    fn accepts_order_by_return_alias() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name AS name ORDER BY name")
+            .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn accepts_order_by_original_expression_when_return_has_alias() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name AS name ORDER BY n.name")
+            .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unknown_order_by_alias() {
+        let query = parse_query("MATCH (n:Person) RETURN n.name AS name ORDER BY missing")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("unknown alias");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
 
     #[test]
