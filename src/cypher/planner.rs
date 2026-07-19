@@ -148,10 +148,7 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
         }
         Predicate::In { item, list } => {
             validate_operand(item, bound_variables)?;
-            validate_operand(list, bound_variables)?;
-            Err(Error::UnsupportedQueryFeature(
-                "WHERE IN predicates are parsed but not planned yet".to_string(),
-            ))
+            validate_operand(list, bound_variables)
         }
         Predicate::And(left, right) | Predicate::Or(left, right) => {
             validate_predicate(left, bound_variables)?;
@@ -245,7 +242,7 @@ fn bind_variable(
 
 #[cfg(test)]
 mod tests {
-    use crate::cypher::ast::RowCount;
+    use crate::cypher::ast::{Predicate, RowCount};
     use crate::cypher::parser::parse_query;
     use crate::error::Error;
 
@@ -283,6 +280,26 @@ mod tests {
         let plan = plan(query).expect("plan query");
 
         assert!(plan.predicate.is_some());
+    }
+
+    #[test]
+    fn accepts_where_in_bound_property_and_parameter_list() {
+        let query = parse_query("MATCH (n:Person) WHERE n.name IN $names RETURN n.name")
+            .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert!(matches!(plan.predicate, Some(Predicate::In { .. })));
+    }
+
+    #[test]
+    fn rejects_where_in_unbound_left_variable() {
+        let query = parse_query("MATCH (n:Person) WHERE missing.name IN ['Alice'] RETURN n.name")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("unbound IN left variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("missing")));
     }
 
     #[test]
