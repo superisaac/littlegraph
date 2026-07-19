@@ -1,10 +1,11 @@
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 spacing = _{ (" " | "\t" | "\r" | "\n")* }
 
-query = { SOI ~ match_clause ~ where_clause? ~ return_clause ~ order_clause? ~ skip_clause? ~ limit_clause? ~ EOI }
+query = { SOI ~ match_clause ~ where_clause? ~ with_star_clause? ~ return_clause ~ order_clause? ~ skip_clause? ~ limit_clause? ~ EOI }
 
 match_clause = { kw_match ~ pattern }
 where_clause = { kw_where ~ predicate }
+with_star_clause = { kw_with ~ star_return }
 return_clause = { kw_return ~ kw_distinct? ~ return_projection }
 return_projection = { return_items }
 return_items = { return_item ~ ("," ~ return_item)* }

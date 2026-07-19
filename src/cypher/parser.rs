@@ -56,6 +56,7 @@ fn build_query(query: Pair<'_, Rule>) -> Result<Query> {
                     })?;
                 predicate = Some(build_predicate(predicate_pair)?);
             }
+            Rule::with_star_clause => {}
             Rule::return_clause => {
                 distinct = pair
                     .clone()
@@ -1421,6 +1422,32 @@ mod tests {
         assert_eq!(query.order_by.len(), 1);
         assert_eq!(query.skip, Some(RowCount::Literal(1)));
         assert_eq!(query.limit, Some(RowCount::Literal(2)));
+    }
+
+    #[test]
+    fn parses_with_star_pass_through() {
+        let query = parse_query("MATCH (n) WITH * RETURN n").expect("parse query");
+
+        assert_eq!(variable_expression(&return_items(&query)[0]), "n");
+    }
+
+    #[test]
+    fn parses_where_before_with_star() {
+        let query =
+            parse_query("MATCH (n) WHERE n.active = true WITH * RETURN n").expect("parse query");
+
+        assert!(query.predicate.is_some());
+        assert_eq!(variable_expression(&return_items(&query)[0]), "n");
+    }
+
+    #[test]
+    fn rejects_explicit_with_items() {
+        let error = parse_query("MATCH (n) WITH n RETURN n").expect_err("explicit WITH items");
+
+        assert!(matches!(
+            error,
+            Error::Parse(_) | Error::UnsupportedQueryFeature(_)
+        ));
     }
 
     #[test]
