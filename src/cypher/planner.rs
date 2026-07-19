@@ -28,6 +28,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     for return_item in &returns {
         validate_return_item(return_item, &bound_variables)?;
     }
+    validate_aggregate_returns(&returns)?;
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
     validate_order_by(&query.order_by, &returns, &bound_variables)?;
@@ -65,12 +66,28 @@ fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result
         ReturnExpression::Variable(variable) | ReturnExpression::Property { variable, .. } => {
             validate_return_variable(variable, bound_variables)
         }
-        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => {
-            Err(Error::UnsupportedQueryFeature(
-                "RETURN count is parsed but not planned yet".to_string(),
-            ))
+        ReturnExpression::CountStar => Ok(()),
+        ReturnExpression::CountVariable(variable) => {
+            validate_return_variable(variable, bound_variables)
         }
     }
+}
+
+fn validate_aggregate_returns(returns: &[ReturnItem]) -> Result<()> {
+    if returns.iter().any(return_item_is_aggregate) && returns.len() != 1 {
+        Err(Error::Validation(
+            "aggregate RETURN items cannot be mixed with other return items".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn return_item_is_aggregate(item: &ReturnItem) -> bool {
+    matches!(
+        item.expression,
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_)
+    )
 }
 
 fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Result<()> {
@@ -365,6 +382,36 @@ mod tests {
         let plan = plan(query).expect("plan query");
 
         assert_eq!(plan.order_by.len(), 1);
+    }
+
+    #[test]
+    fn accepts_return_count_expressions() {
+        let star = plan(parse_query("MATCH (n:Person) RETURN count(*)").expect("parse query"))
+            .expect("plan count star");
+        let variable =
+            plan(parse_query("MATCH (n:Person) RETURN count(n) AS total").expect("parse query"))
+                .expect("plan count variable");
+
+        assert_eq!(star.returns.len(), 1);
+        assert_eq!(variable.returns.len(), 1);
+    }
+
+    #[test]
+    fn rejects_return_count_unbound_variable() {
+        let query = parse_query("MATCH (n:Person) RETURN count(m)").expect("parse query");
+
+        let error = plan(query).expect_err("unbound count variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("m")));
+    }
+
+    #[test]
+    fn rejects_mixed_aggregate_and_non_aggregate_returns() {
+        let query = parse_query("MATCH (n:Person) RETURN count(n), n").expect("parse query");
+
+        let error = plan(query).expect_err("mixed aggregate return");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
     }
 
     #[test]
