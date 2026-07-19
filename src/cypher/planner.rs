@@ -2,23 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use crate::cypher::ast::{Pattern, Query, ReturnItem};
+use crate::cypher::ast::{Operand, Pattern, Predicate, Query, ReturnItem};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub pattern: Pattern,
+    pub predicate: Option<Predicate>,
     pub returns: Vec<ReturnItem>,
     pub bound_variables: Vec<String>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if query.predicate.is_some() {
-        return Err(Error::UnsupportedQueryFeature(
-            "WHERE clauses are parsed but not planned yet".to_string(),
-        ));
-    }
-
     let bound_variables = collect_bound_variables(&query.pattern)?;
 
     for return_item in &query.returns {
@@ -33,11 +28,59 @@ pub fn plan(query: Query) -> Result<Plan> {
         }
     }
 
+    validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
+
     Ok(Plan {
         pattern: query.pattern,
+        predicate: query.predicate,
         returns: query.returns,
         bound_variables,
     })
+}
+
+fn validate_predicate_variables(
+    predicate: Option<&Predicate>,
+    bound_variables: &[String],
+) -> Result<()> {
+    if let Some(predicate) = predicate {
+        validate_predicate(predicate, bound_variables)?;
+    }
+
+    Ok(())
+}
+
+fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Result<()> {
+    match predicate {
+        Predicate::Comparison { left, right, .. } => {
+            validate_operand(left, bound_variables)?;
+            validate_operand(right, bound_variables)
+        }
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            validate_predicate(left, bound_variables)?;
+            validate_predicate(right, bound_variables)
+        }
+        Predicate::Not(inner) => validate_predicate(inner, bound_variables),
+        Predicate::IsNull(operand) | Predicate::IsNotNull(operand) => {
+            validate_operand(operand, bound_variables)
+        }
+    }
+}
+
+fn validate_operand(operand: &Operand, bound_variables: &[String]) -> Result<()> {
+    let variable = match operand {
+        Operand::Property { variable, .. } | Operand::Variable(variable) => Some(variable),
+        Operand::Literal(_) | Operand::Parameter(_) => None,
+    };
+
+    if let Some(variable) = variable {
+        if !bound_variables.iter().any(|bound| bound == variable) {
+            return Err(Error::Validation(format!(
+                "WHERE variable `{variable}` is not bound by the MATCH pattern"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn collect_bound_variables(pattern: &Pattern) -> Result<Vec<String>> {
@@ -130,6 +173,36 @@ mod tests {
         assert_eq!(plan.returns[1].variable, "r");
         assert_eq!(plan.returns[2].variable, "b");
         assert_eq!(plan.returns[2].property.as_deref(), Some("name"));
+    }
+
+    #[test]
+    fn accepts_where_variables_bound_by_pattern() {
+        let query =
+            parse_query("MATCH (n)-[r]->(m) WHERE n.age >= 18 AND r.since IS NOT NULL RETURN m")
+                .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert!(plan.predicate.is_some());
+    }
+
+    #[test]
+    fn rejects_where_property_variable_not_bound_by_pattern() {
+        let query =
+            parse_query("MATCH (n) WHERE missing.name = 'Alice' RETURN n").expect("parse query");
+
+        let error = plan(query).expect_err("unbound WHERE variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("missing")));
+    }
+
+    #[test]
+    fn rejects_where_entity_variable_not_bound_by_pattern() {
+        let query = parse_query("MATCH (n) WHERE missing IS NULL RETURN n").expect("parse query");
+
+        let error = plan(query).expect_err("unbound WHERE variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("missing")));
     }
 
     #[test]

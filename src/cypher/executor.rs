@@ -1,10 +1,12 @@
 #![allow(dead_code)]
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{Params, QueryResult, Record};
 use crate::cypher::ast::{
-    Direction, Expression, NodePattern, Pattern, PropertyPredicate, RelationshipPattern, ReturnItem,
+    ComparisonOperator, Direction, Expression, NodePattern, Operand, Pattern, Predicate,
+    PropertyPredicate, RelationshipPattern, ReturnItem,
 };
 use crate::cypher::planner::Plan;
 use crate::error::{Error, Result};
@@ -82,6 +84,19 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
         }
 
         rows = next_rows;
+    }
+
+    if let Some(predicate) = &plan.predicate {
+        rows = rows
+            .into_iter()
+            .filter_map(
+                |row| match evaluate_predicate(storage, &row, predicate, params) {
+                    Ok(true) => Some(Ok(row)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
     }
 
     let columns = plan.returns.iter().map(return_column).collect();
@@ -213,6 +228,128 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
             .get(name)
             .cloned()
             .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`"))),
+    }
+}
+
+fn evaluate_predicate(
+    storage: &Storage,
+    row: &Row,
+    predicate: &Predicate,
+    params: &Params,
+) -> Result<bool> {
+    match predicate {
+        Predicate::Comparison {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_operand(storage, row, left, params)?;
+            let right = evaluate_operand(storage, row, right, params)?;
+            Ok(compare_values(&left, *operator, &right))
+        }
+        Predicate::And(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
+            && evaluate_predicate(storage, row, right, params)?),
+        Predicate::Or(left, right) => Ok(evaluate_predicate(storage, row, left, params)?
+            || evaluate_predicate(storage, row, right, params)?),
+        Predicate::Not(inner) => Ok(!evaluate_predicate(storage, row, inner, params)?),
+        Predicate::IsNull(operand) => {
+            Ok(evaluate_operand(storage, row, operand, params)? == Value::Null)
+        }
+        Predicate::IsNotNull(operand) => {
+            Ok(evaluate_operand(storage, row, operand, params)? != Value::Null)
+        }
+    }
+}
+
+fn evaluate_operand(
+    storage: &Storage,
+    row: &Row,
+    operand: &Operand,
+    params: &Params,
+) -> Result<Value> {
+    match operand {
+        Operand::Literal(value) => Ok(value.clone()),
+        Operand::Parameter(name) => params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`"))),
+        Operand::Property { variable, key } => property_value(storage, row, variable, key),
+        Operand::Variable(variable) => binding_value(storage, row, variable),
+    }
+}
+
+fn property_value(storage: &Storage, row: &Row, variable: &str, key: &str) -> Result<Value> {
+    match row.get(variable) {
+        Some(Binding::Node(node_id)) => Ok(storage_node(storage, *node_id)?
+            .properties
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)),
+        Some(Binding::Relationship(relationship_id)) => {
+            Ok(storage_relationship(storage, *relationship_id)?
+                .properties
+                .get(key)
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
+        None => Err(Error::Validation(format!(
+            "variable `{variable}` is not bound"
+        ))),
+    }
+}
+
+fn binding_value(storage: &Storage, row: &Row, variable: &str) -> Result<Value> {
+    match row.get(variable) {
+        Some(Binding::Node(node_id)) => Ok(node_value(storage_node(storage, *node_id)?)),
+        Some(Binding::Relationship(relationship_id)) => {
+            relationship_value(storage, storage_relationship(storage, *relationship_id)?)
+        }
+        None => Err(Error::Validation(format!(
+            "variable `{variable}` is not bound"
+        ))),
+    }
+}
+
+fn compare_values(left: &Value, operator: ComparisonOperator, right: &Value) -> bool {
+    match operator {
+        ComparisonOperator::Equal => {
+            left == right || numeric_ordering(left, right) == Some(Ordering::Equal)
+        }
+        ComparisonOperator::NotEqual => {
+            left != right && numeric_ordering(left, right) != Some(Ordering::Equal)
+        }
+        ComparisonOperator::LessThan => {
+            numeric_or_scalar_ordering(left, right) == Some(Ordering::Less)
+        }
+        ComparisonOperator::LessThanOrEqual => matches!(
+            numeric_or_scalar_ordering(left, right),
+            Some(Ordering::Less | Ordering::Equal)
+        ),
+        ComparisonOperator::GreaterThan => {
+            numeric_or_scalar_ordering(left, right) == Some(Ordering::Greater)
+        }
+        ComparisonOperator::GreaterThanOrEqual => matches!(
+            numeric_or_scalar_ordering(left, right),
+            Some(Ordering::Greater | Ordering::Equal)
+        ),
+    }
+}
+
+fn numeric_or_scalar_ordering(left: &Value, right: &Value) -> Option<Ordering> {
+    numeric_ordering(left, right).or_else(|| match (left, right) {
+        (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
+        (Value::Boolean(left), Value::Boolean(right)) => Some(left.cmp(right)),
+        _ => None,
+    })
+}
+
+fn numeric_ordering(left: &Value, right: &Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(right)),
+        (Value::Integer(left), Value::Float(right)) => (*left as f64).partial_cmp(right),
+        (Value::Float(left), Value::Integer(right)) => left.partial_cmp(&(*right as f64)),
+        (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
+        _ => None,
     }
 }
 
@@ -448,7 +585,11 @@ mod tests {
                 Value::Node(NodeValue::new(
                     "alice".to_string(),
                     vec!["Person".to_string()],
-                    props([("name", Value::String("Alice".to_string()))]),
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(30)),
+                        ("name", Value::String("Alice".to_string())),
+                    ]),
                 )),
                 Value::Relationship(RelationshipValue::new(
                     "knows-1".to_string(),
@@ -460,7 +601,11 @@ mod tests {
                 Value::Node(NodeValue::new(
                     "bob".to_string(),
                     vec!["Person".to_string()],
-                    props([("name", Value::String("Bob".to_string()))]),
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(17)),
+                        ("name", Value::String("Bob".to_string())),
+                    ]),
                 )),
             ]
         );
@@ -471,6 +616,73 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let plan = parse_and_plan("MATCH (a:Person {name: $name}) RETURN a.name");
+
+        let error = execute(&storage, plan, &Params::new()).expect_err("missing parameter");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("name")));
+    }
+
+    #[test]
+    fn where_filters_by_property_equality_with_parameter() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE n.name = $name RETURN n.name");
+        let params = Params::from([("name".to_string(), Value::String("Alice".to_string()))]);
+
+        let result = execute(&storage, plan, &params).expect("execute query");
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            vec![Value::String("Alice".to_string())]
+        );
+    }
+
+    #[test]
+    fn where_filters_by_numeric_comparison_and_boolean_logic() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan =
+            parse_and_plan("MATCH (n:Person) WHERE n.age >= 18 AND n.active = true RETURN n.name");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            vec![Value::String("Alice".to_string())]
+        );
+    }
+
+    #[test]
+    fn where_filters_with_not_or_and_null_checks() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) WHERE NOT n.deleted IS NOT NULL OR n.name = 'Bob' RETURN n.name",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.rows.len(), 2);
+    }
+
+    #[test]
+    fn where_missing_property_is_null() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE n.deleted IS NULL RETURN n.name");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.rows.len(), 2);
+    }
+
+    #[test]
+    fn where_missing_parameter_is_validation_error() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE n.name = $name RETURN n.name");
 
         let error = execute(&storage, plan, &Params::new()).expect_err("missing parameter");
 
@@ -495,9 +707,9 @@ mod tests {
             write(
                 &nodes_path,
                 [
-                    r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice"}}"#,
-                    r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob"}}"#,
-                    r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol"}}"#,
+                    r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice","age":30,"active":true}}"#,
+                    r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob","age":17,"active":true}}"#,
+                    r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol","age":41,"active":false,"deleted":true}}"#,
                 ],
             );
             write(

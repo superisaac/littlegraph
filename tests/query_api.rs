@@ -80,12 +80,84 @@ fn unbound_return_variable_is_validation_error() {
 }
 
 #[test]
+fn query_filters_with_where_property_equality_parameter() {
+    let fixture = Fixture::new();
+    let params = Params::from([("name".to_string(), Value::String("Alice".to_string()))]);
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.name = $name RETURN n.name",
+            params,
+        )
+        .expect("query");
+
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].values,
+        vec![Value::String("Alice".to_string())]
+    );
+}
+
+#[test]
+fn query_filters_with_where_numeric_and_boolean_predicates() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.age >= 18 AND n.active = true RETURN n.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].values,
+        vec![Value::String("Alice".to_string())]
+    );
+}
+
+#[test]
+fn query_filters_relationships_with_where_null_check() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n)-[r:KNOWS]->(m) WHERE r.reviewed IS NULL RETURN m.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0].values,
+        vec![Value::String("Bob".to_string())]
+    );
+}
+
+#[test]
+fn query_rejects_unsupported_where_bare_operand() {
+    let fixture = Fixture::new();
+
+    let error = fixture
+        .graph()
+        .query("MATCH (n) WHERE n.name RETURN n", Params::new())
+        .expect_err("bare WHERE operand");
+
+    assert!(matches!(
+        error,
+        Error::Parse(_) | Error::UnsupportedQueryFeature(_)
+    ));
+}
+
+#[test]
 fn query_rejects_unsupported_read_features() {
     let fixture = Fixture::new();
     let graph = fixture.graph();
 
     for query in [
-        "MATCH (n:Person) WHERE n.name = 'Alice' RETURN n",
         "MATCH (n:Person) RETURN n.name ORDER BY n.name",
         "MATCH (n:Person) RETURN n LIMIT 1",
         "OPTIONAL MATCH (n:Person) RETURN n",
@@ -118,8 +190,8 @@ impl Fixture {
         write(
             &nodes_path,
             [
-                r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice"}}"#,
-                r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob"}}"#,
+                r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice","age":30,"active":true}}"#,
+                r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob","age":17,"active":true}}"#,
                 r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol"}}"#,
             ],
         );
