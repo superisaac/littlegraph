@@ -110,4 +110,5 @@ pub enum OrderDirection {
 pub enum Limit {
     Literal(i64),
     Parameter(String),
+    InvalidLiteral(String),
 }

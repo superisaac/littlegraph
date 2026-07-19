@@ -10,7 +10,7 @@ order_clause = { kw_order ~ kw_by ~ order_item ~ ("," ~ order_item)* }
 order_item = { return_item ~ order_direction? }
 order_direction = { kw_asc | kw_desc }
 limit_clause = { kw_limit ~ limit_value }
-limit_value = { parameter | integer }
+limit_value = { parameter | literal }
 
 predicate = { or_predicate }
 or_predicate = { and_predicate ~ (kw_or ~ and_predicate)* }

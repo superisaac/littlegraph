@@ -501,11 +501,7 @@ fn build_limit(limit_value: Pair<'_, Rule>) -> Result<Limit> {
         .ok_or_else(|| Error::Parse("LIMIT value is empty".to_string()))?;
 
     match inner.as_rule() {
-        Rule::integer => inner
-            .as_str()
-            .parse::<i64>()
-            .map(Limit::Literal)
-            .map_err(|error| Error::Parse(format!("invalid LIMIT integer: {error}"))),
+        Rule::literal => build_limit_literal(inner),
         Rule::parameter => {
             let parameter = inner
                 .into_inner()
@@ -514,6 +510,22 @@ fn build_limit(limit_value: Pair<'_, Rule>) -> Result<Limit> {
             Ok(Limit::Parameter(parameter.as_str().to_string()))
         }
         rule => Err(Error::Parse(format!("unexpected LIMIT value: {rule:?}"))),
+    }
+}
+
+fn build_limit_literal(literal: Pair<'_, Rule>) -> Result<Limit> {
+    let inner = literal
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("LIMIT literal is empty".to_string()))?;
+
+    match inner.as_rule() {
+        Rule::integer => inner
+            .as_str()
+            .parse::<i64>()
+            .map(Limit::Literal)
+            .map_err(|error| Error::Parse(format!("invalid LIMIT integer: {error}"))),
+        _ => Ok(Limit::InvalidLiteral(inner.as_str().to_string())),
     }
 }
 

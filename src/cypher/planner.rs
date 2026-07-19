@@ -75,11 +75,19 @@ fn validate_order_by(
 }
 
 fn validate_limit(limit: Option<&Limit>) -> Result<()> {
-    if let Some(Limit::Literal(value)) = limit {
-        if *value < 0 {
-            return Err(Error::Validation(
-                "LIMIT literal must be a non-negative integer".to_string(),
-            ));
+    if let Some(limit) = limit {
+        match limit {
+            Limit::Literal(value) if *value < 0 => {
+                return Err(Error::Validation(
+                    "LIMIT literal must be a non-negative integer".to_string(),
+                ))
+            }
+            Limit::InvalidLiteral(value) => {
+                return Err(Error::Validation(format!(
+                    "LIMIT literal `{value}` must be a non-negative integer"
+                )))
+            }
+            Limit::Literal(_) | Limit::Parameter(_) => {}
         }
     }
 
@@ -300,6 +308,22 @@ mod tests {
         let error = plan(query).expect_err("negative limit");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("LIMIT")));
+    }
+
+    #[test]
+    fn rejects_invalid_literal_limit_types_as_validation_errors() {
+        for query in [
+            "MATCH (n:Person) RETURN n.name LIMIT 1.5",
+            "MATCH (n:Person) RETURN n.name LIMIT true",
+            "MATCH (n:Person) RETURN n.name LIMIT null",
+            "MATCH (n:Person) RETURN n.name LIMIT 'two'",
+        ] {
+            let query = parse_query(query).expect("parse query");
+
+            let error = plan(query).expect_err("invalid limit literal");
+
+            assert!(matches!(error, Error::Validation(message) if message.contains("LIMIT")));
+        }
     }
 
     #[test]

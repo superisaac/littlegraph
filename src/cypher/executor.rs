@@ -466,6 +466,9 @@ fn apply_limit(rows: &mut Vec<Record>, limit: Option<&Limit>, params: &Params) -
 fn resolve_limit(limit: &Limit, params: &Params) -> Result<usize> {
     match limit {
         Limit::Literal(value) => usize_limit(*value),
+        Limit::InvalidLiteral(value) => Err(Error::Validation(format!(
+            "LIMIT literal `{value}` must be a non-negative integer"
+        ))),
         Limit::Parameter(name) => {
             let value = params
                 .get(name)
