@@ -696,6 +696,10 @@ fn query_rejects_unsupported_read_features() {
         "OPTIONAL MATCH (n:Person) RETURN n",
         "MATCH (a)-[r*]->(b) RETURN a, b",
         "MATCH (a)-[*]->(b) RETURN a, b",
+        "MATCH (n:Person) RETURN *, n",
+        "MATCH (n:Person) RETURN n.*",
+        "MATCH (n:Person) RETURN count(n)",
+        "MATCH (n:Person) WITH * RETURN n",
     ] {
         let error = graph
             .query(query, Params::new())
