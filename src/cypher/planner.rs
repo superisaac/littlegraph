@@ -495,9 +495,14 @@ mod tests {
         let variable =
             plan(parse_query("MATCH (n:Person) RETURN count(n) AS total").expect("parse query"))
                 .expect("plan count variable");
+        let distinct = plan(
+            parse_query("MATCH (n:Person) RETURN count(DISTINCT n) AS total").expect("parse query"),
+        )
+        .expect("plan count distinct variable");
 
         assert_eq!(star.returns.len(), 1);
         assert_eq!(variable.returns.len(), 1);
+        assert_eq!(distinct.returns.len(), 1);
     }
 
     #[test]
@@ -744,8 +749,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_return_count_distinct_unbound_variable() {
+        let query = parse_query("MATCH (n:Person) RETURN count(DISTINCT m)").expect("parse query");
+
+        let error = plan(query).expect_err("unbound count distinct variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("m")));
+    }
+
+    #[test]
     fn rejects_mixed_aggregate_and_non_aggregate_returns() {
         let query = parse_query("MATCH (n:Person) RETURN count(n), n").expect("parse query");
+
+        let error = plan(query).expect_err("mixed aggregate return");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+    }
+
+    #[test]
+    fn rejects_mixed_count_distinct_and_non_aggregate_returns() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN count(DISTINCT n), n").expect("parse query");
 
         let error = plan(query).expect_err("mixed aggregate return");
 
@@ -768,12 +792,17 @@ mod tests {
             parse_query("MATCH (n:Person) RETURN count(*) ORDER BY count(*)").expect("parse query");
         let variable =
             parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(n)").expect("parse query");
+        let distinct =
+            parse_query("MATCH (n:Person) RETURN count(DISTINCT n) ORDER BY count(DISTINCT n)")
+                .expect("parse query");
 
         let star_plan = plan(star).expect("plan count star order");
         let variable_plan = plan(variable).expect("plan count variable order");
+        let distinct_plan = plan(distinct).expect("plan count distinct variable order");
 
         assert_eq!(star_plan.order_by.len(), 1);
         assert_eq!(variable_plan.order_by.len(), 1);
+        assert_eq!(distinct_plan.order_by.len(), 1);
     }
 
     #[test]
@@ -782,6 +811,16 @@ mod tests {
             parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(m)").expect("parse query");
 
         let error = plan(query).expect_err("ORDER BY count unbound variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
+    fn rejects_order_by_count_distinct_expression_not_returned() {
+        let query = parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(DISTINCT n)")
+            .expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY count distinct not returned");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
     }
