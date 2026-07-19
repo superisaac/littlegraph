@@ -249,6 +249,94 @@ fn query_skips_ordered_results() {
 }
 
 #[test]
+fn query_returns_alias_columns_and_orders_by_alias() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name AS name ORDER BY name DESC",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["name".to_string()]);
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Carol".to_string()),
+            Value::String("Bob".to_string()),
+            Value::String("Alice".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_orders_by_original_expression_when_return_has_alias() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name AS name ORDER BY n.name DESC",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["name".to_string()]);
+    assert_eq!(
+        result
+            .rows
+            .iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Value::String("Carol".to_string()),
+            Value::String("Bob".to_string()),
+            Value::String("Alice".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn query_returns_multiple_alias_columns() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name AS name, n.age AS age ORDER BY age DESC LIMIT 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["name".to_string(), "age".to_string()]);
+    assert_eq!(
+        result.rows[0].values,
+        vec![Value::String("Carol".to_string()), Value::Integer(41)]
+    );
+}
+
+#[test]
+fn query_rejects_unknown_order_by_alias() {
+    let fixture = Fixture::new();
+
+    let error = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.name AS name ORDER BY missing",
+            Params::new(),
+        )
+        .expect_err("unknown alias");
+
+    assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+}
+
+#[test]
 fn query_skips_with_parameter_before_limit() {
     let fixture = Fixture::new();
     let params = Params::from([("skip".to_string(), Value::Integer(1))]);

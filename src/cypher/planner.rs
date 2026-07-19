@@ -57,8 +57,8 @@ fn validate_order_by(
 
         if !matches_alias
             && !bound_variables
-            .iter()
-            .any(|variable| variable == &order_item.item.variable)
+                .iter()
+                .any(|variable| variable == &order_item.item.variable)
         {
             return Err(Error::Validation(format!(
                 "ORDER BY variable `{}` is not bound by the MATCH pattern",
@@ -68,8 +68,8 @@ fn validate_order_by(
 
         if !matches_alias
             && !returns
-            .iter()
-            .any(|return_item| return_expression_matches(return_item, &order_item.item))
+                .iter()
+                .any(|return_item| return_expression_matches(return_item, &order_item.item))
         {
             return Err(Error::Validation(format!(
                 "ORDER BY item `{}` must also appear in RETURN",

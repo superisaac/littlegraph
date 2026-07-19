@@ -106,7 +106,7 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
         .map(|row| project_row(storage, row, &plan.returns))
         .collect::<Result<Vec<_>>>()?;
 
-    apply_order_by(&mut rows, &columns, &plan.order_by)?;
+    apply_order_by(&mut rows, &columns, &plan.returns, &plan.order_by)?;
     apply_skip(&mut rows, plan.skip.as_ref(), params)?;
     apply_limit(&mut rows, plan.limit.as_ref(), params)?;
 
@@ -393,18 +393,23 @@ fn numeric_ordering(left: &Value, right: &Value) -> Option<Ordering> {
     }
 }
 
-fn apply_order_by(rows: &mut [Record], columns: &[String], order_by: &[OrderItem]) -> Result<()> {
+fn apply_order_by(
+    rows: &mut [Record],
+    columns: &[String],
+    returns: &[ReturnItem],
+    order_by: &[OrderItem],
+) -> Result<()> {
     let order_columns = order_by
         .iter()
-        .map(|item| {
-            let column = return_column(&item.item);
-            columns
-                .iter()
-                .position(|projected| projected == &column)
-                .ok_or_else(|| {
-                    Error::Execution(format!("ORDER BY item `{column}` was not projected"))
-                })
-                .map(|index| (index, item.direction))
+        .map(|order_item| {
+            let index = order_column_index(&order_item.item, returns)?;
+            columns.get(index).ok_or_else(|| {
+                Error::Execution(format!(
+                    "ORDER BY item `{}` was not projected",
+                    expression_column(&order_item.item)
+                ))
+            })?;
+            Ok((index, order_item.direction))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -589,10 +594,36 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value
 }
 
 fn return_column(item: &ReturnItem) -> String {
+    item.alias
+        .as_ref()
+        .map_or_else(|| expression_column(item), Clone::clone)
+}
+
+fn expression_column(item: &ReturnItem) -> String {
     item.property.as_ref().map_or_else(
         || item.variable.clone(),
         |property| format!("{}.{}", item.variable, property),
     )
+}
+
+fn order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Result<usize> {
+    returns
+        .iter()
+        .position(|return_item| {
+            return_expression_matches(return_item, item)
+                || item.property.is_none()
+                    && return_item.alias.as_deref() == Some(item.variable.as_str())
+        })
+        .ok_or_else(|| {
+            Error::Execution(format!(
+                "ORDER BY item `{}` was not projected",
+                expression_column(item)
+            ))
+        })
+}
+
+fn return_expression_matches(left: &ReturnItem, right: &ReturnItem) -> bool {
+    left.variable == right.variable && left.property == right.property
 }
 
 fn node_value(node: &Node) -> Value {
@@ -938,6 +969,65 @@ mod tests {
                 Value::String("Alice".to_string()),
                 Value::String("Bob".to_string()),
                 Value::String("Carol".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn return_aliases_name_projected_columns() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (n:Person) RETURN n.name AS name, n AS node ORDER BY name LIMIT 1",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["name".to_string(), "node".to_string()]);
+        assert_eq!(result.rows[0].values[0], Value::String("Alice".to_string()));
+    }
+
+    #[test]
+    fn order_by_uses_return_alias() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name AS name ORDER BY name DESC");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Carol".to_string()),
+                Value::String("Bob".to_string()),
+                Value::String("Alice".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_by_uses_original_expression_when_return_has_alias() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN n.name AS name ORDER BY n.name DESC");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["name".to_string()]);
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Value::String("Carol".to_string()),
+                Value::String("Bob".to_string()),
+                Value::String("Alice".to_string()),
             ]
         );
     }

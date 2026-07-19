@@ -981,8 +981,7 @@ mod tests {
 
     #[test]
     fn parses_return_aliases() {
-        let query =
-            parse_query("MATCH (n) RETURN n.name AS name, n AS node").expect("parse query");
+        let query = parse_query("MATCH (n) RETURN n.name AS name, n AS node").expect("parse query");
 
         assert_eq!(query.returns[0].variable, "n");
         assert_eq!(query.returns[0].property.as_deref(), Some("name"));
