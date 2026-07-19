@@ -772,6 +772,15 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mixed_property_wildcard_and_count_returns() {
+        let query = parse_query("MATCH (n:Person) RETURN count(n), n.*").expect("parse query");
+
+        let error = plan(query).expect_err("mixed aggregate return");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+    }
+
+    #[test]
     fn rejects_mixed_keys_and_count_returns() {
         let query = parse_query("MATCH (n:Person) RETURN count(n), keys(n)").expect("parse query");
 
@@ -806,6 +815,27 @@ mod tests {
         let error = plan(query).expect_err("unbound properties variable");
 
         assert!(matches!(error, Error::Validation(message) if message.contains("RETURN")));
+    }
+
+    #[test]
+    fn accepts_return_property_wildcard_bound_variable() {
+        let query = parse_query("MATCH (n:Person) RETURN n.*").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert!(matches!(
+            plan.returns[0].expression,
+            ReturnExpression::PropertyWildcard(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_return_property_wildcard_unbound_variable() {
+        let query = parse_query("MATCH (n:Person) RETURN m.*").expect("parse query");
+
+        let error = plan(query).expect_err("unbound property wildcard variable");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("m")));
     }
 
     #[test]

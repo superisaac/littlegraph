@@ -732,6 +732,38 @@ fn query_returns_properties_function_maps() {
 }
 
 #[test]
+fn query_returns_property_wildcard_maps() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) \
+             RETURN a.*, r.* AS rel_props",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["a.*".to_string(), "rel_props".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::Map(props([
+                    ("active", Value::Boolean(true)),
+                    ("age", Value::Integer(30)),
+                    ("name", Value::String("Alice".to_string())),
+                ])),
+                Value::Map(props([("since", Value::Integer(2020))])),
+            ],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_keys_function_lists() {
     let fixture = Fixture::new();
 
@@ -1495,7 +1527,6 @@ fn query_rejects_unsupported_read_features() {
         "OPTIONAL MATCH (n:Person) RETURN n",
         "MATCH (a)-[r*]->(b) RETURN a, b",
         "MATCH (a)-[*]->(b) RETURN a, b",
-        "MATCH (n:Person) RETURN n.*",
         "MATCH (n:Person) RETURN count(n), n",
         "MATCH (n:Person) RETURN count(n) ORDER BY count(*)",
     ] {
