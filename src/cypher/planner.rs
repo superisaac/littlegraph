@@ -28,7 +28,6 @@ pub fn plan(query: Query) -> Result<Plan> {
     for return_item in &returns {
         validate_return_item(return_item, &bound_variables)?;
     }
-    validate_aggregate_returns(&returns)?;
 
     validate_predicate_variables(query.predicate.as_ref(), &bound_variables)?;
     validate_order_by(&query.order_by, &returns, &bound_variables)?;
@@ -100,16 +99,6 @@ fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result
         ReturnExpression::CountDistinctProperty { variable, .. } => {
             validate_return_variable(variable, bound_variables)
         }
-    }
-}
-
-fn validate_aggregate_returns(returns: &[ReturnItem]) -> Result<()> {
-    if returns.iter().any(return_item_is_aggregate) && returns.len() != 1 {
-        Err(Error::Validation(
-            "aggregate RETURN items cannot be mixed with other return items".to_string(),
-        ))
-    } else {
-        Ok(())
     }
 }
 
@@ -750,60 +739,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mixed_scalar_and_count_returns() {
-        let query = parse_query("MATCH (n:Person) RETURN count(n), 1").expect("parse query");
+    fn accepts_grouped_count_with_supported_group_key_returns() {
+        for query in [
+            "MATCH (n:Person) RETURN count(n), 1",
+            "MATCH (n:Person) RETURN count(n), labels(n)",
+            "MATCH (n:Person) RETURN count(n), properties(n)",
+            "MATCH (n:Person) RETURN count(n), n.*",
+            "MATCH (n:Person) RETURN count(n), keys(n)",
+            "MATCH (n:Person) RETURN count(n), elementId(n)",
+        ] {
+            let plan = plan(parse_query(query).expect("parse query")).expect("plan query");
 
-        let error = plan(query).expect_err("mixed aggregate return");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
-    }
-
-    #[test]
-    fn rejects_mixed_graph_function_and_count_returns() {
-        let query =
-            parse_query("MATCH (n:Person) RETURN count(n), labels(n)").expect("parse query");
-
-        let error = plan(query).expect_err("mixed aggregate return");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
-    }
-
-    #[test]
-    fn rejects_mixed_properties_and_count_returns() {
-        let query =
-            parse_query("MATCH (n:Person) RETURN count(n), properties(n)").expect("parse query");
-
-        let error = plan(query).expect_err("mixed aggregate return");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
-    }
-
-    #[test]
-    fn rejects_mixed_property_wildcard_and_count_returns() {
-        let query = parse_query("MATCH (n:Person) RETURN count(n), n.*").expect("parse query");
-
-        let error = plan(query).expect_err("mixed aggregate return");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
-    }
-
-    #[test]
-    fn rejects_mixed_keys_and_count_returns() {
-        let query = parse_query("MATCH (n:Person) RETURN count(n), keys(n)").expect("parse query");
-
-        let error = plan(query).expect_err("mixed aggregate return");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
-    }
-
-    #[test]
-    fn rejects_mixed_element_id_and_count_returns() {
-        let query =
-            parse_query("MATCH (n:Person) RETURN count(n), elementId(n)").expect("parse query");
-
-        let error = plan(query).expect_err("mixed aggregate return");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+            assert_eq!(plan.returns.len(), 2);
+        }
     }
 
     #[test]
@@ -901,41 +849,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mixed_aggregate_and_non_aggregate_returns() {
+    fn accepts_grouped_count_and_variable_returns() {
         let query = parse_query("MATCH (n:Person) RETURN count(n), n").expect("parse query");
 
-        let error = plan(query).expect_err("mixed aggregate return");
+        let plan = plan(query).expect("plan grouped aggregate return");
 
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+        assert_eq!(plan.returns.len(), 2);
     }
 
     #[test]
-    fn rejects_mixed_count_distinct_and_non_aggregate_returns() {
+    fn accepts_grouped_count_distinct_and_variable_returns() {
         let query =
             parse_query("MATCH (n:Person) RETURN count(DISTINCT n), n").expect("parse query");
 
-        let error = plan(query).expect_err("mixed aggregate return");
+        let plan = plan(query).expect("plan grouped aggregate return");
 
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+        assert_eq!(plan.returns.len(), 2);
     }
 
     #[test]
-    fn rejects_mixed_count_property_and_non_aggregate_returns() {
+    fn accepts_grouped_count_property_and_variable_returns() {
         let query = parse_query("MATCH (n:Person) RETURN count(n.name), n").expect("parse query");
 
-        let error = plan(query).expect_err("mixed aggregate return");
+        let plan = plan(query).expect("plan grouped aggregate return");
 
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+        assert_eq!(plan.returns.len(), 2);
     }
 
     #[test]
-    fn rejects_mixed_count_distinct_property_and_non_aggregate_returns() {
+    fn accepts_grouped_count_distinct_property_and_variable_returns() {
         let query =
             parse_query("MATCH (n:Person) RETURN count(DISTINCT n.name), n").expect("parse query");
 
-        let error = plan(query).expect_err("mixed aggregate return");
+        let plan = plan(query).expect("plan grouped aggregate return");
 
-        assert!(matches!(error, Error::Validation(message) if message.contains("aggregate")));
+        assert_eq!(plan.returns.len(), 2);
+    }
+
+    #[test]
+    fn accepts_multiple_count_returns() {
+        let query = parse_query(
+            "MATCH (n:Person) RETURN count(*), count(n), count(n.name), count(DISTINCT n.name)",
+        )
+        .expect("parse query");
+
+        let plan = plan(query).expect("plan multiple aggregate return");
+
+        assert_eq!(plan.returns.len(), 4);
     }
 
     #[test]

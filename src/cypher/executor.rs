@@ -103,9 +103,9 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
     }
 
     let columns = plan.returns.iter().map(return_column).collect::<Vec<_>>();
-    if let Some(count_item) = single_count_return(&plan.returns) {
-        apply_aggregate_order_by(storage, &rows, &plan.order_by)?;
-        let mut projected_rows = vec![count_record(storage, &rows, count_item)?];
+    if return_items_include_count(&plan.returns) {
+        let mut projected_rows =
+            project_aggregate_rows(storage, &rows, &plan.returns, &plan.order_by, params)?;
         apply_distinct(&mut projected_rows, plan.distinct);
         apply_skip(&mut projected_rows, plan.skip.as_ref(), params)?;
         apply_limit(&mut projected_rows, plan.limit.as_ref(), params)?;
@@ -672,28 +672,170 @@ fn project_row(
         .map(|values| Record { values })
 }
 
-fn single_count_return(returns: &[ReturnItem]) -> Option<&ReturnItem> {
-    let [item] = returns else {
-        return None;
-    };
+fn return_items_include_count(returns: &[ReturnItem]) -> bool {
+    returns
+        .iter()
+        .any(|item| return_expression_is_count(&item.expression))
+}
 
+fn return_expression_is_count(expression: &ReturnExpression) -> bool {
     matches!(
-        item.expression,
+        expression,
         ReturnExpression::CountStar
             | ReturnExpression::CountVariable(_)
             | ReturnExpression::CountDistinctVariable(_)
             | ReturnExpression::CountProperty { .. }
             | ReturnExpression::CountDistinctProperty { .. }
     )
-    .then_some(item)
 }
 
-fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Record> {
-    let count = count_value(storage, rows, &item.expression)?;
+#[derive(Debug)]
+struct AggregateGroup {
+    key_values: Vec<Value>,
+    rows: Vec<Row>,
+}
 
-    Ok(Record {
-        values: vec![Value::Integer(count)],
+#[derive(Debug)]
+struct AggregateProjection {
+    record: Record,
+    order_values: Vec<Value>,
+}
+
+fn project_aggregate_rows(
+    storage: &Storage,
+    rows: &[Row],
+    returns: &[ReturnItem],
+    order_by: &[OrderItem],
+    params: &Params,
+) -> Result<Vec<Record>> {
+    let group_items = returns
+        .iter()
+        .filter(|item| !return_expression_is_count(&item.expression))
+        .collect::<Vec<_>>();
+    let groups = aggregate_groups(storage, rows, &group_items, params)?;
+    let mut projections = groups
+        .iter()
+        .map(|group| aggregate_projection(storage, group, returns, order_by))
+        .collect::<Result<Vec<_>>>()?;
+
+    sort_aggregate_projections(&mut projections, order_by);
+
+    Ok(projections
+        .into_iter()
+        .map(|projection| projection.record)
+        .collect())
+}
+
+fn aggregate_groups(
+    storage: &Storage,
+    rows: &[Row],
+    group_items: &[&ReturnItem],
+    params: &Params,
+) -> Result<Vec<AggregateGroup>> {
+    if group_items.is_empty() {
+        return Ok(vec![AggregateGroup {
+            key_values: Vec::new(),
+            rows: rows.to_vec(),
+        }]);
+    }
+
+    let mut groups = Vec::<AggregateGroup>::new();
+    for row in rows {
+        let key_values = group_items
+            .iter()
+            .map(|item| project_item(storage, row, item, params))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.key_values == key_values)
+        {
+            group.rows.push(row.clone());
+        } else {
+            groups.push(AggregateGroup {
+                key_values,
+                rows: vec![row.clone()],
+            });
+        }
+    }
+
+    Ok(groups)
+}
+
+fn aggregate_projection(
+    storage: &Storage,
+    group: &AggregateGroup,
+    returns: &[ReturnItem],
+    order_by: &[OrderItem],
+) -> Result<AggregateProjection> {
+    let mut key_index = 0;
+    let values = returns
+        .iter()
+        .map(|item| {
+            if return_expression_is_count(&item.expression) {
+                count_value(storage, &group.rows, &item.expression).map(Value::Integer)
+            } else {
+                let value = group.key_values.get(key_index).cloned().ok_or_else(|| {
+                    Error::Execution("aggregate group key is missing".to_string())
+                })?;
+                key_index += 1;
+                Ok(value)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let record = Record { values };
+    let order_values = order_by
+        .iter()
+        .map(|order_item| aggregate_order_value(storage, group, returns, &record, order_item))
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(AggregateProjection {
+        record,
+        order_values,
     })
+}
+
+fn aggregate_order_value(
+    storage: &Storage,
+    group: &AggregateGroup,
+    returns: &[ReturnItem],
+    record: &Record,
+    order_item: &OrderItem,
+) -> Result<Value> {
+    if let Some(index) = aggregate_order_column_index(&order_item.item, returns) {
+        return record.values.get(index).cloned().ok_or_else(|| {
+            Error::Execution(format!(
+                "ORDER BY item `{}` was not projected",
+                expression_column(&order_item.item)
+            ))
+        });
+    }
+
+    count_value(storage, &group.rows, &order_item.item.expression).map(Value::Integer)
+}
+
+fn aggregate_order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Option<usize> {
+    returns.iter().position(|return_item| {
+        return_expression_matches(return_item, item)
+            || matches!(&item.expression, ReturnExpression::Variable(variable) if return_item.alias.as_deref() == Some(variable.as_str()))
+    })
+}
+
+fn sort_aggregate_projections(projections: &mut [AggregateProjection], order_by: &[OrderItem]) {
+    projections.sort_by(|left, right| {
+        for (index, order_item) in order_by.iter().enumerate() {
+            let ordering =
+                compare_sort_values(&left.order_values[index], &right.order_values[index]);
+            let ordering = match order_item.direction {
+                OrderDirection::Ascending => ordering,
+                OrderDirection::Descending => ordering.reverse(),
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+
+        Ordering::Equal
+    });
 }
 
 fn count_value(storage: &Storage, rows: &[Row], expression: &ReturnExpression) -> Result<i64> {
@@ -730,19 +872,6 @@ fn count_value(storage: &Storage, rows: &[Row], expression: &ReturnExpression) -
     };
 
     i64::try_from(count).map_err(|_| Error::Execution("count result exceeds i64 range".to_string()))
-}
-
-fn apply_aggregate_order_by(storage: &Storage, rows: &[Row], order_by: &[OrderItem]) -> Result<()> {
-    for order_item in order_by {
-        match &order_item.item.expression {
-            ReturnExpression::Variable(_) => {}
-            expression => {
-                count_value(storage, rows, expression)?;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 fn count_property_values(

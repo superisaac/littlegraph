@@ -576,6 +576,130 @@ fn query_orders_by_non_projected_count_expression_for_aggregate_return() {
 }
 
 #[test]
+fn query_groups_count_by_property_value() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN n.active, count(n) AS total ORDER BY n.active",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["n.active".to_string(), "total".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![
+            Record {
+                values: vec![Value::Null, Value::Integer(1)],
+            },
+            Record {
+                values: vec![Value::Boolean(true), Value::Integer(2)],
+            },
+        ]
+    );
+}
+
+#[test]
+fn query_groups_count_by_node_entity() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query("MATCH (n:Person) RETURN count(n), n", Params::new())
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["count(n)".to_string(), "n".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![
+            Record {
+                values: vec![
+                    Value::Integer(1),
+                    Value::Node(NodeValue::new(
+                        "alice".to_string(),
+                        vec!["Person".to_string()],
+                        props([
+                            ("active", Value::Boolean(true)),
+                            ("age", Value::Integer(30)),
+                            ("name", Value::String("Alice".to_string())),
+                        ]),
+                    )),
+                ],
+            },
+            Record {
+                values: vec![
+                    Value::Integer(1),
+                    Value::Node(NodeValue::new(
+                        "bob".to_string(),
+                        vec!["Person".to_string()],
+                        props([
+                            ("active", Value::Boolean(true)),
+                            ("age", Value::Integer(17)),
+                            ("name", Value::String("Bob".to_string())),
+                        ]),
+                    )),
+                ],
+            },
+            Record {
+                values: vec![
+                    Value::Integer(1),
+                    Value::Node(NodeValue::new(
+                        "carol".to_string(),
+                        vec!["Person".to_string()],
+                        props([
+                            ("age", Value::Integer(41)),
+                            ("name", Value::String("Carol".to_string())),
+                        ]),
+                    )),
+                ],
+            },
+        ]
+    );
+}
+
+#[test]
+fn query_returns_multiple_count_expressions() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN count(*), count(n), count(n.active), count(DISTINCT n.active)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec![
+            "count(*)".to_string(),
+            "count(n)".to_string(),
+            "count(n.active)".to_string(),
+            "count(DISTINCT n.active)".to_string(),
+        ]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::Integer(3),
+                Value::Integer(3),
+                Value::Integer(2),
+                Value::Integer(1),
+            ],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_scalar_literals() {
     let fixture = Fixture::new();
 
@@ -1548,7 +1672,6 @@ fn query_rejects_unsupported_read_features() {
         "OPTIONAL MATCH (n:Person) RETURN n",
         "MATCH (a)-[r*]->(b) RETURN a, b",
         "MATCH (a)-[*]->(b) RETURN a, b",
-        "MATCH (n:Person) RETURN count(n), n",
     ] {
         let error = graph
             .query(query, Params::new())
