@@ -236,6 +236,48 @@ fn query_returns_count_property_with_default_column() {
 }
 
 #[test]
+fn query_returns_count_distinct_property_with_alias() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN count(DISTINCT n.active) AS active_values",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["active_values".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(1)],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_count_distinct_property_with_default_column() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN count(DISTINCT n.name)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["count(DISTINCT n.name)".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_count_zero_for_no_matches() {
     let fixture = Fixture::new();
 
@@ -290,6 +332,27 @@ fn query_returns_count_property_zero_for_no_matches() {
 }
 
 #[test]
+fn query_returns_count_distinct_property_zero_for_no_matches() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Missing) RETURN count(DISTINCT n.name)",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["count(DISTINCT n.name)".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(0)],
+        }]
+    );
+}
+
+#[test]
 fn query_orders_by_returned_count_expressions() {
     let fixture = Fixture::new();
     let graph = fixture.graph();
@@ -318,6 +381,12 @@ fn query_orders_by_returned_count_expressions() {
             Params::new(),
         )
         .expect("query");
+    let distinct_property = graph
+        .query(
+            "MATCH (n:Person) RETURN count(DISTINCT n.name) AS total ORDER BY count(DISTINCT n.name)",
+            Params::new(),
+        )
+        .expect("query");
 
     assert_eq!(star.columns, vec!["count(*)".to_string()]);
     assert_eq!(
@@ -343,6 +412,13 @@ fn query_orders_by_returned_count_expressions() {
     assert_eq!(property.columns, vec!["total".to_string()]);
     assert_eq!(
         property.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+    assert_eq!(distinct_property.columns, vec!["total".to_string()]);
+    assert_eq!(
+        distinct_property.rows,
         vec![Record {
             values: vec![Value::Integer(3)],
         }]

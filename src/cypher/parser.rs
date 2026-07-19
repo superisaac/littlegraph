@@ -1608,13 +1608,12 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_count_forms() {
-        for query in ["MATCH (n) RETURN count(DISTINCT *)"] {
-            let error = parse_query(query).expect_err("unsupported count form");
-            assert!(matches!(
-                error,
-                Error::Parse(_) | Error::UnsupportedQueryFeature(_)
-            ));
-        }
+        let error =
+            parse_query("MATCH (n) RETURN count(DISTINCT *)").expect_err("unsupported count form");
+        assert!(matches!(
+            error,
+            Error::Parse(_) | Error::UnsupportedQueryFeature(_)
+        ));
     }
 
     #[test]

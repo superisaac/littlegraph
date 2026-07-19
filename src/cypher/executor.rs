@@ -699,11 +699,8 @@ fn count_record(storage: &Storage, rows: &[Row], item: &ReturnItem) -> Result<Re
         ReturnExpression::CountProperty { variable, key } => {
             count_property_values(storage, rows, variable, key)?
         }
-        ReturnExpression::CountDistinctProperty { .. } => {
-            return Err(Error::UnsupportedQueryFeature(
-                "RETURN count(DISTINCT variable.property) is planned but not executed yet"
-                    .to_string(),
-            ))
+        ReturnExpression::CountDistinctProperty { variable, key } => {
+            count_distinct_property_values(storage, rows, variable, key)?
         }
         ReturnExpression::Variable(_)
         | ReturnExpression::Property { .. }
@@ -739,6 +736,25 @@ fn count_property_values(
         let value = binding_property_value(storage, binding, key)?;
         Ok(count + usize::from(value != Value::Null))
     })
+}
+
+fn count_distinct_property_values(
+    storage: &Storage,
+    rows: &[Row],
+    variable: &str,
+    key: &str,
+) -> Result<usize> {
+    let mut seen = Vec::new();
+    for row in rows {
+        let Some(binding) = row.get(variable) else {
+            continue;
+        };
+        let value = binding_property_value(storage, binding, key)?;
+        if value != Value::Null && !seen.contains(&value) {
+            seen.push(value);
+        }
+    }
+    Ok(seen.len())
 }
 
 fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params) -> Result<Value> {
@@ -1310,6 +1326,41 @@ mod tests {
         let result = execute(&storage, plan, &Params::new()).expect("execute query");
 
         assert_eq!(result.columns, vec!["count(n.name)".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(0)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_distinct_property_counts_distinct_non_null_values() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan =
+            parse_and_plan("MATCH (n:Person) RETURN count(DISTINCT n.active) AS active_values");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["active_values".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(2)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_distinct_property_zero_for_no_matches() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Missing) RETURN count(DISTINCT n.name)");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["count(DISTINCT n.name)".to_string()]);
         assert_eq!(
             result.rows,
             vec![Record {
