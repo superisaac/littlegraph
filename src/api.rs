@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::Result;
+use crate::storage::Storage;
 use crate::value::Value;
 
 pub type Params = BTreeMap<String, Value>;
@@ -18,17 +19,21 @@ pub struct QueryResult {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Graph;
+pub struct Graph {
+    storage: Storage,
+}
 
 impl Graph {
     pub fn load(
-        _nodes_path: impl AsRef<Path>,
-        _relationships_path: impl AsRef<Path>,
+        nodes_path: impl AsRef<Path>,
+        relationships_path: impl AsRef<Path>,
     ) -> Result<Self> {
-        Ok(Self)
+        let storage = Storage::load(nodes_path, relationships_path)?;
+        Ok(Self { storage })
     }
 
     pub fn query(&self, _query: &str, _params: Params) -> Result<QueryResult> {
+        let _storage = &self.storage;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
