@@ -27,6 +27,7 @@ type Row = BTreeMap<String, Binding>;
 
 pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryResult> {
     validate_params(&plan.pattern, params)?;
+    validate_predicate_params(plan.predicate.as_ref(), params)?;
 
     let mut rows = Vec::new();
     for node_id in start_node_ids(storage, &plan.pattern.start) {
@@ -125,6 +126,41 @@ fn validate_property_params(predicates: &[PropertyPredicate], params: &Params) -
                 .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?;
         }
     }
+    Ok(())
+}
+
+fn validate_predicate_params(predicate: Option<&Predicate>, params: &Params) -> Result<()> {
+    if let Some(predicate) = predicate {
+        validate_predicate_parameter_refs(predicate, params)?;
+    }
+
+    Ok(())
+}
+
+fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> Result<()> {
+    match predicate {
+        Predicate::Comparison { left, right, .. } => {
+            validate_operand_parameter_refs(left, params)?;
+            validate_operand_parameter_refs(right, params)
+        }
+        Predicate::And(left, right) | Predicate::Or(left, right) => {
+            validate_predicate_parameter_refs(left, params)?;
+            validate_predicate_parameter_refs(right, params)
+        }
+        Predicate::Not(inner) => validate_predicate_parameter_refs(inner, params),
+        Predicate::IsNull(operand) | Predicate::IsNotNull(operand) => {
+            validate_operand_parameter_refs(operand, params)
+        }
+    }
+}
+
+fn validate_operand_parameter_refs(operand: &Operand, params: &Params) -> Result<()> {
+    if let Operand::Parameter(name) = operand {
+        params
+            .get(name)
+            .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`")))?;
+    }
+
     Ok(())
 }
 
@@ -683,6 +719,28 @@ mod tests {
         let fixture = Fixture::new();
         let storage = fixture.storage();
         let plan = parse_and_plan("MATCH (n:Person) WHERE n.name = $name RETURN n.name");
+
+        let error = execute(&storage, plan, &Params::new()).expect_err("missing parameter");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("name")));
+    }
+
+    #[test]
+    fn where_missing_parameter_is_validation_error_without_matching_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Missing) WHERE n.name = $name RETURN n.name");
+
+        let error = execute(&storage, plan, &Params::new()).expect_err("missing parameter");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("name")));
+    }
+
+    #[test]
+    fn where_missing_parameter_is_validation_error_when_boolean_short_circuits() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) WHERE 1 = 1 OR n.name = $name RETURN n.name");
 
         let error = execute(&storage, plan, &Params::new()).expect_err("missing parameter");
 
