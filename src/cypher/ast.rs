@@ -106,27 +106,28 @@ pub enum StringOperator {
     Contains,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReturnItem {
     pub expression: ReturnExpression,
     pub alias: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReturnExpression {
     Variable(String),
     Property { variable: String, key: String },
+    Scalar(Expression),
     CountStar,
     CountVariable(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReturnProjection {
     Items(Vec<ReturnItem>),
     Star,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OrderItem {
     pub item: ReturnItem,
     pub direction: OrderDirection,

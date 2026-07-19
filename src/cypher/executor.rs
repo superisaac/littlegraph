@@ -669,7 +669,9 @@ fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
         ReturnExpression::CountVariable(variable) => {
             rows.iter().filter(|row| row.contains_key(variable)).count()
         }
-        ReturnExpression::Variable(_) | ReturnExpression::Property { .. } => {
+        ReturnExpression::Variable(_)
+        | ReturnExpression::Property { .. }
+        | ReturnExpression::Scalar(_) => {
             return Err(Error::Execution(
                 "count record requested for non-count return item".to_string(),
             ))
@@ -701,6 +703,9 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value
             })?;
             binding_property_value(storage, binding, key)
         }
+        ReturnExpression::Scalar(_) => Err(Error::UnsupportedQueryFeature(
+            "RETURN scalar expressions are planned but not executed yet".to_string(),
+        )),
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Execution(
             "count return item cannot be projected per row".to_string(),
         )),
@@ -751,6 +756,7 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
     match expression {
         ReturnExpression::Variable(variable) => variable.clone(),
         ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
+        ReturnExpression::Scalar(_) => "<scalar>".to_string(),
         ReturnExpression::CountStar => "count(*)".to_string(),
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
     }

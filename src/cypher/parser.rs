@@ -753,9 +753,35 @@ fn build_return_expression(return_expression: Pair<'_, Rule>) -> Result<ReturnEx
                 .to_string();
             Ok(ReturnExpression::Property { variable, key })
         }
+        Rule::scalar_return => build_scalar_return(expression),
         Rule::count_expression => build_count_expression(expression),
         rule => Err(Error::Parse(format!(
             "unexpected rule while parsing return expression: {rule:?}"
+        ))),
+    }
+}
+
+fn build_scalar_return(scalar_return: Pair<'_, Rule>) -> Result<ReturnExpression> {
+    let inner = scalar_return
+        .into_inner()
+        .next()
+        .ok_or_else(|| Error::Parse("scalar return expression is empty".to_string()))?;
+
+    match inner.as_rule() {
+        Rule::literal => Ok(ReturnExpression::Scalar(Expression::Literal(
+            build_literal(inner)?,
+        ))),
+        Rule::parameter => {
+            let parameter = inner
+                .into_inner()
+                .next()
+                .ok_or_else(|| Error::Parse("return parameter is missing a name".to_string()))?;
+            Ok(ReturnExpression::Scalar(Expression::Parameter(
+                parameter.as_str().to_string(),
+            )))
+        }
+        rule => Err(Error::Parse(format!(
+            "unexpected scalar return expression: {rule:?}"
         ))),
     }
 }
@@ -1344,6 +1370,39 @@ mod tests {
             ReturnExpression::CountVariable("n".to_string())
         );
         assert_eq!(returns[0].alias.as_deref(), Some("total"));
+    }
+
+    #[test]
+    fn parses_return_scalar_literals() {
+        let query = parse_query("MATCH (n) RETURN 1 AS one, true AS ok, null AS none")
+            .expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::Scalar(Expression::Literal(Value::Integer(1)))
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("one"));
+        assert_eq!(
+            returns[1].expression,
+            ReturnExpression::Scalar(Expression::Literal(Value::Boolean(true)))
+        );
+        assert_eq!(
+            returns[2].expression,
+            ReturnExpression::Scalar(Expression::Literal(Value::Null))
+        );
+    }
+
+    #[test]
+    fn parses_return_parameter_with_alias() {
+        let query = parse_query("MATCH (n) RETURN $tag AS tag").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::Scalar(Expression::Parameter("tag".to_string()))
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("tag"));
     }
 
     #[test]
