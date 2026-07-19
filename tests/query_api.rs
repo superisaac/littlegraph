@@ -158,6 +158,45 @@ fn query_returns_count_variable_with_where_and_alias() {
 }
 
 #[test]
+fn query_returns_count_distinct_variable_with_default_column() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query("MATCH (a)-[r]->(b) RETURN count(DISTINCT b)", Params::new())
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["count(DISTINCT b)".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(2)],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_count_distinct_variable_with_alias() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN count(DISTINCT n) AS total",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["total".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+}
+
+#[test]
 fn query_returns_count_zero_for_no_matches() {
     let fixture = Fixture::new();
 
@@ -167,6 +206,24 @@ fn query_returns_count_zero_for_no_matches() {
         .expect("query");
 
     assert_eq!(result.columns, vec!["count(*)".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(0)],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_count_distinct_zero_for_no_matches() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query("MATCH (n:Missing) RETURN count(DISTINCT n)", Params::new())
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["count(DISTINCT n)".to_string()]);
     assert_eq!(
         result.rows,
         vec![Record {
@@ -192,6 +249,12 @@ fn query_orders_by_returned_count_expressions() {
             Params::new(),
         )
         .expect("query");
+    let distinct = graph
+        .query(
+            "MATCH (n:Person) RETURN count(DISTINCT n) AS total ORDER BY count(DISTINCT n)",
+            Params::new(),
+        )
+        .expect("query");
 
     assert_eq!(star.columns, vec!["count(*)".to_string()]);
     assert_eq!(
@@ -203,6 +266,13 @@ fn query_orders_by_returned_count_expressions() {
     assert_eq!(variable.columns, vec!["total".to_string()]);
     assert_eq!(
         variable.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+    assert_eq!(distinct.columns, vec!["total".to_string()]);
+    assert_eq!(
+        distinct.rows,
         vec![Record {
             values: vec![Value::Integer(3)],
         }]
@@ -1153,7 +1223,6 @@ fn query_rejects_unsupported_read_features() {
         "MATCH (n:Person) RETURN *, n",
         "MATCH (n:Person) RETURN n.*",
         "MATCH (n:Person) RETURN count(n), n",
-        "MATCH (n:Person) RETURN count(DISTINCT n)",
         "MATCH (n:Person) RETURN count(n.name)",
         "MATCH (n:Person) RETURN count(n) ORDER BY count(*)",
         "MATCH (n:Person) WITH * RETURN n",

@@ -18,7 +18,7 @@ use crate::value::{NodeValue, RelationshipValue, Value};
 #[allow(dead_code)]
 pub struct Executor;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Binding {
     Node(NodeId),
     Relationship(RelationshipId),
@@ -689,11 +689,11 @@ fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
         ReturnExpression::CountVariable(variable) => {
             rows.iter().filter(|row| row.contains_key(variable)).count()
         }
-        ReturnExpression::CountDistinctVariable(_) => {
-            return Err(Error::UnsupportedQueryFeature(
-                "RETURN count(DISTINCT variable) is planned but not executed yet".to_string(),
-            ))
-        }
+        ReturnExpression::CountDistinctVariable(variable) => rows
+            .iter()
+            .filter_map(|row| row.get(variable).copied())
+            .collect::<BTreeSet<_>>()
+            .len(),
         ReturnExpression::Variable(_)
         | ReturnExpression::Property { .. }
         | ReturnExpression::Scalar(_)
@@ -1214,6 +1214,40 @@ mod tests {
             result.rows,
             vec![Record {
                 values: vec![Value::Integer(2)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_distinct_variable_deduplicates_bound_values() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (a)-[:KNOWS]->(b) RETURN count(DISTINCT b)");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["count(DISTINCT b)".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(2)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_distinct_variable_uses_alias() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN count(DISTINCT n) AS total");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["total".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(3)],
             }]
         );
     }
