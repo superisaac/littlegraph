@@ -84,6 +84,9 @@ fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result
         ReturnExpression::CountProperty { variable, .. } => {
             validate_return_variable(variable, bound_variables)
         }
+        ReturnExpression::CountDistinctProperty { variable, .. } => {
+            validate_return_variable(variable, bound_variables)
+        }
     }
 }
 
@@ -104,6 +107,7 @@ fn return_item_is_aggregate(item: &ReturnItem) -> bool {
             | ReturnExpression::CountVariable(_)
             | ReturnExpression::CountDistinctVariable(_)
             | ReturnExpression::CountProperty { .. }
+            | ReturnExpression::CountDistinctProperty { .. }
     )
 }
 
@@ -183,7 +187,8 @@ fn validate_order_expression(
         ReturnExpression::CountStar
         | ReturnExpression::CountVariable(_)
         | ReturnExpression::CountDistinctVariable(_)
-        | ReturnExpression::CountProperty { .. } => {
+        | ReturnExpression::CountProperty { .. }
+        | ReturnExpression::CountDistinctProperty { .. } => {
             validate_order_count_expression(expression, bound_variables)
         }
     }
@@ -231,7 +236,8 @@ fn validate_order_count_expression(
                 )))
             }
         }
-        ReturnExpression::CountProperty { variable, .. } => {
+        ReturnExpression::CountProperty { variable, .. }
+        | ReturnExpression::CountDistinctProperty { variable, .. } => {
             if bound_variables.iter().any(|bound| bound == variable) {
                 Ok(())
             } else {
@@ -286,6 +292,9 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
         ReturnExpression::CountDistinctVariable(variable) => format!("count(DISTINCT {variable})"),
         ReturnExpression::CountProperty { variable, key } => format!("count({variable}.{key})"),
+        ReturnExpression::CountDistinctProperty { variable, key } => {
+            format!("count(DISTINCT {variable}.{key})")
+        }
     }
 }
 

@@ -818,7 +818,7 @@ fn build_count_expression(count_expression: Pair<'_, Rule>) -> Result<ReturnExpr
         .find(|pair| {
             matches!(
                 pair.as_rule(),
-                Rule::count_distinct_variable
+                Rule::count_distinct_argument
                     | Rule::property_return
                     | Rule::star_return
                     | Rule::identifier
@@ -827,16 +827,41 @@ fn build_count_expression(count_expression: Pair<'_, Rule>) -> Result<ReturnExpr
         .ok_or_else(|| Error::Parse("count expression is missing an argument".to_string()))?;
 
     match argument.as_rule() {
-        Rule::count_distinct_variable => {
-            let variable = argument
+        Rule::count_distinct_argument => {
+            let inner = argument
                 .into_inner()
-                .find(|pair| pair.as_rule() == Rule::identifier)
+                .find(|pair| matches!(pair.as_rule(), Rule::property_return | Rule::identifier))
                 .ok_or_else(|| {
-                    Error::Parse("count DISTINCT expression is missing a variable".to_string())
+                    Error::Parse("count DISTINCT expression is missing an argument".to_string())
                 })?;
-            Ok(ReturnExpression::CountDistinctVariable(
-                variable.as_str().to_string(),
-            ))
+            match inner.as_rule() {
+                Rule::property_return => {
+                    let mut parts = inner.into_inner();
+                    let variable = parts
+                        .next()
+                        .ok_or_else(|| {
+                            Error::Parse(
+                                "count DISTINCT property is missing a variable".to_string(),
+                            )
+                        })?
+                        .as_str()
+                        .to_string();
+                    let key = parts
+                        .next()
+                        .ok_or_else(|| {
+                            Error::Parse("count DISTINCT property is missing a key".to_string())
+                        })?
+                        .as_str()
+                        .to_string();
+                    Ok(ReturnExpression::CountDistinctProperty { variable, key })
+                }
+                Rule::identifier => Ok(ReturnExpression::CountDistinctVariable(
+                    inner.as_str().to_string(),
+                )),
+                rule => Err(Error::Parse(format!(
+                    "unexpected count DISTINCT argument: {rule:?}"
+                ))),
+            }
         }
         Rule::property_return => {
             let mut parts = argument.into_inner();
@@ -1460,6 +1485,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_return_count_distinct_property_with_alias_case_insensitively() {
+        let query =
+            parse_query("MATCH (n) RETURN CoUnT(DiStInCt n.name) AS total").expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::CountDistinctProperty {
+                variable: "n".to_string(),
+                key: "name".to_string(),
+            }
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("total"));
+    }
+
+    #[test]
     fn parses_return_scalar_literals() {
         let query = parse_query("MATCH (n) RETURN 1 AS one, true AS ok, null AS none")
             .expect("parse query");
@@ -1567,10 +1608,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_count_forms() {
-        for query in [
-            "MATCH (n) RETURN count(DISTINCT *)",
-            "MATCH (n) RETURN count(DISTINCT n.name)",
-        ] {
+        for query in ["MATCH (n) RETURN count(DISTINCT *)"] {
             let error = parse_query(query).expect_err("unsupported count form");
             assert!(matches!(
                 error,
