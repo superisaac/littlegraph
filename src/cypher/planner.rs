@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 pub struct Plan {
     pub pattern: Pattern,
     pub predicate: Option<Predicate>,
+    pub distinct: bool,
     pub returns: Vec<ReturnItem>,
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
@@ -39,6 +40,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     Ok(Plan {
         pattern: query.pattern,
         predicate: query.predicate,
+        distinct: query.distinct,
         returns: query.returns,
         order_by: query.order_by,
         skip: query.skip,
@@ -306,6 +308,27 @@ mod tests {
 
         assert_eq!(plan.order_by.len(), 2);
         assert!(plan.limit.is_some());
+    }
+
+    #[test]
+    fn carries_return_distinct_into_plan() {
+        let query = parse_query("MATCH (n:Person) RETURN DISTINCT n.name").expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert!(plan.distinct);
+    }
+
+    #[test]
+    fn validates_order_by_alias_with_return_distinct() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN DISTINCT n.name AS name ORDER BY name")
+                .expect("parse query");
+
+        let plan = plan(query).expect("plan query");
+
+        assert!(plan.distinct);
+        assert_eq!(plan.order_by.len(), 1);
     }
 
     #[test]
