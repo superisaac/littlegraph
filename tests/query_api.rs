@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use neo4rs::{Error, Graph, Params, Record, Value};
+use neo4rs::{Error, Graph, NodeValue, Params, Record, RelationshipValue, Value};
 use tempfile::TempDir;
 
 #[test]
@@ -34,6 +35,85 @@ fn query_matches_with_params_and_projects_properties() {
                 Value::Integer(2020),
                 Value::Null,
             ],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_star_for_named_bindings() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS]->(b:Person) RETURN *",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(
+        result.columns,
+        vec!["a".to_string(), "r".to_string(), "b".to_string()]
+    );
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![
+                Value::Node(NodeValue::new(
+                    "alice".to_string(),
+                    vec!["Person".to_string()],
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(30)),
+                        ("name", Value::String("Alice".to_string())),
+                    ]),
+                )),
+                Value::Relationship(RelationshipValue::new(
+                    "knows-1".to_string(),
+                    "alice".to_string(),
+                    "bob".to_string(),
+                    "KNOWS".to_string(),
+                    props([("since", Value::Integer(2020))]),
+                )),
+                Value::Node(NodeValue::new(
+                    "bob".to_string(),
+                    vec!["Person".to_string()],
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(17)),
+                        ("name", Value::String("Bob".to_string())),
+                    ]),
+                )),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_star_with_distinct_order_skip_and_limit() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) RETURN DISTINCT * ORDER BY n SKIP 1 LIMIT 1",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["n".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Node(NodeValue::new(
+                "bob".to_string(),
+                vec!["Person".to_string()],
+                props([
+                    ("active", Value::Boolean(true)),
+                    ("age", Value::Integer(17)),
+                    ("name", Value::String("Bob".to_string())),
+                ]),
+            ))],
         }]
     );
 }
@@ -670,4 +750,11 @@ impl Fixture {
 
 fn write(path: &Path, lines: impl IntoIterator<Item = &'static str>) {
     fs::write(path, lines.into_iter().collect::<Vec<_>>().join("\n")).expect("write fixture");
+}
+
+fn props(items: impl IntoIterator<Item = (&'static str, Value)>) -> BTreeMap<String, Value> {
+    items
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect()
 }

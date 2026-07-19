@@ -755,7 +755,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::api::Params;
+    use crate::api::{Params, Record};
     use crate::cypher::parser::parse_query;
     use crate::cypher::planner::plan;
     use crate::error::Error;
@@ -872,6 +872,79 @@ mod tests {
                     ]),
                 )),
             ]
+        );
+    }
+
+    #[test]
+    fn return_star_projects_bound_variables_in_pattern_order() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan(
+            "MATCH (a:Person {name: 'Alice'})-[r:KNOWS {since: 2020}]->(b:Person) RETURN *",
+        );
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(
+            result.columns,
+            vec!["a".to_string(), "r".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![
+                    Value::Node(NodeValue::new(
+                        "alice".to_string(),
+                        vec!["Person".to_string()],
+                        props([
+                            ("active", Value::Boolean(true)),
+                            ("age", Value::Integer(30)),
+                            ("name", Value::String("Alice".to_string())),
+                        ]),
+                    )),
+                    Value::Relationship(RelationshipValue::new(
+                        "knows-1".to_string(),
+                        "alice".to_string(),
+                        "bob".to_string(),
+                        "KNOWS".to_string(),
+                        props([("since", Value::Integer(2020))]),
+                    )),
+                    Value::Node(NodeValue::new(
+                        "bob".to_string(),
+                        vec!["Person".to_string()],
+                        props([
+                            ("active", Value::Boolean(true)),
+                            ("age", Value::Integer(17)),
+                            ("name", Value::String("Bob".to_string())),
+                        ]),
+                    )),
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_star_works_with_distinct_order_skip_and_limit() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN DISTINCT * ORDER BY n SKIP 1 LIMIT 1");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["n".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Node(NodeValue::new(
+                    "bob".to_string(),
+                    vec!["Person".to_string()],
+                    props([
+                        ("active", Value::Boolean(true)),
+                        ("age", Value::Integer(17)),
+                        ("name", Value::String("Bob".to_string())),
+                    ]),
+                ))],
+            }]
         );
     }
 
