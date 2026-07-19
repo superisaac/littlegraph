@@ -755,6 +755,7 @@ fn build_return_expression(return_expression: Pair<'_, Rule>) -> Result<ReturnEx
         }
         Rule::scalar_return => build_scalar_return(expression),
         Rule::count_expression => build_count_expression(expression),
+        Rule::graph_function_return => build_graph_function_return(expression),
         rule => Err(Error::Parse(format!(
             "unexpected rule while parsing return expression: {rule:?}"
         ))),
@@ -782,6 +783,28 @@ fn build_scalar_return(scalar_return: Pair<'_, Rule>) -> Result<ReturnExpression
         }
         rule => Err(Error::Parse(format!(
             "unexpected scalar return expression: {rule:?}"
+        ))),
+    }
+}
+
+fn build_graph_function_return(graph_function_return: Pair<'_, Rule>) -> Result<ReturnExpression> {
+    let mut parts = graph_function_return.into_inner();
+    let function = parts
+        .next()
+        .ok_or_else(|| Error::Parse("graph function return is missing function".to_string()))?
+        .as_str()
+        .to_ascii_lowercase();
+    let variable = parts
+        .next()
+        .ok_or_else(|| Error::Parse("graph function return is missing argument".to_string()))?
+        .as_str()
+        .to_string();
+
+    match function.as_str() {
+        "labels" => Ok(ReturnExpression::Labels(variable)),
+        "type" => Ok(ReturnExpression::Type(variable)),
+        _ => Err(Error::Parse(format!(
+            "unsupported graph function `{function}`"
         ))),
     }
 }
@@ -1403,6 +1426,25 @@ mod tests {
             ReturnExpression::Scalar(Expression::Parameter("tag".to_string()))
         );
         assert_eq!(returns[0].alias.as_deref(), Some("tag"));
+    }
+
+    #[test]
+    fn parses_return_graph_functions() {
+        let query =
+            parse_query("MATCH (a)-[r:KNOWS]->(b) RETURN labels(a) AS labels, type(r) AS rel_type")
+                .expect("parse query");
+        let returns = return_items(&query);
+
+        assert_eq!(
+            returns[0].expression,
+            ReturnExpression::Labels("a".to_string())
+        );
+        assert_eq!(returns[0].alias.as_deref(), Some("labels"));
+        assert_eq!(
+            returns[1].expression,
+            ReturnExpression::Type("r".to_string())
+        );
+        assert_eq!(returns[1].alias.as_deref(), Some("rel_type"));
     }
 
     #[test]
