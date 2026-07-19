@@ -68,9 +68,8 @@ fn validate_return_item(item: &ReturnItem, bound_variables: &[String]) -> Result
         }
         ReturnExpression::Labels(variable)
         | ReturnExpression::Type(variable)
-        | ReturnExpression::Properties(variable) => {
-            validate_return_variable(variable, bound_variables)
-        }
+        | ReturnExpression::Properties(variable)
+        | ReturnExpression::Keys(variable) => validate_return_variable(variable, bound_variables),
         ReturnExpression::Scalar(_) => Ok(()),
         ReturnExpression::CountStar => Ok(()),
         ReturnExpression::CountVariable(variable) => {
@@ -166,7 +165,8 @@ fn validate_order_expression(
         )),
         ReturnExpression::Labels(_)
         | ReturnExpression::Type(_)
-        | ReturnExpression::Properties(_) => Err(Error::Validation(
+        | ReturnExpression::Properties(_)
+        | ReturnExpression::Keys(_) => Err(Error::Validation(
             "ORDER BY graph function expressions are not supported".to_string(),
         )),
         ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Validation(
@@ -209,6 +209,7 @@ fn return_expression_column(expression: &ReturnExpression) -> String {
         ReturnExpression::Labels(variable) => format!("labels({variable})"),
         ReturnExpression::Type(variable) => format!("type({variable})"),
         ReturnExpression::Properties(variable) => format!("properties({variable})"),
+        ReturnExpression::Keys(variable) => format!("keys({variable})"),
         ReturnExpression::CountStar => "count(*)".to_string(),
         ReturnExpression::CountVariable(variable) => format!("count({variable})"),
     }

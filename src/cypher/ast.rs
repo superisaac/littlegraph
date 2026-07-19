@@ -120,6 +120,7 @@ pub enum ReturnExpression {
     Labels(String),
     Type(String),
     Properties(String),
+    Keys(String),
     CountStar,
     CountVariable(String),
 }
