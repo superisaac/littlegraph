@@ -119,6 +119,63 @@ fn query_returns_star_with_distinct_order_skip_and_limit() {
 }
 
 #[test]
+fn query_returns_count_star() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query("MATCH (n:Person) RETURN count(*)", Params::new())
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["count(*)".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(3)],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_count_variable_with_where_and_alias() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (n:Person) WHERE n.active = true RETURN count(n) AS active",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["active".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(2)],
+        }]
+    );
+}
+
+#[test]
+fn query_returns_count_zero_for_no_matches() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query("MATCH (n:Missing) RETURN count(*)", Params::new())
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["count(*)".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::Integer(0)],
+        }]
+    );
+}
+
+#[test]
 fn write_statement_is_rejected_and_subsequent_read_still_works() {
     let fixture = Fixture::new();
     let graph = fixture.graph();
@@ -698,7 +755,10 @@ fn query_rejects_unsupported_read_features() {
         "MATCH (a)-[*]->(b) RETURN a, b",
         "MATCH (n:Person) RETURN *, n",
         "MATCH (n:Person) RETURN n.*",
-        "MATCH (n:Person) RETURN count(n)",
+        "MATCH (n:Person) RETURN count(n), n",
+        "MATCH (n:Person) RETURN count(DISTINCT n)",
+        "MATCH (n:Person) RETURN count(n.name)",
+        "MATCH (n:Person) RETURN count(n) ORDER BY count(*)",
         "MATCH (n:Person) WITH * RETURN n",
     ] {
         let error = graph
@@ -706,8 +766,11 @@ fn query_rejects_unsupported_read_features() {
             .expect_err("unsupported read feature should be rejected");
 
         assert!(
-            matches!(error, Error::Parse(_) | Error::UnsupportedQueryFeature(_)),
-            "expected Parse or UnsupportedQueryFeature for {query}, got {error:?}"
+            matches!(
+                error,
+                Error::Parse(_) | Error::UnsupportedQueryFeature(_) | Error::Validation(_)
+            ),
+            "expected Parse, UnsupportedQueryFeature, or Validation for {query}, got {error:?}"
         );
     }
 }

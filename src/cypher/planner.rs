@@ -415,6 +415,16 @@ mod tests {
     }
 
     #[test]
+    fn rejects_order_by_count_expression() {
+        let query =
+            parse_query("MATCH (n:Person) RETURN count(n) ORDER BY count(*)").expect("parse query");
+
+        let error = plan(query).expect_err("ORDER BY aggregate expression");
+
+        assert!(matches!(error, Error::Validation(message) if message.contains("ORDER BY")));
+    }
+
+    #[test]
     fn rejects_order_by_property_with_return_star_only() {
         let query = parse_query("MATCH (n:Person) RETURN * ORDER BY n.name").expect("parse query");
 

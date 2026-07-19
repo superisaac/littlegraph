@@ -102,6 +102,15 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
     }
 
     let columns = plan.returns.iter().map(return_column).collect::<Vec<_>>();
+    if let Some(count_item) = single_count_return(&plan.returns) {
+        let mut rows = vec![count_record(&rows, count_item)?];
+        apply_distinct(&mut rows, plan.distinct);
+        apply_order_by(&mut rows, &columns, &plan.returns, &plan.order_by)?;
+        apply_skip(&mut rows, plan.skip.as_ref(), params)?;
+        apply_limit(&mut rows, plan.limit.as_ref(), params)?;
+        return Ok(QueryResult { columns, rows });
+    }
+
     let mut rows = rows
         .iter()
         .map(|row| project_row(storage, row, &plan.returns))
@@ -642,6 +651,38 @@ fn project_row(storage: &Storage, row: &Row, returns: &[ReturnItem]) -> Result<R
         .map(|values| Record { values })
 }
 
+fn single_count_return(returns: &[ReturnItem]) -> Option<&ReturnItem> {
+    let [item] = returns else {
+        return None;
+    };
+
+    matches!(
+        item.expression,
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_)
+    )
+    .then_some(item)
+}
+
+fn count_record(rows: &[Row], item: &ReturnItem) -> Result<Record> {
+    let count = match &item.expression {
+        ReturnExpression::CountStar => rows.len(),
+        ReturnExpression::CountVariable(variable) => {
+            rows.iter().filter(|row| row.contains_key(variable)).count()
+        }
+        ReturnExpression::Variable(_) | ReturnExpression::Property { .. } => {
+            return Err(Error::Execution(
+                "count record requested for non-count return item".to_string(),
+            ))
+        }
+    };
+    let count = i64::try_from(count)
+        .map_err(|_| Error::Execution("count result exceeds i64 range".to_string()))?;
+
+    Ok(Record {
+        values: vec![Value::Integer(count)],
+    })
+}
+
 fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value> {
     match &item.expression {
         ReturnExpression::Variable(variable) => {
@@ -660,11 +701,9 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem) -> Result<Value
             })?;
             binding_property_value(storage, binding, key)
         }
-        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => {
-            Err(Error::UnsupportedQueryFeature(
-                "RETURN count is planned but not executed yet".to_string(),
-            ))
-        }
+        ReturnExpression::CountStar | ReturnExpression::CountVariable(_) => Err(Error::Execution(
+            "count return item cannot be projected per row".to_string(),
+        )),
     }
 }
 
@@ -970,6 +1009,41 @@ mod tests {
                         ("name", Value::String("Bob".to_string())),
                     ]),
                 ))],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_star_counts_matched_rows() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan = parse_and_plan("MATCH (n:Person) RETURN count(*)");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["count(*)".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(3)],
+            }]
+        );
+    }
+
+    #[test]
+    fn return_count_variable_counts_filtered_bound_rows_and_uses_alias() {
+        let fixture = Fixture::new();
+        let storage = fixture.storage();
+        let plan =
+            parse_and_plan("MATCH (n:Person) WHERE n.active = true RETURN count(n) AS active");
+
+        let result = execute(&storage, plan, &Params::new()).expect("execute query");
+
+        assert_eq!(result.columns, vec!["active".to_string()]);
+        assert_eq!(
+            result.rows,
+            vec![Record {
+                values: vec![Value::Integer(2)],
             }]
         );
     }
