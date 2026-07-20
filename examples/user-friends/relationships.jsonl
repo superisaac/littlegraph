@@ -1,0 +1,4 @@
+{"id":"friend-1","start":"alice","end":"bob","type":"FRIEND","properties":{"since":2020}}
+{"id":"friend-2","start":"alice","end":"carol","type":"FRIEND","properties":{"since":2021}}
+{"id":"friend-3","start":"bob","end":"dave","type":"FRIEND","properties":{"since":2022}}
+{"id":"friend-4","start":"carol","end":"dave","type":"FRIEND","properties":{"since":2023}}

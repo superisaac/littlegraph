@@ -1,0 +1,4 @@
+{"id":"alice","labels":["User"],"properties":{"name":"Alice","age":30,"city":"Shanghai"}}
+{"id":"bob","labels":["User"],"properties":{"name":"Bob","age":28,"city":"Beijing"}}
+{"id":"carol","labels":["User"],"properties":{"name":"Carol","age":32,"city":"Shenzhen"}}
+{"id":"dave","labels":["User"],"properties":{"name":"Dave","age":26,"city":"Hangzhou"}}

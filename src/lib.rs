@@ -3,6 +3,7 @@ mod error;
 mod storage;
 mod value;
 
+pub mod console;
 mod cypher;
 
 pub use api::{Graph, Params, QueryResult, Record};

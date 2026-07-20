@@ -17,6 +17,8 @@ pub enum Error {
     Validation(String),
     #[error("query execution failed: {0}")]
     Execution(String),
+    #[error("console error: {0}")]
+    Console(String),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("json error: {0}")]
