@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use neo4rs::{Error, Graph, NodeValue, Params, Record, RelationshipValue, Value};
+use littlegraph::{Error, Graph, NodeValue, Params, Record, RelationshipValue, Value};
 use tempfile::TempDir;
 
 #[test]

@@ -2,7 +2,7 @@
 
 ## Context
 
-`neo4rs` is a Rust embedded in-memory graph database. Graph data is loaded from JSONL files, and `vendors/neo4j` is available only as a reference implementation for Cypher behavior and terminology.
+`littlegraph` is a Rust embedded in-memory graph database. Graph data is loaded from JSONL files, and `vendors/neo4j` is available only as a reference implementation for Cypher behavior and terminology.
 
 The repository currently has no Rust crate, source modules, or existing graph engine code. This design therefore covers the first crate structure and the first read-only query interface.
 

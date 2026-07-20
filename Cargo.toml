@@ -1,5 +1,5 @@
 [package]
-name = "neo4rs"
+name = "littlegraph"
 version = "0.1.0"
 edition = "2021"
 

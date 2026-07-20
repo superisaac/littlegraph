@@ -57,7 +57,7 @@ Create `Cargo.toml`:
 
 ```toml
 [package]
-name = "neo4rs"
+name = "littlegraph"
 version = "0.1.0"
 edition = "2021"
 
@@ -427,7 +427,7 @@ Create `tests/jsonl_loading.rs`:
 ```rust
 use std::fs;
 
-use neo4rs::{Error, Graph, Value};
+use littlegraph::{Error, Graph, Value};
 use tempfile::tempdir;
 
 fn write_fixture(nodes: &str, relationships: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
@@ -1926,7 +1926,7 @@ Create `tests/query_api.rs`:
 ```rust
 use std::fs;
 
-use neo4rs::{Error, Graph, Params, Value};
+use littlegraph::{Error, Graph, Params, Value};
 use tempfile::tempdir;
 
 fn graph() -> Graph {

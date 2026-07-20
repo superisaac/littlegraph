@@ -2,7 +2,7 @@
 
 ## Context
 
-`neo4rs` currently supports JSONL-backed in-memory graph loading and a read-only Cypher subset:
+`littlegraph` currently supports JSONL-backed in-memory graph loading and a read-only Cypher subset:
 
 - Single `MATCH`
 - Optional `WHERE`

@@ -2,7 +2,7 @@
 
 ## Context
 
-`neo4rs` now has a Rust library crate with JSONL graph loading and a minimal read-only Cypher query path:
+`littlegraph` now has a Rust library crate with JSONL graph loading and a minimal read-only Cypher query path:
 
 - `Graph::load(nodes_path, relationships_path)`
 - `Graph::query(query, params)`
