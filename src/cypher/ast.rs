@@ -38,6 +38,8 @@ pub struct RelationshipPattern {
     pub types: Vec<String>,
     pub direction: Direction,
     pub variable_length: bool,
+    pub min_hops: usize,
+    pub max_hops: Option<usize>,
     pub properties: Vec<PropertyPredicate>,
 }
 

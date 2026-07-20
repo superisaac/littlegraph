@@ -307,6 +307,25 @@ fn expand_variable_length_from(
     path: &mut Vec<RelationshipId>,
     next_rows: &mut Vec<Row>,
 ) -> Result<()> {
+    let depth = path.len();
+    if depth >= chain.relationship.min_hops {
+        let endpoint = storage_node(storage, source_id)?;
+        if node_matches(endpoint, &chain.node, params)? {
+            let mut next_row = row.clone();
+            if bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
+                next_rows.push(next_row);
+            }
+        }
+    }
+
+    if chain
+        .relationship
+        .max_hops
+        .is_some_and(|max_hops| depth >= max_hops)
+    {
+        return Ok(());
+    }
+
     for relationship_id in
         relationship_ids_for_direction(storage, source_id, chain.relationship.direction)
     {
@@ -329,14 +348,6 @@ fn expand_variable_length_from(
         };
 
         path.push(relationship_id);
-
-        let endpoint = storage_node(storage, endpoint_id)?;
-        if node_matches(endpoint, &chain.node, params)? {
-            let mut next_row = row.clone();
-            if bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
-                next_rows.push(next_row);
-            }
-        }
 
         expand_variable_length_from(storage, params, chain, row, endpoint_id, path, next_rows)?;
         path.pop();

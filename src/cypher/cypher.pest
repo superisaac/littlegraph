@@ -48,7 +48,9 @@ outgoing_relationship = { "-" ~ relationship_detail ~ "->" }
 undirected_relationship = { "-" ~ relationship_detail ~ "-" }
 relationship_detail = { "[" ~ identifier? ~ relationship_types? ~ variable_length? ~ property_map? ~ "]" }
 relationship_types = { ":" ~ identifier ~ ("|" ~ ":"? ~ identifier)* }
-variable_length = { "*" }
+variable_length = { "*" ~ variable_length_range? }
+variable_length_range = { variable_length_bound? ~ ".." ~ variable_length_bound? }
+variable_length_bound = @{ ASCII_DIGIT+ }
 
 property_map = { "{" ~ (property_pair ~ ("," ~ property_pair)*)? ~ "}" }
 property_pair = { identifier ~ ":" ~ expression }

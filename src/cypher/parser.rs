@@ -185,6 +185,8 @@ fn build_relationship_pattern(relationship: Pair<'_, Rule>) -> Result<Relationsh
     let mut variable = None;
     let mut types = Vec::new();
     let mut variable_length = false;
+    let mut min_hops = 1;
+    let mut max_hops = Some(1);
     let mut properties = Vec::new();
 
     for pair in detail.into_inner() {
@@ -197,7 +199,10 @@ fn build_relationship_pattern(relationship: Pair<'_, Rule>) -> Result<Relationsh
                     .map(|pair| pair.as_str().to_string())
                     .collect();
             }
-            Rule::variable_length => variable_length = true,
+            Rule::variable_length => {
+                variable_length = true;
+                (min_hops, max_hops) = build_variable_length_range(pair)?;
+            }
             Rule::property_map => properties = build_property_map(pair)?,
             rule => {
                 return Err(Error::Parse(format!(
@@ -212,8 +217,52 @@ fn build_relationship_pattern(relationship: Pair<'_, Rule>) -> Result<Relationsh
         types,
         direction,
         variable_length,
+        min_hops,
+        max_hops,
         properties,
     })
+}
+
+fn build_variable_length_range(variable_length: Pair<'_, Rule>) -> Result<(usize, Option<usize>)> {
+    let Some(range) = variable_length
+        .into_inner()
+        .find(|pair| pair.as_rule() == Rule::variable_length_range)
+    else {
+        return Ok((1, None));
+    };
+
+    let range_text = range.as_str().to_string();
+    let bounds = range
+        .into_inner()
+        .filter(|pair| pair.as_rule() == Rule::variable_length_bound)
+        .map(|pair| pair.as_str().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| Error::Parse(format!("invalid variable-length range bound: {error}")))?;
+
+    let starts_with_bound = range_text
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit());
+    let min_hops = if starts_with_bound {
+        bounds.first().copied().unwrap_or(1)
+    } else {
+        1
+    };
+    let max_hops = if starts_with_bound {
+        bounds.get(1).copied()
+    } else {
+        bounds.first().copied()
+    };
+
+    if let Some(max_hops) = max_hops {
+        if min_hops > max_hops {
+            return Err(Error::Parse(format!(
+                "variable-length range minimum {min_hops} exceeds maximum {max_hops}"
+            )));
+        }
+    }
+
+    Ok((min_hops, max_hops))
 }
 
 fn build_property_map(property_map: Pair<'_, Rule>) -> Result<Vec<PropertyPredicate>> {
@@ -1139,6 +1188,8 @@ mod tests {
                 types: vec!["KNOWS".to_string()],
                 direction: Direction::Outgoing,
                 variable_length: false,
+                min_hops: 1,
+                max_hops: Some(1),
                 properties: vec![PropertyPredicate {
                     key: "since".to_string(),
                     expression: Expression::Parameter("since".to_string()),
@@ -1240,6 +1291,30 @@ mod tests {
             typed.pattern.chains[0].relationship.types,
             vec!["KNOWS".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_variable_length_relationship_ranges() {
+        let zero_to_two = parse_query("MATCH (a)-[*0..2]->(b) RETURN b").expect("parse range");
+        let one_to_two = parse_query("MATCH (a)-[*1..2]->(b) RETURN b").expect("parse range");
+        let one_or_more = parse_query("MATCH (a)-[*1..]->(b) RETURN b").expect("parse range");
+        let up_to_two = parse_query("MATCH (a)-[*..2]->(b) RETURN b").expect("parse range");
+
+        assert_eq!(zero_to_two.pattern.chains[0].relationship.min_hops, 0);
+        assert_eq!(zero_to_two.pattern.chains[0].relationship.max_hops, Some(2));
+        assert_eq!(one_to_two.pattern.chains[0].relationship.min_hops, 1);
+        assert_eq!(one_to_two.pattern.chains[0].relationship.max_hops, Some(2));
+        assert_eq!(one_or_more.pattern.chains[0].relationship.min_hops, 1);
+        assert_eq!(one_or_more.pattern.chains[0].relationship.max_hops, None);
+        assert_eq!(up_to_two.pattern.chains[0].relationship.min_hops, 1);
+        assert_eq!(up_to_two.pattern.chains[0].relationship.max_hops, Some(2));
+    }
+
+    #[test]
+    fn rejects_variable_length_range_with_min_greater_than_max() {
+        let error = parse_query("MATCH (a)-[*3..1]->(b) RETURN b").expect_err("invalid range");
+
+        assert!(matches!(error, Error::Parse(message) if message.contains("range")));
     }
 
     #[test]

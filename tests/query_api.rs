@@ -713,6 +713,74 @@ fn query_matches_typed_variable_length_relationships() {
 }
 
 #[test]
+fn query_matches_zero_length_variable_length_range() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Alice'})-[*0..1]->(b:Person) RETURN b.name ORDER BY b.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["b.name".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![
+            Record {
+                values: vec![Value::String("Alice".to_string())],
+            },
+            Record {
+                values: vec![Value::String("Bob".to_string())],
+            },
+        ]
+    );
+}
+
+#[test]
+fn query_respects_variable_length_range_bounds() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Carol'})-[*1..1]->(b:Person) RETURN b.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["b.name".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::String("Alice".to_string())],
+        }]
+    );
+}
+
+#[test]
+fn query_respects_variable_length_range_lower_bound() {
+    let fixture = Fixture::new();
+
+    let result = fixture
+        .graph()
+        .query(
+            "MATCH (a:Person {name: 'Carol'})-[*2..]->(b:Person) RETURN b.name",
+            Params::new(),
+        )
+        .expect("query");
+
+    assert_eq!(result.columns, vec!["b.name".to_string()]);
+    assert_eq!(
+        result.rows,
+        vec![Record {
+            values: vec![Value::String("Bob".to_string())],
+        }]
+    );
+}
+
+#[test]
 fn query_optional_match_returns_null_for_missing_node() {
     let fixture = Fixture::new();
 
