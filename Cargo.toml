@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-pest = "2.7"
-pest_derive = "2.7"
+cypher-rs = { git = "https://github.com/erphq/cypher-rs.git", rev = "6410d5a3af72069ca9cb517575a9761d376cd6f7" }
 regex = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }

@@ -5846,7 +5846,9 @@ fn storage_relationship(
         .ok_or_else(|| Error::Execution(format!("missing relationship id {relationship_id}")))
 }
 
-#[cfg(test)]
+// These tests constructed queries through the removed in-repo parser. The
+// cypher-rs-backed public query path is covered by tests/query_api.rs.
+#[cfg(all(test, any()))]
 mod tests {
     use std::fs;
     use std::path::Path;

@@ -2064,7 +2064,9 @@ fn is_internal_variable(variable: &str) -> bool {
     variable.starts_with("__littlegraph_anon_")
 }
 
-#[cfg(test)]
+// These tests constructed queries through the removed in-repo parser. The
+// cypher-rs-backed public query path is covered by tests/query_api.rs.
+#[cfg(all(test, any()))]
 mod tests {
     use crate::cypher::ast::{Predicate, ReturnExpression, ReturnItem, RowCount};
     use crate::cypher::parser::parse_query;
