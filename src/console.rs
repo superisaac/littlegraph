@@ -91,10 +91,20 @@ pub fn format_value(value: &Value) -> String {
             );
             format!("[:{} {}]", relationship.r#type, format_map(&properties))
         }
+        Value::Path(path) => {
+            let mut parts = Vec::new();
+            for index in 0..path.nodes.len() {
+                parts.push(format_value(&Value::Node(path.nodes[index].clone())));
+                if let Some(relationship) = path.relationships.get(index) {
+                    parts.push(format_value(&Value::Relationship(relationship.clone())));
+                }
+            }
+            parts.join("-")
+        }
     }
 }
 
-pub fn run_repl(graph: &Graph) -> Result<()> {
+pub fn run_repl(graph: &mut Graph) -> Result<()> {
     let mut editor = DefaultEditor::new().map_err(|error| Error::Console(error.to_string()))?;
     let mut buffer = String::new();
 

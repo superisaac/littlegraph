@@ -1,12 +1,23 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use regex::Regex;
+
+use crate::cypher::ast::{
+    AngleConversionMode, ComparisonOperator, CreateRelationshipStatement, CreateStatement,
+    DeleteStatement, Direction, Expression, ForeachStatement, InverseTrigonometricMode,
+    MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand, Pattern,
+    Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
+    ReturnItem, ReturnProjection, RoundingMode, SetItem, SetStatement, Statement, StringOperator,
+    StringSliceMode, TrigonometricMode, TrimMode,
+};
 use crate::cypher::executor::execute;
-use crate::cypher::parser::parse_query;
+use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
-use crate::error::Result;
-use crate::storage::Storage;
-use crate::value::Value;
+use crate::error::{Error, Result};
+use crate::storage::{NodeId, RelationshipId, Storage};
+use crate::value::{Properties, Value};
 
 pub type Params = BTreeMap<String, Value>;
 
@@ -19,6 +30,25 @@ pub struct Record {
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Record>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntityId {
+    Node(NodeId),
+    Relationship(RelationshipId),
+}
+
+#[derive(Clone, Debug, Default)]
+struct CreatedRelationshipRow {
+    relationships: BTreeMap<String, RelationshipId>,
+    path: Option<CreatedPath>,
+}
+
+#[derive(Clone, Debug)]
+struct CreatedPath {
+    variable: String,
+    nodes: Vec<NodeId>,
+    relationships: Vec<RelationshipId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -35,9 +65,4744 @@ impl Graph {
         Ok(Self { storage })
     }
 
-    pub fn query(&self, query: &str, params: Params) -> Result<QueryResult> {
-        let query = parse_query(query)?;
-        let plan = plan(query)?;
-        execute(&self.storage, plan, &params)
+    pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
+        let statement = parse_statement(query)?;
+        self.execute_statement(statement, &params)
     }
+
+    fn execute_statement(&mut self, statement: Statement, params: &Params) -> Result<QueryResult> {
+        match statement {
+            Statement::Single(query) => {
+                let plan = plan(query)?;
+                execute(&self.storage, plan, params)
+            }
+            Statement::Create(create) => self.execute_create(create, params),
+            Statement::CreateRelationship(create) => {
+                self.execute_create_relationship(create, params)
+            }
+            Statement::Set(set) => self.execute_set(set, params),
+            Statement::Foreach(foreach) => self.execute_foreach(foreach, params),
+            Statement::Delete(delete) => self.execute_delete(delete, params),
+            Statement::Remove(remove) => self.execute_remove(remove, params),
+            Statement::Merge(merge) => self.execute_merge(merge, params),
+            Statement::Union { first, parts } => {
+                let mut result = execute(&self.storage, plan(first)?, params)?;
+                let columns = result.columns.clone();
+
+                for part in parts {
+                    let mut next = execute(&self.storage, plan(part.query)?, params)?;
+                    if next.columns != columns {
+                        return Err(Error::Validation(format!(
+                            "UNION query columns must match: expected {:?}, got {:?}",
+                            columns, next.columns
+                        )));
+                    }
+
+                    result.rows.append(&mut next.rows);
+                    if !part.all {
+                        deduplicate_rows(&mut result.rows);
+                    }
+                }
+
+                Ok(result)
+            }
+        }
+    }
+
+    fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
+        let variable = create.node.variable.clone();
+        let properties = create_properties(&create.node, params)?;
+        let node_id = self
+            .storage
+            .create_node(create.node.labels.clone(), properties)?;
+        let returns = create_returns(&create.returns, variable.as_deref())?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let row = returns
+            .iter()
+            .map(|item| {
+                project_created_item(&self.storage, node_id, variable.as_deref(), item, params)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult {
+            columns,
+            rows: vec![Record { values: row }],
+        })
+    }
+
+    fn execute_create_relationship(
+        &mut self,
+        create: CreateRelationshipStatement,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let create_patterns = relationship_create_patterns(&create.pattern)?;
+        let relationship_variables = relationship_create_variables(&create_patterns);
+        let endpoint_variables = relationship_create_endpoint_variables(&create_patterns);
+        let endpoint_query = query_from_matches(
+            create.matches.clone(),
+            ReturnProjection::Items(element_id_return_items(&endpoint_variables)),
+        )?;
+        let endpoint_result = execute(&self.storage, plan(endpoint_query)?, params)?;
+        let mut created_relationships = Vec::new();
+
+        for row in endpoint_result.rows {
+            let ids = entity_ids_from_row(&self.storage, &endpoint_result.columns, &row)?;
+            let mut created_row = CreatedRelationshipRow::default();
+            let mut path_nodes = Vec::new();
+            let mut path_relationships = Vec::new();
+            if create.pattern.variable.is_some() {
+                let start_id =
+                    node_id_from_entities(&ids, &create_patterns[0].start_variable, "start")?;
+                path_nodes.push(start_id);
+            }
+
+            for create_pattern in &create_patterns {
+                let start = node_id_from_entities(&ids, &create_pattern.start_variable, "start")?;
+                let end = node_id_from_entities(&ids, &create_pattern.end_variable, "end")?;
+                let (start, end) =
+                    relationship_write_endpoints(start, end, create_pattern.relationship.direction);
+                let relationship_type = relationship_create_type(&create_pattern.relationship)?;
+                let properties = relationship_properties_with_entities(
+                    &self.storage,
+                    &ids,
+                    &create_pattern.relationship,
+                    params,
+                )?;
+                let relationship_id =
+                    self.storage
+                        .create_relationship(start, end, relationship_type, properties)?;
+                if let Some(variable) = &create_pattern.relationship.variable {
+                    created_row
+                        .relationships
+                        .insert(variable.clone(), relationship_id);
+                }
+                if create.pattern.variable.is_some() {
+                    let end_id = node_id_from_entities(&ids, &create_pattern.end_variable, "end")?;
+                    path_nodes.push(end_id);
+                    path_relationships.push(relationship_id);
+                }
+            }
+            if let Some(variable) = &create.pattern.variable {
+                created_row.path = Some(CreatedPath {
+                    variable: variable.clone(),
+                    nodes: path_nodes,
+                    relationships: path_relationships,
+                });
+            }
+
+            created_relationships.push(created_row);
+        }
+
+        let returns = create_relationship_returns(
+            &create.returns,
+            create.pattern.variable.as_deref(),
+            &relationship_variables,
+        )?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let rows = created_relationships
+            .iter()
+            .map(|relationship_ids| {
+                returns
+                    .iter()
+                    .map(|item| {
+                        project_created_relationships_item(
+                            &self.storage,
+                            relationship_ids,
+                            item,
+                            params,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(|values| Record { values })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult { columns, rows })
+    }
+
+    fn execute_set(&mut self, set: SetStatement, params: &Params) -> Result<QueryResult> {
+        let target_variables = set
+            .items
+            .iter()
+            .map(set_item_variable)
+            .collect::<BTreeSet<_>>();
+        let target_items = target_variables
+            .iter()
+            .map(|variable| ReturnItem {
+                expression: ReturnExpression::ElementId(variable.clone()),
+                alias: Some(variable.clone()),
+            })
+            .collect::<Vec<_>>();
+        let target_query =
+            query_from_matches(set.matches.clone(), ReturnProjection::Items(target_items))?;
+        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
+
+        for row in &target_result.rows {
+            let mut ids = BTreeMap::new();
+            for (index, variable) in target_result.columns.iter().enumerate() {
+                match row.values.get(index) {
+                    Some(Value::String(external_id)) => {
+                        let entity_id = entity_id_from_external_id(&self.storage, external_id)?;
+                        ids.insert(variable.clone(), entity_id);
+                    }
+                    Some(Value::Null) => {}
+                    _ => {
+                        return Err(Error::Validation(
+                            "SET currently supports node and relationship property assignments"
+                                .to_string(),
+                        ))
+                    }
+                }
+            }
+            matched_rows.push(ids);
+        }
+
+        for ids in &matched_rows {
+            for item in &set.items {
+                let Some(entity_id) = ids.get(&set_item_variable(item)).copied() else {
+                    continue;
+                };
+                apply_set_item(&mut self.storage, ids, entity_id, item, params)?;
+            }
+        }
+
+        let returns = set_returns(&set.returns, &target_variables)?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let rows = matched_rows
+            .iter()
+            .map(|ids| {
+                returns
+                    .iter()
+                    .map(|item| project_set_item(&self.storage, ids, item, params))
+                    .collect::<Result<Vec<_>>>()
+                    .map(|values| Record { values })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult { columns, rows })
+    }
+
+    fn execute_foreach(
+        &mut self,
+        foreach: ForeachStatement,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let mut target_variables = BTreeSet::<String>::new();
+        for item in &foreach.items {
+            target_variables.insert(set_item_variable(item));
+            target_variables.extend(collect_set_item_variables(item));
+        }
+        for variable in collect_expression_variables(&foreach.expression) {
+            target_variables.insert(variable);
+        }
+        target_variables.remove(&foreach.variable);
+
+        let target_items = target_variables
+            .iter()
+            .map(|variable| ReturnItem {
+                expression: ReturnExpression::ElementId(variable.clone()),
+                alias: Some(variable.clone()),
+            })
+            .collect::<Vec<_>>();
+        let target_query = query_from_matches(
+            foreach.matches.clone(),
+            ReturnProjection::Items(target_items),
+        )?;
+        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
+
+        for row in &target_result.rows {
+            let ids = entity_ids_from_row(&self.storage, &target_result.columns, row)?;
+            matched_rows.push(ids);
+        }
+
+        for ids in &matched_rows {
+            let list_value = evaluate_write_expression_with_entities(
+                &self.storage,
+                ids,
+                &foreach.expression,
+                params,
+            )?;
+            let Value::List(values) = list_value else {
+                return Err(Error::Validation(
+                    "FOREACH expression must evaluate to a list".to_string(),
+                ));
+            };
+
+            for value in values {
+                for item in &foreach.items {
+                    let Some(entity_id) = ids.get(&set_item_variable(item)).copied() else {
+                        continue;
+                    };
+                    let item = substitute_set_item_value(item, &foreach.variable, &value);
+                    apply_set_item(&mut self.storage, ids, entity_id, &item, params)?;
+                }
+            }
+        }
+
+        let returns = set_returns(&foreach.returns, &target_variables)?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let rows = matched_rows
+            .iter()
+            .map(|ids| {
+                returns
+                    .iter()
+                    .map(|item| project_set_item(&self.storage, ids, item, params))
+                    .collect::<Result<Vec<_>>>()
+                    .map(|values| Record { values })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult { columns, rows })
+    }
+
+    fn execute_delete(&mut self, delete: DeleteStatement, params: &Params) -> Result<QueryResult> {
+        let target_items = delete
+            .variables
+            .iter()
+            .map(|variable| ReturnItem {
+                expression: ReturnExpression::ElementId(variable.clone()),
+                alias: Some(variable.clone()),
+            })
+            .collect::<Vec<_>>();
+        let target_query = query_from_matches(
+            delete.matches.clone(),
+            ReturnProjection::Items(target_items),
+        )?;
+        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let mut relationship_ids = BTreeSet::new();
+        let mut node_ids = BTreeSet::new();
+
+        for row in &target_result.rows {
+            for value in &row.values {
+                let Value::String(external_id) = value else {
+                    continue;
+                };
+                match entity_id_from_external_id(&self.storage, external_id)? {
+                    EntityId::Relationship(relationship_id) => {
+                        relationship_ids.insert(relationship_id);
+                    }
+                    EntityId::Node(node_id) => {
+                        node_ids.insert(node_id);
+                    }
+                }
+            }
+        }
+
+        for relationship_id in relationship_ids {
+            self.storage.delete_relationship(relationship_id)?;
+        }
+        for node_id in node_ids {
+            if delete.detach {
+                self.storage.detach_delete_node(node_id)?;
+            } else {
+                self.storage.delete_node(node_id)?;
+            }
+        }
+
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    fn execute_remove(&mut self, remove: RemoveStatement, params: &Params) -> Result<QueryResult> {
+        let target_variables = remove
+            .items
+            .iter()
+            .map(remove_item_variable)
+            .collect::<BTreeSet<_>>();
+        let target_items = target_variables
+            .iter()
+            .map(|variable| ReturnItem {
+                expression: ReturnExpression::ElementId(variable.clone()),
+                alias: Some(variable.clone()),
+            })
+            .collect::<Vec<_>>();
+        let target_query = query_from_matches(
+            remove.matches.clone(),
+            ReturnProjection::Items(target_items),
+        )?;
+        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
+
+        for row in &target_result.rows {
+            let mut ids = BTreeMap::new();
+            for (index, variable) in target_result.columns.iter().enumerate() {
+                match row.values.get(index) {
+                    Some(Value::String(external_id)) => {
+                        let entity_id = entity_id_from_external_id(&self.storage, external_id)?;
+                        ids.insert(variable.clone(), entity_id);
+                    }
+                    Some(Value::Null) => {}
+                    _ => {
+                        return Err(Error::Validation(
+                            "REMOVE currently supports node and relationship property removals"
+                                .to_string(),
+                        ))
+                    }
+                }
+            }
+            matched_rows.push(ids);
+        }
+
+        for ids in &matched_rows {
+            for item in &remove.items {
+                let Some(entity_id) = ids.get(&remove_item_variable(item)).copied() else {
+                    continue;
+                };
+                apply_remove_item(&mut self.storage, entity_id, item)?;
+            }
+        }
+
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    fn execute_merge(&mut self, merge: MergeStatement, params: &Params) -> Result<QueryResult> {
+        match merge {
+            MergeStatement::Node {
+                node,
+                actions,
+                returns,
+            } => self.execute_merge_node(node, actions, returns, params),
+            MergeStatement::Relationship {
+                matches,
+                pattern,
+                actions,
+                returns,
+            } => self.execute_merge_relationship(matches, pattern, actions, returns, params),
+        }
+    }
+
+    fn execute_merge_node(
+        &mut self,
+        node: NodePattern,
+        actions: Vec<MergeAction>,
+        returns: ReturnProjection,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let variable = node.variable.clone();
+        let properties = create_properties(&node, params)?;
+        let (node_id, created) = match find_merge_node(&self.storage, &node, &properties)? {
+            Some(node_id) => (node_id, false),
+            None => (
+                self.storage
+                    .create_node(node.labels.clone(), properties.clone())?,
+                true,
+            ),
+        };
+        if let Some(variable) = variable.as_deref() {
+            apply_merge_actions(
+                &mut self.storage,
+                EntityId::Node(node_id),
+                variable,
+                created,
+                &actions,
+                params,
+            )?;
+        } else if !actions.is_empty() {
+            return Err(Error::Validation(
+                "MERGE actions require a pattern variable".to_string(),
+            ));
+        }
+        let returns = create_returns(&returns, variable.as_deref())?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let row = returns
+            .iter()
+            .map(|item| {
+                project_created_item(&self.storage, node_id, variable.as_deref(), item, params)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult {
+            columns,
+            rows: vec![Record { values: row }],
+        })
+    }
+
+    fn execute_merge_relationship(
+        &mut self,
+        matches: Vec<MatchClause>,
+        pattern: Pattern,
+        actions: Vec<MergeAction>,
+        returns: ReturnProjection,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let merge_pattern = relationship_create_pattern(&pattern)?;
+        let start_variable = merge_pattern.start_variable.clone();
+        let end_variable = merge_pattern.end_variable.clone();
+        let relationship_variable = merge_pattern.relationship.variable.clone();
+        let endpoint_variables =
+            relationship_merge_endpoint_variables(&matches, &start_variable, &end_variable);
+        let endpoint_query = query_from_matches(
+            matches,
+            ReturnProjection::Items(element_id_return_items(&endpoint_variables)),
+        )?;
+        let endpoint_result = execute(&self.storage, plan(endpoint_query)?, params)?;
+        let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
+        let mut relationship_ids = Vec::new();
+
+        for row in endpoint_result.rows {
+            let ids = entity_ids_from_row(&self.storage, &endpoint_result.columns, &row)?;
+            let start = node_id_from_entities(&ids, &start_variable, "start")?;
+            let end = node_id_from_entities(&ids, &end_variable, "end")?;
+            let direction = merge_pattern.relationship.direction;
+            let (start, end) = relationship_write_endpoints(start, end, direction);
+            let properties = relationship_properties_with_entities(
+                &self.storage,
+                &ids,
+                &merge_pattern.relationship,
+                params,
+            )?;
+            let (relationship_id, created) = match find_merge_relationship(
+                &self.storage,
+                start,
+                end,
+                direction,
+                &merge_pattern.relationship.types,
+                &properties,
+            )? {
+                Some(relationship_id) => (relationship_id, false),
+                None => (
+                    self.storage.create_relationship(
+                        start,
+                        end,
+                        relationship_type.clone(),
+                        properties.clone(),
+                    )?,
+                    true,
+                ),
+            };
+            if let Some(variable) = relationship_variable.as_deref() {
+                apply_merge_actions(
+                    &mut self.storage,
+                    EntityId::Relationship(relationship_id),
+                    variable,
+                    created,
+                    &actions,
+                    params,
+                )?;
+            } else if !actions.is_empty() {
+                return Err(Error::Validation(
+                    "MERGE actions require a relationship variable".to_string(),
+                ));
+            }
+            relationship_ids.push(relationship_id);
+        }
+
+        let relationship_variables = relationship_variable.iter().cloned().collect::<Vec<_>>();
+        let returns = create_relationship_returns(&returns, None, &relationship_variables)?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let rows = relationship_ids
+            .iter()
+            .map(|relationship_id| {
+                returns
+                    .iter()
+                    .map(|item| {
+                        project_created_relationship_item(
+                            &self.storage,
+                            *relationship_id,
+                            relationship_variable.as_deref(),
+                            item,
+                            params,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(|values| Record { values })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult { columns, rows })
+    }
+}
+
+fn create_properties(node: &NodePattern, params: &Params) -> Result<Properties> {
+    node.properties
+        .iter()
+        .map(|property| {
+            evaluate_create_expression(&property.expression, params)
+                .map(|value| (property.key.clone(), value))
+        })
+        .collect()
+}
+
+fn find_merge_node(
+    storage: &Storage,
+    pattern: &NodePattern,
+    properties: &Properties,
+) -> Result<Option<NodeId>> {
+    for node_id in storage.node_ids() {
+        let node = storage
+            .node(node_id)
+            .ok_or_else(|| Error::Execution(format!("missing node id {node_id}")))?;
+        if pattern
+            .labels
+            .iter()
+            .all(|label| node.labels.iter().any(|node_label| node_label == label))
+            && properties
+                .iter()
+                .all(|(key, value)| node.properties.get(key) == Some(value))
+        {
+            return Ok(Some(node_id));
+        }
+    }
+
+    Ok(None)
+}
+
+fn find_merge_relationship(
+    storage: &Storage,
+    start: NodeId,
+    end: NodeId,
+    direction: Direction,
+    relationship_types: &[String],
+    properties: &Properties,
+) -> Result<Option<RelationshipId>> {
+    for relationship_id in storage.outgoing_relationships(start) {
+        let relationship = storage.relationship(*relationship_id).ok_or_else(|| {
+            Error::Execution(format!("missing relationship id {relationship_id}"))
+        })?;
+        if relationship.end == end
+            && relationship_matches_merge_properties(relationship, relationship_types, properties)
+        {
+            return Ok(Some(*relationship_id));
+        }
+    }
+
+    if direction == Direction::Undirected {
+        for relationship_id in storage.incoming_relationships(start) {
+            let relationship = storage.relationship(*relationship_id).ok_or_else(|| {
+                Error::Execution(format!("missing relationship id {relationship_id}"))
+            })?;
+            if relationship.start == end
+                && relationship_matches_merge_properties(
+                    relationship,
+                    relationship_types,
+                    properties,
+                )
+            {
+                return Ok(Some(*relationship_id));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn set_item_variable(item: &SetItem) -> String {
+    match item {
+        SetItem::Property { variable, .. }
+        | SetItem::PropertiesMerge { variable, .. }
+        | SetItem::PropertiesReplace { variable, .. }
+        | SetItem::Label { variable, .. } => variable.clone(),
+    }
+}
+
+fn collect_expression_variables(expression: &Expression) -> BTreeSet<String> {
+    let mut variables = BTreeSet::new();
+    collect_expression_variables_inner(expression, &mut variables);
+    variables
+}
+
+fn collect_set_item_variables(item: &SetItem) -> BTreeSet<String> {
+    match item {
+        SetItem::Property { expression, .. }
+        | SetItem::PropertiesMerge { expression, .. }
+        | SetItem::PropertiesReplace { expression, .. } => collect_expression_variables(expression),
+        SetItem::Label { .. } => BTreeSet::new(),
+    }
+}
+
+fn collect_expression_variables_inner(expression: &Expression, variables: &mut BTreeSet<String>) {
+    match expression {
+        Expression::Literal(_) | Expression::Parameter(_) | Expression::Pi | Expression::E => {}
+        Expression::Operand(operand) => collect_operand_variables(operand, variables),
+        Expression::Add(left, right)
+        | Expression::Subtract(left, right)
+        | Expression::Multiply(left, right)
+        | Expression::Divide(left, right)
+        | Expression::Modulo(left, right) => {
+            collect_expression_variables_inner(left, variables);
+            collect_expression_variables_inner(right, variables);
+        }
+        Expression::List(items) | Expression::Coalesce(items) => {
+            for item in items {
+                collect_expression_variables_inner(item, variables);
+            }
+        }
+        Expression::Map(entries) => {
+            for value in entries.values() {
+                collect_expression_variables_inner(value, variables);
+            }
+        }
+        Expression::MapProjection {
+            variable: projection_variable,
+            items,
+        } => {
+            variables.insert(projection_variable.clone());
+            for item in items {
+                if let crate::cypher::ast::MapProjectionItem::Expression { expression, .. } = item {
+                    collect_expression_variables_inner(expression, variables);
+                }
+            }
+        }
+        Expression::ToLower(expression)
+        | Expression::ToUpper(expression)
+        | Expression::ToString(expression)
+        | Expression::ToInteger(expression)
+        | Expression::ToFloat(expression)
+        | Expression::ToBoolean(expression)
+        | Expression::ToStringOrNull(expression)
+        | Expression::ToIntegerOrNull(expression)
+        | Expression::ToFloatOrNull(expression)
+        | Expression::ToBooleanOrNull(expression)
+        | Expression::IsEmpty(expression)
+        | Expression::Head(expression)
+        | Expression::Last(expression)
+        | Expression::Tail(expression)
+        | Expression::Size(expression)
+        | Expression::Reverse(expression)
+        | Expression::Abs(expression)
+        | Expression::Sign(expression)
+        | Expression::Sqrt(expression)
+        | Expression::Round(expression)
+        | Expression::Log(expression)
+        | Expression::Log10(expression)
+        | Expression::Exp(expression)
+        | Expression::Haversin(expression) => {
+            collect_expression_variables_inner(expression, variables)
+        }
+        Expression::Range { start, end, step } => {
+            collect_expression_variables_inner(start, variables);
+            collect_expression_variables_inner(end, variables);
+            if let Some(step) = step {
+                collect_expression_variables_inner(step, variables);
+            }
+        }
+        Expression::ListIndex { value, index } => {
+            collect_expression_variables_inner(value, variables);
+            collect_expression_variables_inner(index, variables);
+        }
+        Expression::ListSlice { value, start, end } => {
+            collect_expression_variables_inner(value, variables);
+            if let Some(start) = start {
+                collect_expression_variables_inner(start, variables);
+            }
+            if let Some(end) = end {
+                collect_expression_variables_inner(end, variables);
+            }
+        }
+        Expression::Substring {
+            value,
+            start,
+            length,
+        } => {
+            collect_expression_variables_inner(value, variables);
+            collect_expression_variables_inner(start, variables);
+            if let Some(length) = length {
+                collect_expression_variables_inner(length, variables);
+            }
+        }
+        Expression::Replace {
+            value,
+            search,
+            replacement,
+        } => {
+            collect_expression_variables_inner(value, variables);
+            collect_expression_variables_inner(search, variables);
+            collect_expression_variables_inner(replacement, variables);
+        }
+        Expression::Trim { expression, .. }
+        | Expression::StringSlice {
+            value: expression, ..
+        }
+        | Expression::Rounding { expression, .. }
+        | Expression::AngleConversion { expression, .. }
+        | Expression::Trigonometric { expression, .. }
+        | Expression::InverseTrigonometric { expression, .. } => {
+            collect_expression_variables_inner(expression, variables)
+        }
+        Expression::Split { value, delimiter } => {
+            collect_expression_variables_inner(value, variables);
+            collect_expression_variables_inner(delimiter, variables);
+        }
+        Expression::Atan2 { y, x } => {
+            collect_expression_variables_inner(y, variables);
+            collect_expression_variables_inner(x, variables);
+        }
+        Expression::ListPredicate {
+            variable,
+            list,
+            predicate,
+            ..
+        } => {
+            collect_expression_variables_inner(list, variables);
+            let mut nested = BTreeSet::new();
+            collect_predicate_variables(predicate, &mut nested);
+            nested.remove(variable);
+            variables.extend(nested);
+        }
+        Expression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            projection,
+        } => {
+            collect_expression_variables_inner(list, variables);
+            let mut nested = BTreeSet::new();
+            if let Some(predicate) = predicate {
+                collect_predicate_variables(predicate, &mut nested);
+            }
+            collect_expression_variables_inner(projection, &mut nested);
+            nested.remove(variable);
+            variables.extend(nested);
+        }
+        Expression::PatternComprehension {
+            pattern,
+            predicate,
+            projection,
+        } => {
+            let mut pattern_variables = Vec::new();
+            collect_pattern_entity_variables(pattern, &mut pattern_variables);
+            variables.extend(pattern_variables);
+            if let Some(predicate) = predicate {
+                collect_predicate_variables(predicate, variables);
+            }
+            collect_expression_variables_inner(projection, variables);
+        }
+        Expression::Reduce {
+            accumulator,
+            initial,
+            variable,
+            list,
+            expression,
+        } => {
+            collect_expression_variables_inner(initial, variables);
+            collect_expression_variables_inner(list, variables);
+            let mut nested = BTreeSet::new();
+            collect_expression_variables_inner(expression, &mut nested);
+            nested.remove(accumulator);
+            nested.remove(variable);
+            variables.extend(nested);
+        }
+        Expression::Case {
+            alternatives,
+            else_expression,
+        } => {
+            for alternative in alternatives {
+                collect_predicate_variables(&alternative.predicate, variables);
+                collect_expression_variables_inner(&alternative.expression, variables);
+            }
+            collect_expression_variables_inner(else_expression, variables);
+        }
+        Expression::SimpleCase {
+            operand,
+            alternatives,
+            else_expression,
+        } => {
+            collect_expression_variables_inner(operand, variables);
+            for alternative in alternatives {
+                collect_expression_variables_inner(&alternative.value, variables);
+                collect_expression_variables_inner(&alternative.expression, variables);
+            }
+            collect_expression_variables_inner(else_expression, variables);
+        }
+        Expression::Predicate(predicate) => collect_predicate_variables(predicate, variables),
+    }
+}
+
+fn collect_predicate_variables(predicate: &Predicate, variables: &mut BTreeSet<String>) {
+    match predicate {
+        Predicate::Comparison { left, right, .. } => {
+            collect_expression_variables_inner(left, variables);
+            collect_expression_variables_inner(right, variables);
+        }
+        Predicate::StringMatch { left, right, .. } => {
+            collect_expression_variables_inner(left, variables);
+            collect_expression_variables_inner(right, variables);
+        }
+        Predicate::In { item, list } => {
+            collect_expression_variables_inner(item, variables);
+            collect_expression_variables_inner(list, variables);
+        }
+        Predicate::And(left, right) | Predicate::Or(left, right) | Predicate::Xor(left, right) => {
+            collect_predicate_variables(left, variables);
+            collect_predicate_variables(right, variables);
+        }
+        Predicate::Not(inner) => collect_predicate_variables(inner, variables),
+        Predicate::Pattern(pattern) => {
+            if let Some(variable) = &pattern.start.variable {
+                variables.insert(variable.clone());
+            }
+            for chain in &pattern.chains {
+                if let Some(variable) = &chain.node.variable {
+                    variables.insert(variable.clone());
+                }
+            }
+        }
+        Predicate::IsNull(expression) | Predicate::IsNotNull(expression) => {
+            collect_expression_variables_inner(expression, variables)
+        }
+        Predicate::Boolean(expression) => collect_expression_variables_inner(expression, variables),
+        Predicate::Exists(operand) => collect_operand_variables(operand, variables),
+        Predicate::ExistsSubquery(matches) => {
+            for clause in matches {
+                for pattern in &clause.patterns {
+                    collect_pattern_variables(pattern, variables);
+                }
+                if let Some(predicate) = &clause.predicate {
+                    collect_predicate_variables(predicate, variables);
+                }
+            }
+        }
+    }
+}
+
+fn collect_pattern_variables(
+    pattern: &crate::cypher::ast::Pattern,
+    variables: &mut BTreeSet<String>,
+) {
+    if let Some(variable) = &pattern.start.variable {
+        variables.insert(variable.clone());
+    }
+    for chain in &pattern.chains {
+        if let Some(variable) = &chain.relationship.variable {
+            variables.insert(variable.clone());
+        }
+        if let Some(variable) = &chain.node.variable {
+            variables.insert(variable.clone());
+        }
+    }
+}
+
+fn collect_operand_variables(operand: &Operand, variables: &mut BTreeSet<String>) {
+    match operand {
+        Operand::Variable(variable) => {
+            variables.insert(variable.clone());
+        }
+        Operand::Property { variable, .. } => {
+            variables.insert(variable.clone());
+        }
+        Operand::DynamicProperty { variable, key } => {
+            variables.insert(variable.clone());
+            collect_expression_variables_inner(key, variables);
+        }
+        Operand::Literal(_) | Operand::Parameter(_) => {}
+    }
+}
+
+fn substitute_set_item_value(item: &SetItem, variable: &str, value: &Value) -> SetItem {
+    match item {
+        SetItem::Property {
+            variable: item_variable,
+            key,
+            expression,
+        } => SetItem::Property {
+            variable: item_variable.clone(),
+            key: key.clone(),
+            expression: substitute_expression_value(expression, variable, value),
+        },
+        SetItem::PropertiesMerge {
+            variable: item_variable,
+            expression,
+        } => SetItem::PropertiesMerge {
+            variable: item_variable.clone(),
+            expression: substitute_expression_value(expression, variable, value),
+        },
+        SetItem::PropertiesReplace {
+            variable: item_variable,
+            expression,
+        } => SetItem::PropertiesReplace {
+            variable: item_variable.clone(),
+            expression: substitute_expression_value(expression, variable, value),
+        },
+        SetItem::Label {
+            variable: item_variable,
+            labels,
+        } => SetItem::Label {
+            variable: item_variable.clone(),
+            labels: labels.clone(),
+        },
+    }
+}
+
+fn substitute_expression_value(
+    expression: &Expression,
+    variable: &str,
+    value: &Value,
+) -> Expression {
+    match expression {
+        Expression::Literal(_) | Expression::Parameter(_) | Expression::Pi | Expression::E => {
+            expression.clone()
+        }
+        Expression::Operand(operand) => {
+            Expression::Operand(substitute_operand_value(operand, variable, value))
+        }
+        Expression::Add(left, right) => Expression::Add(
+            Box::new(substitute_expression_value(left, variable, value)),
+            Box::new(substitute_expression_value(right, variable, value)),
+        ),
+        Expression::Subtract(left, right) => Expression::Subtract(
+            Box::new(substitute_expression_value(left, variable, value)),
+            Box::new(substitute_expression_value(right, variable, value)),
+        ),
+        Expression::Multiply(left, right) => Expression::Multiply(
+            Box::new(substitute_expression_value(left, variable, value)),
+            Box::new(substitute_expression_value(right, variable, value)),
+        ),
+        Expression::Divide(left, right) => Expression::Divide(
+            Box::new(substitute_expression_value(left, variable, value)),
+            Box::new(substitute_expression_value(right, variable, value)),
+        ),
+        Expression::Modulo(left, right) => Expression::Modulo(
+            Box::new(substitute_expression_value(left, variable, value)),
+            Box::new(substitute_expression_value(right, variable, value)),
+        ),
+        Expression::List(items) => Expression::List(
+            items
+                .iter()
+                .map(|item| substitute_expression_value(item, variable, value))
+                .collect(),
+        ),
+        Expression::Map(entries) => Expression::Map(
+            entries
+                .iter()
+                .map(|(key, expression)| {
+                    (
+                        key.clone(),
+                        substitute_expression_value(expression, variable, value),
+                    )
+                })
+                .collect(),
+        ),
+        Expression::MapProjection {
+            variable: projection_variable,
+            items,
+        } => Expression::MapProjection {
+            variable: projection_variable.clone(),
+            items: items
+                .iter()
+                .map(|item| match item {
+                    crate::cypher::ast::MapProjectionItem::AllProperties => {
+                        crate::cypher::ast::MapProjectionItem::AllProperties
+                    }
+                    crate::cypher::ast::MapProjectionItem::Property(key) => {
+                        crate::cypher::ast::MapProjectionItem::Property(key.clone())
+                    }
+                    crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                        crate::cypher::ast::MapProjectionItem::Variable(variable.clone())
+                    }
+                    crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                        crate::cypher::ast::MapProjectionItem::Expression {
+                            key: key.clone(),
+                            expression: substitute_expression_value(expression, variable, value),
+                        }
+                    }
+                })
+                .collect(),
+        },
+        Expression::Coalesce(items) => Expression::Coalesce(
+            items
+                .iter()
+                .map(|item| substitute_expression_value(item, variable, value))
+                .collect(),
+        ),
+        Expression::ToLower(expression) => Expression::ToLower(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToUpper(expression) => Expression::ToUpper(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToString(expression) => Expression::ToString(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToInteger(expression) => Expression::ToInteger(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToFloat(expression) => Expression::ToFloat(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToBoolean(expression) => Expression::ToBoolean(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToStringOrNull(expression) => Expression::ToStringOrNull(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToIntegerOrNull(expression) => Expression::ToIntegerOrNull(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToFloatOrNull(expression) => Expression::ToFloatOrNull(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ToBooleanOrNull(expression) => Expression::ToBooleanOrNull(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::IsEmpty(expression) => Expression::IsEmpty(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::Head(expression) => Expression::Head(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Last(expression) => Expression::Last(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Tail(expression) => Expression::Tail(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Range { start, end, step } => Expression::Range {
+            start: Box::new(substitute_expression_value(start, variable, value)),
+            end: Box::new(substitute_expression_value(end, variable, value)),
+            step: step
+                .as_ref()
+                .map(|step| Box::new(substitute_expression_value(step, variable, value))),
+        },
+        Expression::ListIndex {
+            value: list_value,
+            index,
+        } => Expression::ListIndex {
+            value: Box::new(substitute_expression_value(list_value, variable, value)),
+            index: Box::new(substitute_expression_value(index, variable, value)),
+        },
+        Expression::ListSlice {
+            value: list_value,
+            start,
+            end,
+        } => Expression::ListSlice {
+            value: Box::new(substitute_expression_value(list_value, variable, value)),
+            start: start
+                .as_ref()
+                .map(|start| Box::new(substitute_expression_value(start, variable, value))),
+            end: end
+                .as_ref()
+                .map(|end| Box::new(substitute_expression_value(end, variable, value))),
+        },
+        Expression::Size(expression) => Expression::Size(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Substring {
+            value: inner,
+            start,
+            length,
+        } => Expression::Substring {
+            value: Box::new(substitute_expression_value(inner, variable, value)),
+            start: Box::new(substitute_expression_value(start, variable, value)),
+            length: length
+                .as_ref()
+                .map(|length| Box::new(substitute_expression_value(length, variable, value))),
+        },
+        Expression::Replace {
+            value: inner,
+            search,
+            replacement,
+        } => Expression::Replace {
+            value: Box::new(substitute_expression_value(inner, variable, value)),
+            search: Box::new(substitute_expression_value(search, variable, value)),
+            replacement: Box::new(substitute_expression_value(replacement, variable, value)),
+        },
+        Expression::Trim { mode, expression } => Expression::Trim {
+            mode: mode.clone(),
+            expression: Box::new(substitute_expression_value(expression, variable, value)),
+        },
+        Expression::Split {
+            value: inner,
+            delimiter,
+        } => Expression::Split {
+            value: Box::new(substitute_expression_value(inner, variable, value)),
+            delimiter: Box::new(substitute_expression_value(delimiter, variable, value)),
+        },
+        Expression::StringSlice {
+            mode,
+            value: inner,
+            length,
+        } => Expression::StringSlice {
+            mode: mode.clone(),
+            value: Box::new(substitute_expression_value(inner, variable, value)),
+            length: Box::new(substitute_expression_value(length, variable, value)),
+        },
+        Expression::Reverse(expression) => Expression::Reverse(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::Abs(expression) => Expression::Abs(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Rounding { mode, expression } => Expression::Rounding {
+            mode: mode.clone(),
+            expression: Box::new(substitute_expression_value(expression, variable, value)),
+        },
+        Expression::Sign(expression) => Expression::Sign(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Sqrt(expression) => Expression::Sqrt(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Round(expression) => Expression::Round(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Log(expression) => Expression::Log(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Log10(expression) => Expression::Log10(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::Exp(expression) => Expression::Exp(Box::new(substitute_expression_value(
+            expression, variable, value,
+        ))),
+        Expression::AngleConversion { mode, expression } => Expression::AngleConversion {
+            mode: mode.clone(),
+            expression: Box::new(substitute_expression_value(expression, variable, value)),
+        },
+        Expression::Trigonometric { mode, expression } => Expression::Trigonometric {
+            mode: mode.clone(),
+            expression: Box::new(substitute_expression_value(expression, variable, value)),
+        },
+        Expression::InverseTrigonometric { mode, expression } => Expression::InverseTrigonometric {
+            mode: mode.clone(),
+            expression: Box::new(substitute_expression_value(expression, variable, value)),
+        },
+        Expression::Atan2 { y, x } => Expression::Atan2 {
+            y: Box::new(substitute_expression_value(y, variable, value)),
+            x: Box::new(substitute_expression_value(x, variable, value)),
+        },
+        Expression::Haversin(expression) => Expression::Haversin(Box::new(
+            substitute_expression_value(expression, variable, value),
+        )),
+        Expression::ListPredicate {
+            mode,
+            variable: inner,
+            list,
+            predicate,
+        } => {
+            if inner == variable {
+                expression.clone()
+            } else {
+                Expression::ListPredicate {
+                    mode: *mode,
+                    variable: inner.clone(),
+                    list: Box::new(substitute_expression_value(list, variable, value)),
+                    predicate: Box::new(substitute_predicate_value(predicate, variable, value)),
+                }
+            }
+        }
+        Expression::ListComprehension {
+            variable: inner,
+            list,
+            predicate,
+            projection,
+        } => {
+            if inner == variable {
+                expression.clone()
+            } else {
+                Expression::ListComprehension {
+                    variable: inner.clone(),
+                    list: Box::new(substitute_expression_value(list, variable, value)),
+                    predicate: predicate.as_ref().map(|predicate| {
+                        Box::new(substitute_predicate_value(predicate, variable, value))
+                    }),
+                    projection: Box::new(substitute_expression_value(projection, variable, value)),
+                }
+            }
+        }
+        Expression::PatternComprehension {
+            pattern,
+            predicate,
+            projection,
+        } => Expression::PatternComprehension {
+            pattern: pattern.clone(),
+            predicate: predicate
+                .as_ref()
+                .map(|predicate| Box::new(substitute_predicate_value(predicate, variable, value))),
+            projection: Box::new(substitute_expression_value(projection, variable, value)),
+        },
+        Expression::Reduce {
+            accumulator,
+            initial,
+            variable: inner,
+            list,
+            expression: reduce_expression,
+        } => {
+            let initial = Box::new(substitute_expression_value(initial, variable, value));
+            let list = Box::new(substitute_expression_value(list, variable, value));
+            if accumulator == variable || inner == variable {
+                Expression::Reduce {
+                    accumulator: accumulator.clone(),
+                    initial,
+                    variable: inner.clone(),
+                    list,
+                    expression: reduce_expression.clone(),
+                }
+            } else {
+                Expression::Reduce {
+                    accumulator: accumulator.clone(),
+                    initial,
+                    variable: inner.clone(),
+                    list,
+                    expression: Box::new(substitute_expression_value(
+                        reduce_expression,
+                        variable,
+                        value,
+                    )),
+                }
+            }
+        }
+        Expression::Case {
+            alternatives,
+            else_expression,
+        } => Expression::Case {
+            alternatives: alternatives
+                .iter()
+                .map(|alternative| crate::cypher::ast::CaseAlternative {
+                    predicate: substitute_predicate_value(&alternative.predicate, variable, value),
+                    expression: substitute_expression_value(
+                        &alternative.expression,
+                        variable,
+                        value,
+                    ),
+                })
+                .collect(),
+            else_expression: Box::new(substitute_expression_value(
+                else_expression,
+                variable,
+                value,
+            )),
+        },
+        Expression::SimpleCase {
+            operand,
+            alternatives,
+            else_expression,
+        } => Expression::SimpleCase {
+            operand: Box::new(substitute_expression_value(operand, variable, value)),
+            alternatives: alternatives
+                .iter()
+                .map(|alternative| crate::cypher::ast::SimpleCaseAlternative {
+                    value: substitute_expression_value(&alternative.value, variable, value),
+                    expression: substitute_expression_value(
+                        &alternative.expression,
+                        variable,
+                        value,
+                    ),
+                })
+                .collect(),
+            else_expression: Box::new(substitute_expression_value(
+                else_expression,
+                variable,
+                value,
+            )),
+        },
+        Expression::Predicate(predicate) => Expression::Predicate(Box::new(
+            substitute_predicate_value(predicate, variable, value),
+        )),
+    }
+}
+
+fn substitute_predicate_value(predicate: &Predicate, variable: &str, value: &Value) -> Predicate {
+    match predicate {
+        Predicate::Comparison {
+            left,
+            operator,
+            right,
+        } => Predicate::Comparison {
+            left: substitute_expression_value(left, variable, value),
+            operator: *operator,
+            right: substitute_expression_value(right, variable, value),
+        },
+        Predicate::In { item, list } => Predicate::In {
+            item: substitute_expression_value(item, variable, value),
+            list: substitute_expression_value(list, variable, value),
+        },
+        Predicate::StringMatch {
+            left,
+            operator,
+            right,
+        } => Predicate::StringMatch {
+            left: substitute_expression_value(left, variable, value),
+            operator: *operator,
+            right: substitute_expression_value(right, variable, value),
+        },
+        Predicate::And(left, right) => Predicate::And(
+            Box::new(substitute_predicate_value(left, variable, value)),
+            Box::new(substitute_predicate_value(right, variable, value)),
+        ),
+        Predicate::Or(left, right) => Predicate::Or(
+            Box::new(substitute_predicate_value(left, variable, value)),
+            Box::new(substitute_predicate_value(right, variable, value)),
+        ),
+        Predicate::Xor(left, right) => Predicate::Xor(
+            Box::new(substitute_predicate_value(left, variable, value)),
+            Box::new(substitute_predicate_value(right, variable, value)),
+        ),
+        Predicate::Not(inner) => {
+            Predicate::Not(Box::new(substitute_predicate_value(inner, variable, value)))
+        }
+        Predicate::Pattern(pattern) => Predicate::Pattern(pattern.clone()),
+        Predicate::IsNull(expression) => {
+            Predicate::IsNull(substitute_expression_value(expression, variable, value))
+        }
+        Predicate::IsNotNull(expression) => {
+            Predicate::IsNotNull(substitute_expression_value(expression, variable, value))
+        }
+        Predicate::Exists(operand) => {
+            Predicate::Exists(substitute_operand_value(operand, variable, value))
+        }
+        Predicate::ExistsSubquery(matches) => Predicate::ExistsSubquery(matches.clone()),
+        Predicate::Boolean(expression) => {
+            Predicate::Boolean(substitute_expression_value(expression, variable, value))
+        }
+    }
+}
+
+fn substitute_operand_value(operand: &Operand, variable: &str, value: &Value) -> Operand {
+    match operand {
+        Operand::Variable(name) if name == variable => Operand::Literal(value.clone()),
+        Operand::Literal(_) | Operand::Parameter(_) | Operand::Variable(_) => operand.clone(),
+        Operand::Property {
+            variable: item_variable,
+            key,
+        } => Operand::Property {
+            variable: item_variable.clone(),
+            key: key.clone(),
+        },
+        Operand::DynamicProperty {
+            variable: item_variable,
+            key,
+        } => Operand::DynamicProperty {
+            variable: item_variable.clone(),
+            key: Box::new(substitute_expression_value(key, variable, value)),
+        },
+    }
+}
+
+fn remove_item_variable(item: &RemoveItem) -> String {
+    match item {
+        RemoveItem::Property { variable, .. } | RemoveItem::Label { variable, .. } => {
+            variable.clone()
+        }
+    }
+}
+
+fn apply_set_item(
+    storage: &mut Storage,
+    ids: &BTreeMap<String, EntityId>,
+    entity_id: EntityId,
+    item: &SetItem,
+    params: &Params,
+) -> Result<()> {
+    match item {
+        SetItem::Property {
+            key, expression, ..
+        } => {
+            let value = evaluate_write_expression_with_entities(storage, ids, expression, params)?;
+            match (entity_id, value) {
+                (EntityId::Node(node_id), Value::Null) => {
+                    storage.remove_node_property(node_id, key)?;
+                }
+                (EntityId::Node(node_id), value) => {
+                    storage.set_node_property(node_id, key.clone(), value)?;
+                }
+                (EntityId::Relationship(relationship_id), Value::Null) => {
+                    storage.remove_relationship_property(relationship_id, key)?;
+                }
+                (EntityId::Relationship(relationship_id), value) => {
+                    storage.set_relationship_property(relationship_id, key.clone(), value)?;
+                }
+            }
+            Ok(())
+        }
+        SetItem::PropertiesReplace { expression, .. } => {
+            let properties = evaluate_write_map_expression_with_entities(
+                storage, ids, expression, params, "SET =", true,
+            )?;
+            match entity_id {
+                EntityId::Node(node_id) => storage.replace_node_properties(node_id, properties),
+                EntityId::Relationship(relationship_id) => {
+                    storage.replace_relationship_properties(relationship_id, properties)
+                }
+            }
+        }
+        SetItem::PropertiesMerge { expression, .. } => {
+            let properties = evaluate_write_map_expression_with_entities(
+                storage, ids, expression, params, "SET +=", false,
+            )?;
+            for (key, value) in properties {
+                match (entity_id, value) {
+                    (EntityId::Node(node_id), Value::Null) => {
+                        storage.remove_node_property(node_id, &key)?;
+                    }
+                    (EntityId::Node(node_id), value) => {
+                        storage.set_node_property(node_id, key, value)?;
+                    }
+                    (EntityId::Relationship(relationship_id), Value::Null) => {
+                        storage.remove_relationship_property(relationship_id, &key)?;
+                    }
+                    (EntityId::Relationship(relationship_id), value) => {
+                        storage.set_relationship_property(relationship_id, key, value)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        SetItem::Label { labels, .. } => {
+            let EntityId::Node(node_id) = entity_id else {
+                return Err(Error::Validation(
+                    "SET label item requires a node binding".to_string(),
+                ));
+            };
+            for label in labels {
+                storage.set_node_label(node_id, label.clone())?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn evaluate_write_map_expression_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    expression: &Expression,
+    params: &Params,
+    operator: &str,
+    drop_null_values: bool,
+) -> Result<Properties> {
+    let value = evaluate_write_expression_with_entities(storage, ids, expression, params)?;
+    let Value::Map(properties) = value else {
+        return Err(Error::Validation(format!(
+            "{operator} requires a map expression"
+        )));
+    };
+    if drop_null_values {
+        Ok(properties
+            .into_iter()
+            .filter(|(_, value)| !matches!(value, Value::Null))
+            .collect())
+    } else {
+        Ok(properties)
+    }
+}
+
+fn apply_remove_item(storage: &mut Storage, entity_id: EntityId, item: &RemoveItem) -> Result<()> {
+    match item {
+        RemoveItem::Property { key, .. } => match entity_id {
+            EntityId::Node(node_id) => storage.remove_node_property(node_id, key),
+            EntityId::Relationship(relationship_id) => {
+                storage.remove_relationship_property(relationship_id, key)
+            }
+        },
+        RemoveItem::Label { labels, .. } => {
+            let EntityId::Node(node_id) = entity_id else {
+                return Err(Error::Validation(
+                    "REMOVE label item requires a node binding".to_string(),
+                ));
+            };
+            for label in labels {
+                storage.remove_node_label(node_id, label)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn relationship_write_endpoints(
+    start: NodeId,
+    end: NodeId,
+    direction: Direction,
+) -> (NodeId, NodeId) {
+    match direction {
+        Direction::Outgoing | Direction::Undirected => (start, end),
+        Direction::Incoming => (end, start),
+    }
+}
+
+fn relationship_matches_merge_properties(
+    relationship: &crate::storage::Relationship,
+    relationship_types: &[String],
+    properties: &Properties,
+) -> bool {
+    relationship_types
+        .iter()
+        .any(|relationship_type| relationship_type == &relationship.r#type)
+        && properties
+            .iter()
+            .all(|(key, value)| relationship.properties.get(key) == Some(value))
+}
+
+fn apply_merge_actions(
+    storage: &mut Storage,
+    entity_id: EntityId,
+    variable: &str,
+    created: bool,
+    actions: &[MergeAction],
+    params: &Params,
+) -> Result<()> {
+    let selected_branch = if created {
+        MergeBranch::OnCreate
+    } else {
+        MergeBranch::OnMatch
+    };
+
+    for action in actions
+        .iter()
+        .filter(|action| action.branch == selected_branch)
+    {
+        for item in &action.items {
+            let item_variable = set_item_variable(item);
+            if item_variable != variable {
+                return Err(Error::Validation(format!(
+                    "MERGE action SET target `{}` must match MERGE variable `{variable}`",
+                    item_variable
+                )));
+            }
+            let ids = BTreeMap::from([(variable.to_string(), entity_id)]);
+            apply_set_item(storage, &ids, entity_id, item, params)?;
+        }
+    }
+
+    Ok(())
+}
+
+struct RelationshipCreatePattern {
+    start_variable: String,
+    end_variable: String,
+    relationship: RelationshipPattern,
+}
+
+fn relationship_create_pattern(pattern: &Pattern) -> Result<RelationshipCreatePattern> {
+    if pattern.variable.is_some() || pattern.shortest_path.is_some() || pattern.chains.len() != 1 {
+        return Err(Error::UnsupportedQueryFeature(
+            "CREATE relationship currently supports a single relationship pattern".to_string(),
+        ));
+    }
+
+    let start_variable = pattern.start.variable.clone().ok_or_else(|| {
+        Error::Validation("CREATE relationship start node must use a variable".to_string())
+    })?;
+    let chain = pattern
+        .chains
+        .first()
+        .ok_or_else(|| Error::Parse("CREATE relationship is missing relationship".to_string()))?;
+    let end_variable = chain.node.variable.clone().ok_or_else(|| {
+        Error::Validation("CREATE relationship end node must use a variable".to_string())
+    })?;
+
+    if chain.relationship.variable_length {
+        return Err(Error::UnsupportedQueryFeature(
+            "CREATE variable-length relationships are not supported".to_string(),
+        ));
+    }
+
+    Ok(RelationshipCreatePattern {
+        start_variable,
+        end_variable,
+        relationship: chain.relationship.clone(),
+    })
+}
+
+fn relationship_create_patterns(pattern: &Pattern) -> Result<Vec<RelationshipCreatePattern>> {
+    if pattern.shortest_path.is_some() || pattern.chains.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "CREATE relationship currently supports relationship patterns".to_string(),
+        ));
+    }
+
+    pattern
+        .chains
+        .iter()
+        .map(|chain| {
+            let start_variable = chain.left_variable.clone().ok_or_else(|| {
+                Error::Validation("CREATE relationship start node must use a variable".to_string())
+            })?;
+            let end_variable = chain.node.variable.clone().ok_or_else(|| {
+                Error::Validation("CREATE relationship end node must use a variable".to_string())
+            })?;
+
+            if chain.relationship.variable_length {
+                return Err(Error::UnsupportedQueryFeature(
+                    "CREATE variable-length relationships are not supported".to_string(),
+                ));
+            }
+
+            Ok(RelationshipCreatePattern {
+                start_variable,
+                end_variable,
+                relationship: chain.relationship.clone(),
+            })
+        })
+        .collect()
+}
+
+fn relationship_create_type(relationship: &RelationshipPattern) -> Result<String> {
+    match relationship.types.as_slice() {
+        [] => Err(Error::Validation(
+            "CREATE relationship requires a relationship type".to_string(),
+        )),
+        [r#type, ..] => Ok(r#type.clone()),
+    }
+}
+
+fn relationship_properties_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    relationship: &RelationshipPattern,
+    params: &Params,
+) -> Result<Properties> {
+    relationship
+        .properties
+        .iter()
+        .map(|property| {
+            evaluate_write_expression_with_entities(storage, ids, &property.expression, params)
+                .map(|value| (property.key.clone(), value))
+        })
+        .collect()
+}
+
+fn entity_id_from_external_id(storage: &Storage, external_id: &str) -> Result<EntityId> {
+    if let Some(node_id) = storage.node_by_external_id(external_id) {
+        return Ok(EntityId::Node(node_id));
+    }
+    if let Some(relationship_id) = storage.relationship_by_external_id(external_id) {
+        return Ok(EntityId::Relationship(relationship_id));
+    }
+    Err(Error::Validation(
+        "SET target variable must bind a node or relationship".to_string(),
+    ))
+}
+
+fn relationship_merge_endpoint_variables(
+    matches: &[MatchClause],
+    start_variable: &str,
+    end_variable: &str,
+) -> Vec<String> {
+    let mut variables = Vec::new();
+    for clause in matches {
+        for pattern in &clause.patterns {
+            collect_pattern_entity_variables(pattern, &mut variables);
+        }
+    }
+    push_unique_string(&mut variables, start_variable);
+    push_unique_string(&mut variables, end_variable);
+    variables
+}
+
+fn relationship_create_endpoint_variables(patterns: &[RelationshipCreatePattern]) -> Vec<String> {
+    let mut variables = Vec::new();
+    for pattern in patterns {
+        push_unique_string(&mut variables, &pattern.start_variable);
+        push_unique_string(&mut variables, &pattern.end_variable);
+    }
+    variables
+}
+
+fn relationship_create_variables(patterns: &[RelationshipCreatePattern]) -> Vec<String> {
+    let mut variables = Vec::new();
+    for pattern in patterns {
+        if let Some(variable) = &pattern.relationship.variable {
+            push_unique_string(&mut variables, variable);
+        }
+    }
+    variables
+}
+
+fn collect_pattern_entity_variables(pattern: &Pattern, variables: &mut Vec<String>) {
+    if let Some(variable) = &pattern.start.variable {
+        push_unique_string(variables, variable);
+    }
+    for chain in &pattern.chains {
+        if let Some(variable) = &chain.relationship.variable {
+            push_unique_string(variables, variable);
+        }
+        if let Some(variable) = &chain.node.variable {
+            push_unique_string(variables, variable);
+        }
+    }
+}
+
+fn push_unique_string(values: &mut Vec<String>, value: &str) {
+    if !values.iter().any(|existing| existing == value) {
+        values.push(value.to_string());
+    }
+}
+
+fn element_id_return_items(variables: &[String]) -> Vec<ReturnItem> {
+    variables
+        .iter()
+        .map(|variable| ReturnItem {
+            expression: ReturnExpression::ElementId(variable.clone()),
+            alias: Some(variable.clone()),
+        })
+        .collect()
+}
+
+fn entity_ids_from_row(
+    storage: &Storage,
+    columns: &[String],
+    row: &Record,
+) -> Result<BTreeMap<String, EntityId>> {
+    let mut ids = BTreeMap::new();
+    for (index, variable) in columns.iter().enumerate() {
+        match row.values.get(index) {
+            Some(Value::String(external_id)) => {
+                ids.insert(
+                    variable.clone(),
+                    entity_id_from_external_id(storage, external_id)?,
+                );
+            }
+            Some(Value::Null) => {}
+            _ => {
+                return Err(Error::Validation(
+                    "relationship endpoints must be matched by node variables".to_string(),
+                ))
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn node_id_from_entities(
+    ids: &BTreeMap<String, EntityId>,
+    variable: &str,
+    role: &str,
+) -> Result<NodeId> {
+    match ids.get(variable) {
+        Some(EntityId::Node(node_id)) => Ok(*node_id),
+        Some(EntityId::Relationship(_)) => Err(Error::Validation(format!(
+            "CREATE relationship {role} variable `{variable}` must bind a node"
+        ))),
+        None => Err(Error::Validation(format!(
+            "CREATE relationship {role} node must be matched by variable"
+        ))),
+    }
+}
+
+fn evaluate_create_expression(expression: &Expression, params: &Params) -> Result<Value> {
+    evaluate_write_expression(expression, params)
+}
+
+fn evaluate_write_expression(expression: &Expression, params: &Params) -> Result<Value> {
+    match expression {
+        Expression::Literal(value) => Ok(value.clone()),
+        Expression::Operand(Operand::Literal(value)) => Ok(value.clone()),
+        Expression::Parameter(name) => params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`"))),
+        Expression::Operand(Operand::Parameter(name)) => params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`"))),
+        Expression::Add(left, right) => {
+            evaluate_write_arithmetic_expression(left, right, WriteArithmeticOperator::Add, params)
+        }
+        Expression::Subtract(left, right) => evaluate_write_arithmetic_expression(
+            left,
+            right,
+            WriteArithmeticOperator::Subtract,
+            params,
+        ),
+        Expression::Multiply(left, right) => evaluate_write_arithmetic_expression(
+            left,
+            right,
+            WriteArithmeticOperator::Multiply,
+            params,
+        ),
+        Expression::Divide(left, right) => evaluate_write_arithmetic_expression(
+            left,
+            right,
+            WriteArithmeticOperator::Divide,
+            params,
+        ),
+        Expression::Modulo(left, right) => evaluate_write_arithmetic_expression(
+            left,
+            right,
+            WriteArithmeticOperator::Modulo,
+            params,
+        ),
+        Expression::ToLower(expression) => evaluate_write_string_case_value(
+            evaluate_write_expression(expression, params)?,
+            WriteStringCaseFunction::Lower,
+        ),
+        Expression::ToUpper(expression) => evaluate_write_string_case_value(
+            evaluate_write_expression(expression, params)?,
+            WriteStringCaseFunction::Upper,
+        ),
+        Expression::ToString(expression) => {
+            evaluate_write_to_string_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToInteger(expression) => {
+            evaluate_write_to_integer_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToFloat(expression) => {
+            evaluate_write_to_float_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToBoolean(expression) => {
+            evaluate_write_to_boolean_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToStringOrNull(expression) => {
+            evaluate_write_to_string_or_null_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToIntegerOrNull(expression) => {
+            evaluate_write_to_integer_or_null_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToFloatOrNull(expression) => {
+            evaluate_write_to_float_or_null_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::ToBooleanOrNull(expression) => {
+            evaluate_write_to_boolean_or_null_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::IsEmpty(expression) => {
+            evaluate_write_is_empty_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Head(expression) => {
+            evaluate_write_head_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Last(expression) => {
+            evaluate_write_last_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Tail(expression) => {
+            evaluate_write_tail_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Range { start, end, step } => evaluate_write_range_value(
+            evaluate_write_expression(start, params)?,
+            evaluate_write_expression(end, params)?,
+            step.as_ref()
+                .map(|step| evaluate_write_expression(step, params))
+                .transpose()?,
+        ),
+        Expression::ListIndex { value, index } => evaluate_write_list_index_value(
+            evaluate_write_expression(value, params)?,
+            evaluate_write_expression(index, params)?,
+        ),
+        Expression::ListSlice { value, start, end } => evaluate_write_list_slice_value(
+            evaluate_write_expression(value, params)?,
+            start
+                .as_ref()
+                .map(|start| evaluate_write_expression(start, params))
+                .transpose()?,
+            end.as_ref()
+                .map(|end| evaluate_write_expression(end, params))
+                .transpose()?,
+        ),
+        Expression::Size(expression) => {
+            evaluate_write_size_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Substring {
+            value,
+            start,
+            length,
+        } => evaluate_write_substring_value(
+            evaluate_write_expression(value, params)?,
+            evaluate_write_expression(start, params)?,
+            length
+                .as_ref()
+                .map(|length| evaluate_write_expression(length, params))
+                .transpose()?,
+        ),
+        Expression::Replace {
+            value,
+            search,
+            replacement,
+        } => evaluate_write_replace_value(
+            evaluate_write_expression(value, params)?,
+            evaluate_write_expression(search, params)?,
+            evaluate_write_expression(replacement, params)?,
+        ),
+        Expression::Trim { mode, expression } => {
+            evaluate_write_trim_value(evaluate_write_expression(expression, params)?, mode)
+        }
+        Expression::Split { value, delimiter } => evaluate_write_split_value(
+            evaluate_write_expression(value, params)?,
+            evaluate_write_expression(delimiter, params)?,
+        ),
+        Expression::StringSlice {
+            mode,
+            value,
+            length,
+        } => evaluate_write_string_slice_value(
+            evaluate_write_expression(value, params)?,
+            evaluate_write_expression(length, params)?,
+            mode,
+        ),
+        Expression::Reverse(expression) => {
+            evaluate_write_reverse_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Abs(expression) => {
+            evaluate_write_abs_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Rounding { mode, expression } => {
+            evaluate_write_rounding_value(evaluate_write_expression(expression, params)?, mode)
+        }
+        Expression::Sign(expression) => {
+            evaluate_write_sign_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Sqrt(expression) => {
+            evaluate_write_sqrt_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Round(expression) => {
+            evaluate_write_round_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Log(expression) => {
+            evaluate_write_log_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Log10(expression) => {
+            evaluate_write_log10_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Exp(expression) => {
+            evaluate_write_exp_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::AngleConversion { mode, expression } => evaluate_write_angle_conversion_value(
+            evaluate_write_expression(expression, params)?,
+            mode,
+        ),
+        Expression::Trigonometric { mode, expression } => {
+            evaluate_write_trigonometric_value(evaluate_write_expression(expression, params)?, mode)
+        }
+        Expression::InverseTrigonometric { mode, expression } => {
+            evaluate_write_inverse_trigonometric_value(
+                evaluate_write_expression(expression, params)?,
+                mode,
+            )
+        }
+        Expression::Atan2 { y, x } => evaluate_write_atan2_value(
+            evaluate_write_expression(y, params)?,
+            evaluate_write_expression(x, params)?,
+        ),
+        Expression::Haversin(expression) => {
+            evaluate_write_haversin_value(evaluate_write_expression(expression, params)?)
+        }
+        Expression::Pi => Ok(Value::Float(std::f64::consts::PI)),
+        Expression::E => Ok(Value::Float(std::f64::consts::E)),
+        Expression::List(items) => items
+            .iter()
+            .map(|item| evaluate_write_expression(item, params))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::List),
+        Expression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            projection,
+        } => evaluate_contextless_write_list_comprehension(
+            variable,
+            evaluate_write_expression(list, params)?,
+            predicate.as_deref(),
+            projection,
+            params,
+        ),
+        Expression::ListPredicate {
+            mode,
+            variable,
+            list,
+            predicate,
+        } => evaluate_contextless_write_list_predicate(
+            *mode,
+            variable,
+            evaluate_write_expression(list, params)?,
+            predicate,
+            params,
+        ),
+        Expression::Reduce {
+            accumulator,
+            initial,
+            variable,
+            list,
+            expression,
+        } => evaluate_contextless_write_reduce(
+            accumulator,
+            evaluate_write_expression(initial, params)?,
+            variable,
+            evaluate_write_expression(list, params)?,
+            expression,
+            params,
+        ),
+        Expression::Map(entries) => entries
+            .iter()
+            .map(|(key, expression)| {
+                evaluate_write_expression(expression, params).map(|value| (key.clone(), value))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()
+            .map(Value::Map),
+        Expression::Coalesce(items) => {
+            for item in items {
+                let value = evaluate_write_expression(item, params)?;
+                if value != Value::Null {
+                    return Ok(value);
+                }
+            }
+            Ok(Value::Null)
+        }
+        Expression::Case {
+            alternatives,
+            else_expression,
+        } => {
+            for alternative in alternatives {
+                if evaluate_contextless_write_predicate(&alternative.predicate, params)? {
+                    return evaluate_write_expression(&alternative.expression, params);
+                }
+            }
+
+            evaluate_write_expression(else_expression, params)
+        }
+        Expression::SimpleCase {
+            operand,
+            alternatives,
+            else_expression,
+        } => {
+            let operand = evaluate_write_expression(operand, params)?;
+            for alternative in alternatives {
+                let value = evaluate_write_expression(&alternative.value, params)?;
+                if compare_write_values(&operand, ComparisonOperator::Equal, &value) {
+                    return evaluate_write_expression(&alternative.expression, params);
+                }
+            }
+
+            evaluate_write_expression(else_expression, params)
+        }
+        Expression::Predicate(predicate) => {
+            evaluate_contextless_write_predicate(predicate, params).map(Value::Boolean)
+        }
+        _ => Err(Error::UnsupportedQueryFeature(
+            "write property values currently support literal and parameter values".to_string(),
+        )),
+    }
+}
+
+fn evaluate_contextless_write_predicate(predicate: &Predicate, params: &Params) -> Result<bool> {
+    match predicate {
+        Predicate::Comparison {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_write_expression(left, params)?;
+            let right = evaluate_write_expression(right, params)?;
+            Ok(compare_write_values(&left, *operator, &right))
+        }
+        Predicate::In { item, list } => {
+            let item = evaluate_write_expression(item, params)?;
+            let list = evaluate_write_expression(list, params)?;
+            evaluate_write_in_predicate(list, item)
+        }
+        Predicate::StringMatch {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_write_expression(left, params)?;
+            let right = evaluate_write_expression(right, params)?;
+            evaluate_write_string_predicate(&left, *operator, &right)
+        }
+        Predicate::And(left, right) => Ok(evaluate_contextless_write_predicate(left, params)?
+            && evaluate_contextless_write_predicate(right, params)?),
+        Predicate::Or(left, right) => Ok(evaluate_contextless_write_predicate(left, params)?
+            || evaluate_contextless_write_predicate(right, params)?),
+        Predicate::Xor(left, right) => Ok(evaluate_contextless_write_predicate(left, params)?
+            ^ evaluate_contextless_write_predicate(right, params)?),
+        Predicate::Not(inner) => Ok(!evaluate_contextless_write_predicate(inner, params)?),
+        Predicate::Pattern(_) => Err(Error::UnsupportedQueryFeature(
+            "pattern predicates require a matched row context".to_string(),
+        )),
+        Predicate::IsNull(expression) => {
+            Ok(evaluate_write_expression(expression, params)? == Value::Null)
+        }
+        Predicate::IsNotNull(expression) => {
+            Ok(evaluate_write_expression(expression, params)? != Value::Null)
+        }
+        Predicate::Exists(operand) => {
+            Ok(evaluate_contextless_write_operand(operand, params)? != Value::Null)
+        }
+        Predicate::ExistsSubquery(_) => Err(Error::UnsupportedQueryFeature(
+            "write expressions do not support EXISTS subqueries without a matched row context"
+                .to_string(),
+        )),
+        Predicate::Boolean(expression) => match evaluate_write_expression(expression, params)? {
+            Value::Boolean(value) => Ok(value),
+            Value::Null => Ok(false),
+            _ => Err(Error::Validation(
+                "bare operands must evaluate to boolean".to_string(),
+            )),
+        },
+    }
+}
+
+fn evaluate_contextless_write_operand(operand: &Operand, params: &Params) -> Result<Value> {
+    match operand {
+        Operand::Literal(value) => Ok(value.clone()),
+        Operand::Parameter(name) => params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`"))),
+        Operand::Property { .. } | Operand::DynamicProperty { .. } | Operand::Variable(_) => Err(
+            Error::Validation("write property expression variable is not bound".to_string()),
+        ),
+    }
+}
+
+fn evaluate_write_expression_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    expression: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    match expression {
+        Expression::Operand(Operand::Property { variable, key }) => {
+            entity_property_value(storage, ids, variable, key)
+        }
+        Expression::Operand(Operand::DynamicProperty { variable, key }) => {
+            let key = evaluate_write_expression_with_entities(storage, ids, key, params)?;
+            let Value::String(key) = key else {
+                return Err(Error::Validation(
+                    "dynamic property keys must evaluate to strings".to_string(),
+                ));
+            };
+            entity_property_value(storage, ids, variable, &key)
+        }
+        Expression::Add(left, right) => evaluate_write_arithmetic_expression_with_entities(
+            storage,
+            ids,
+            left,
+            right,
+            WriteArithmeticOperator::Add,
+            params,
+        ),
+        Expression::Subtract(left, right) => evaluate_write_arithmetic_expression_with_entities(
+            storage,
+            ids,
+            left,
+            right,
+            WriteArithmeticOperator::Subtract,
+            params,
+        ),
+        Expression::Multiply(left, right) => evaluate_write_arithmetic_expression_with_entities(
+            storage,
+            ids,
+            left,
+            right,
+            WriteArithmeticOperator::Multiply,
+            params,
+        ),
+        Expression::Divide(left, right) => evaluate_write_arithmetic_expression_with_entities(
+            storage,
+            ids,
+            left,
+            right,
+            WriteArithmeticOperator::Divide,
+            params,
+        ),
+        Expression::Modulo(left, right) => evaluate_write_arithmetic_expression_with_entities(
+            storage,
+            ids,
+            left,
+            right,
+            WriteArithmeticOperator::Modulo,
+            params,
+        ),
+        Expression::ToLower(expression) => evaluate_write_string_case_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            WriteStringCaseFunction::Lower,
+        ),
+        Expression::ToUpper(expression) => evaluate_write_string_case_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            WriteStringCaseFunction::Upper,
+        ),
+        Expression::ToString(expression) => evaluate_write_to_string_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToInteger(expression) => evaluate_write_to_integer_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToFloat(expression) => evaluate_write_to_float_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToBoolean(expression) => evaluate_write_to_boolean_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToStringOrNull(expression) => evaluate_write_to_string_or_null_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToIntegerOrNull(expression) => evaluate_write_to_integer_or_null_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToFloatOrNull(expression) => evaluate_write_to_float_or_null_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::ToBooleanOrNull(expression) => evaluate_write_to_boolean_or_null_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::IsEmpty(expression) => evaluate_write_is_empty_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Head(expression) => evaluate_write_head_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Last(expression) => evaluate_write_last_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Tail(expression) => evaluate_write_tail_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Range { start, end, step } => evaluate_write_range_value(
+            evaluate_write_expression_with_entities(storage, ids, start, params)?,
+            evaluate_write_expression_with_entities(storage, ids, end, params)?,
+            step.as_ref()
+                .map(|step| evaluate_write_expression_with_entities(storage, ids, step, params))
+                .transpose()?,
+        ),
+        Expression::ListIndex { value, index } => evaluate_write_list_index_value(
+            evaluate_write_expression_with_entities(storage, ids, value, params)?,
+            evaluate_write_expression_with_entities(storage, ids, index, params)?,
+        ),
+        Expression::ListSlice { value, start, end } => evaluate_write_list_slice_value(
+            evaluate_write_expression_with_entities(storage, ids, value, params)?,
+            start
+                .as_ref()
+                .map(|start| evaluate_write_expression_with_entities(storage, ids, start, params))
+                .transpose()?,
+            end.as_ref()
+                .map(|end| evaluate_write_expression_with_entities(storage, ids, end, params))
+                .transpose()?,
+        ),
+        Expression::Size(expression) => evaluate_write_size_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Substring {
+            value,
+            start,
+            length,
+        } => evaluate_write_substring_value(
+            evaluate_write_expression_with_entities(storage, ids, value, params)?,
+            evaluate_write_expression_with_entities(storage, ids, start, params)?,
+            length
+                .as_ref()
+                .map(|length| evaluate_write_expression_with_entities(storage, ids, length, params))
+                .transpose()?,
+        ),
+        Expression::Replace {
+            value,
+            search,
+            replacement,
+        } => evaluate_write_replace_value(
+            evaluate_write_expression_with_entities(storage, ids, value, params)?,
+            evaluate_write_expression_with_entities(storage, ids, search, params)?,
+            evaluate_write_expression_with_entities(storage, ids, replacement, params)?,
+        ),
+        Expression::Trim { mode, expression } => evaluate_write_trim_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            mode,
+        ),
+        Expression::Split { value, delimiter } => evaluate_write_split_value(
+            evaluate_write_expression_with_entities(storage, ids, value, params)?,
+            evaluate_write_expression_with_entities(storage, ids, delimiter, params)?,
+        ),
+        Expression::StringSlice {
+            mode,
+            value,
+            length,
+        } => evaluate_write_string_slice_value(
+            evaluate_write_expression_with_entities(storage, ids, value, params)?,
+            evaluate_write_expression_with_entities(storage, ids, length, params)?,
+            mode,
+        ),
+        Expression::Reverse(expression) => evaluate_write_reverse_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Abs(expression) => evaluate_write_abs_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Rounding { mode, expression } => evaluate_write_rounding_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            mode,
+        ),
+        Expression::Sign(expression) => evaluate_write_sign_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Sqrt(expression) => evaluate_write_sqrt_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Round(expression) => evaluate_write_round_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Log(expression) => evaluate_write_log_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Log10(expression) => evaluate_write_log10_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Exp(expression) => evaluate_write_exp_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::AngleConversion { mode, expression } => evaluate_write_angle_conversion_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            mode,
+        ),
+        Expression::Trigonometric { mode, expression } => evaluate_write_trigonometric_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            mode,
+        ),
+        Expression::InverseTrigonometric { mode, expression } => {
+            evaluate_write_inverse_trigonometric_value(
+                evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+                mode,
+            )
+        }
+        Expression::Atan2 { y, x } => evaluate_write_atan2_value(
+            evaluate_write_expression_with_entities(storage, ids, y, params)?,
+            evaluate_write_expression_with_entities(storage, ids, x, params)?,
+        ),
+        Expression::Haversin(expression) => evaluate_write_haversin_value(
+            evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+        ),
+        Expression::Pi => Ok(Value::Float(std::f64::consts::PI)),
+        Expression::E => Ok(Value::Float(std::f64::consts::E)),
+        Expression::List(items) => items
+            .iter()
+            .map(|item| evaluate_write_expression_with_entities(storage, ids, item, params))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::List),
+        Expression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            projection,
+        } => evaluate_write_list_comprehension_with_entities(
+            storage,
+            ids,
+            variable,
+            evaluate_write_expression_with_entities(storage, ids, list, params)?,
+            predicate.as_deref(),
+            projection,
+            params,
+        ),
+        Expression::ListPredicate {
+            mode,
+            variable,
+            list,
+            predicate,
+        } => evaluate_write_list_predicate_with_entities(
+            storage,
+            ids,
+            *mode,
+            variable,
+            evaluate_write_expression_with_entities(storage, ids, list, params)?,
+            predicate,
+            params,
+        ),
+        Expression::Reduce {
+            accumulator,
+            initial,
+            variable,
+            list,
+            expression,
+        } => evaluate_write_reduce_with_entities(
+            storage,
+            ids,
+            accumulator,
+            evaluate_write_expression_with_entities(storage, ids, initial, params)?,
+            variable,
+            evaluate_write_expression_with_entities(storage, ids, list, params)?,
+            expression,
+            params,
+        ),
+        Expression::Map(entries) => entries
+            .iter()
+            .map(|(key, expression)| {
+                evaluate_write_expression_with_entities(storage, ids, expression, params)
+                    .map(|value| (key.clone(), value))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()
+            .map(Value::Map),
+        Expression::MapProjection { variable, items } => {
+            evaluate_write_map_projection(storage, ids, variable, items, params)
+        }
+        Expression::PatternComprehension {
+            pattern,
+            predicate,
+            projection,
+        } => evaluate_write_pattern_comprehension(
+            storage,
+            ids,
+            pattern,
+            predicate.as_deref(),
+            projection,
+            params,
+        ),
+        Expression::Coalesce(items) => {
+            for item in items {
+                let value = evaluate_write_expression_with_entities(storage, ids, item, params)?;
+                if value != Value::Null {
+                    return Ok(value);
+                }
+            }
+            Ok(Value::Null)
+        }
+        Expression::Case {
+            alternatives,
+            else_expression,
+        } => {
+            for alternative in alternatives {
+                if evaluate_write_predicate(storage, ids, &alternative.predicate, params)? {
+                    return evaluate_write_expression_with_entities(
+                        storage,
+                        ids,
+                        &alternative.expression,
+                        params,
+                    );
+                }
+            }
+
+            evaluate_write_expression_with_entities(storage, ids, else_expression, params)
+        }
+        Expression::SimpleCase {
+            operand,
+            alternatives,
+            else_expression,
+        } => {
+            let operand = evaluate_write_expression_with_entities(storage, ids, operand, params)?;
+            for alternative in alternatives {
+                let value = evaluate_write_expression_with_entities(
+                    storage,
+                    ids,
+                    &alternative.value,
+                    params,
+                )?;
+                if compare_write_values(&operand, ComparisonOperator::Equal, &value) {
+                    return evaluate_write_expression_with_entities(
+                        storage,
+                        ids,
+                        &alternative.expression,
+                        params,
+                    );
+                }
+            }
+
+            evaluate_write_expression_with_entities(storage, ids, else_expression, params)
+        }
+        Expression::Predicate(predicate) => {
+            evaluate_write_predicate(storage, ids, predicate, params).map(Value::Boolean)
+        }
+        _ => evaluate_write_expression(expression, params),
+    }
+}
+
+fn evaluate_contextless_write_list_comprehension(
+    variable: &str,
+    list: Value,
+    predicate: Option<&Predicate>,
+    projection: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    let Value::List(values) = list else {
+        return if list == Value::Null {
+            Ok(Value::Null)
+        } else {
+            Err(Error::Validation(
+                "list comprehension requires a list argument".to_string(),
+            ))
+        };
+    };
+
+    let mut output = Vec::new();
+    for value in values {
+        if let Some(predicate) = predicate {
+            let predicate = substitute_predicate_value(predicate, variable, &value);
+            if !evaluate_contextless_write_predicate(&predicate, params)? {
+                continue;
+            }
+        }
+
+        let projection = substitute_expression_value(projection, variable, &value);
+        output.push(evaluate_write_expression(&projection, params)?);
+    }
+
+    Ok(Value::List(output))
+}
+
+fn evaluate_contextless_write_list_predicate(
+    mode: crate::cypher::ast::ListPredicateMode,
+    variable: &str,
+    list: Value,
+    predicate: &Predicate,
+    params: &Params,
+) -> Result<Value> {
+    let Value::List(values) = list else {
+        return if list == Value::Null {
+            Ok(Value::Null)
+        } else {
+            Err(Error::Validation(
+                "list predicate functions require a list argument".to_string(),
+            ))
+        };
+    };
+
+    let mut matches = 0usize;
+    for value in &values {
+        let predicate = substitute_predicate_value(predicate, variable, value);
+        if evaluate_contextless_write_predicate(&predicate, params)? {
+            matches += 1;
+        }
+    }
+
+    Ok(Value::Boolean(write_list_predicate_result(
+        mode,
+        matches,
+        values.len(),
+    )))
+}
+
+fn evaluate_contextless_write_reduce(
+    accumulator: &str,
+    initial: Value,
+    variable: &str,
+    list: Value,
+    expression: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    let Value::List(values) = list else {
+        return if list == Value::Null {
+            Ok(Value::Null)
+        } else {
+            Err(Error::Validation(
+                "reduce requires a list argument".to_string(),
+            ))
+        };
+    };
+
+    let mut accumulator_value = initial;
+    for value in values {
+        let expression = substitute_expression_value(expression, accumulator, &accumulator_value);
+        let expression = substitute_expression_value(&expression, variable, &value);
+        accumulator_value = evaluate_write_expression(&expression, params)?;
+    }
+
+    Ok(accumulator_value)
+}
+
+fn evaluate_write_map_projection(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    variable: &str,
+    items: &[crate::cypher::ast::MapProjectionItem],
+    params: &Params,
+) -> Result<Value> {
+    let mut values = BTreeMap::new();
+    for item in items {
+        match item {
+            crate::cypher::ast::MapProjectionItem::AllProperties => {
+                values.extend(entity_properties(storage, ids, variable)?);
+            }
+            crate::cypher::ast::MapProjectionItem::Property(key) => {
+                values.insert(
+                    key.clone(),
+                    entity_property_value(storage, ids, variable, key)?,
+                );
+            }
+            crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                values.insert(
+                    variable.clone(),
+                    evaluate_write_operand(
+                        storage,
+                        ids,
+                        &Operand::Variable(variable.clone()),
+                        params,
+                    )?,
+                );
+            }
+            crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                values.insert(
+                    key.clone(),
+                    evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+                );
+            }
+        }
+    }
+
+    Ok(Value::Map(values))
+}
+
+fn evaluate_write_list_comprehension_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    variable: &str,
+    list: Value,
+    predicate: Option<&Predicate>,
+    projection: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    let Value::List(values) = list else {
+        return if list == Value::Null {
+            Ok(Value::Null)
+        } else {
+            Err(Error::Validation(
+                "list comprehension requires a list argument".to_string(),
+            ))
+        };
+    };
+
+    let mut output = Vec::new();
+    for value in values {
+        if let Some(predicate) = predicate {
+            let predicate = substitute_predicate_value(predicate, variable, &value);
+            if !evaluate_write_predicate(storage, ids, &predicate, params)? {
+                continue;
+            }
+        }
+
+        let projection = substitute_expression_value(projection, variable, &value);
+        output.push(evaluate_write_expression_with_entities(
+            storage,
+            ids,
+            &projection,
+            params,
+        )?);
+    }
+
+    Ok(Value::List(output))
+}
+
+fn evaluate_write_pattern_comprehension(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    pattern: &Pattern,
+    predicate: Option<&Predicate>,
+    projection: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    if pattern.variable.is_some() || pattern.shortest_path.is_some() || pattern.chains.len() != 1 {
+        return Err(Error::UnsupportedQueryFeature(
+            "write pattern comprehension currently supports a single relationship pattern"
+                .to_string(),
+        ));
+    }
+    let chain = &pattern.chains[0];
+    if chain.relationship.variable_length {
+        return Err(Error::UnsupportedQueryFeature(
+            "write pattern comprehension currently supports typed single-hop relationships"
+                .to_string(),
+        ));
+    }
+
+    let start_id = write_optional_node_binding(ids, pattern.start.variable.as_deref())?;
+    let end_id = write_optional_node_binding(ids, chain.node.variable.as_deref())?;
+    let anchor_id = start_id.or(end_id).ok_or_else(|| {
+        Error::Execution("pattern comprehension is missing a bound endpoint".to_string())
+    })?;
+
+    let relationship_ids = match (start_id.is_some(), chain.relationship.direction) {
+        (true, Direction::Outgoing) | (false, Direction::Incoming) => {
+            storage.outgoing_relationships(anchor_id).to_vec()
+        }
+        (true, Direction::Incoming) | (false, Direction::Outgoing) => {
+            storage.incoming_relationships(anchor_id).to_vec()
+        }
+        (_, Direction::Undirected) => storage
+            .outgoing_relationships(anchor_id)
+            .iter()
+            .chain(storage.incoming_relationships(anchor_id))
+            .copied()
+            .collect::<Vec<_>>(),
+    };
+
+    let mut values = Vec::new();
+    for relationship_id in relationship_ids {
+        let relationship = storage.relationship(relationship_id).ok_or_else(|| {
+            Error::Execution(format!("relationship id {relationship_id} does not exist"))
+        })?;
+        if !write_relationship_matches(storage, ids, relationship, &chain.relationship, params)? {
+            continue;
+        }
+
+        let (candidate_start, candidate_end) = match chain.relationship.direction {
+            Direction::Outgoing => (relationship.start, relationship.end),
+            Direction::Incoming => (relationship.end, relationship.start),
+            Direction::Undirected => {
+                if start_id == Some(relationship.start) || end_id == Some(relationship.end) {
+                    (relationship.start, relationship.end)
+                } else {
+                    (relationship.end, relationship.start)
+                }
+            }
+        };
+
+        if start_id.is_some_and(|node_id| node_id != candidate_start)
+            || end_id.is_some_and(|node_id| node_id != candidate_end)
+        {
+            continue;
+        }
+
+        let mut row_ids = ids.clone();
+        if let Some(variable) = &pattern.start.variable {
+            row_ids
+                .entry(variable.clone())
+                .or_insert(EntityId::Node(candidate_start));
+        }
+        if let Some(variable) = &chain.relationship.variable {
+            match row_ids.get(variable) {
+                Some(EntityId::Relationship(bound_id)) if *bound_id == relationship_id => {}
+                Some(EntityId::Relationship(_)) => continue,
+                Some(EntityId::Node(_)) => continue,
+                None => {
+                    row_ids.insert(variable.clone(), EntityId::Relationship(relationship_id));
+                }
+            }
+        }
+        if let Some(variable) = &chain.node.variable {
+            row_ids
+                .entry(variable.clone())
+                .or_insert(EntityId::Node(candidate_end));
+        }
+
+        let start_node = storage
+            .node(candidate_start)
+            .ok_or_else(|| Error::Execution(format!("node id {candidate_start} does not exist")))?;
+        let end_node = storage
+            .node(candidate_end)
+            .ok_or_else(|| Error::Execution(format!("node id {candidate_end} does not exist")))?;
+        if !write_node_matches(storage, &row_ids, start_node, &pattern.start, params)?
+            || !write_node_matches(storage, &row_ids, end_node, &chain.node, params)?
+        {
+            continue;
+        }
+
+        if let Some(predicate) = predicate {
+            if !evaluate_write_predicate(storage, &row_ids, predicate, params)? {
+                continue;
+            }
+        }
+
+        values.push(evaluate_write_expression_with_entities(
+            storage, &row_ids, projection, params,
+        )?);
+    }
+
+    Ok(Value::List(values))
+}
+
+fn evaluate_write_list_predicate_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    mode: crate::cypher::ast::ListPredicateMode,
+    variable: &str,
+    list: Value,
+    predicate: &Predicate,
+    params: &Params,
+) -> Result<Value> {
+    let Value::List(values) = list else {
+        return if list == Value::Null {
+            Ok(Value::Null)
+        } else {
+            Err(Error::Validation(
+                "list predicate functions require a list argument".to_string(),
+            ))
+        };
+    };
+
+    let mut matches = 0usize;
+    for value in &values {
+        let predicate = substitute_predicate_value(predicate, variable, value);
+        if evaluate_write_predicate(storage, ids, &predicate, params)? {
+            matches += 1;
+        }
+    }
+
+    Ok(Value::Boolean(write_list_predicate_result(
+        mode,
+        matches,
+        values.len(),
+    )))
+}
+
+fn evaluate_write_reduce_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    accumulator: &str,
+    initial: Value,
+    variable: &str,
+    list: Value,
+    expression: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    let Value::List(values) = list else {
+        return if list == Value::Null {
+            Ok(Value::Null)
+        } else {
+            Err(Error::Validation(
+                "reduce requires a list argument".to_string(),
+            ))
+        };
+    };
+
+    let mut accumulator_value = initial;
+    for value in values {
+        let expression = substitute_expression_value(expression, accumulator, &accumulator_value);
+        let expression = substitute_expression_value(&expression, variable, &value);
+        accumulator_value =
+            evaluate_write_expression_with_entities(storage, ids, &expression, params)?;
+    }
+
+    Ok(accumulator_value)
+}
+
+fn write_list_predicate_result(
+    mode: crate::cypher::ast::ListPredicateMode,
+    matches: usize,
+    len: usize,
+) -> bool {
+    match mode {
+        crate::cypher::ast::ListPredicateMode::All => matches == len,
+        crate::cypher::ast::ListPredicateMode::Any => matches > 0,
+        crate::cypher::ast::ListPredicateMode::None => matches == 0,
+        crate::cypher::ast::ListPredicateMode::Single => matches == 1,
+    }
+}
+
+fn evaluate_write_predicate(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    predicate: &Predicate,
+    params: &Params,
+) -> Result<bool> {
+    match predicate {
+        Predicate::Comparison {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_write_expression_with_entities(storage, ids, left, params)?;
+            let right = evaluate_write_expression_with_entities(storage, ids, right, params)?;
+            Ok(compare_write_values(&left, *operator, &right))
+        }
+        Predicate::In { item, list } => {
+            let item = evaluate_write_expression_with_entities(storage, ids, item, params)?;
+            let list = evaluate_write_expression_with_entities(storage, ids, list, params)?;
+            evaluate_write_in_predicate(list, item)
+        }
+        Predicate::StringMatch {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_write_expression_with_entities(storage, ids, left, params)?;
+            let right = evaluate_write_expression_with_entities(storage, ids, right, params)?;
+            evaluate_write_string_predicate(&left, *operator, &right)
+        }
+        Predicate::And(left, right) => Ok(evaluate_write_predicate(storage, ids, left, params)?
+            && evaluate_write_predicate(storage, ids, right, params)?),
+        Predicate::Or(left, right) => Ok(evaluate_write_predicate(storage, ids, left, params)?
+            || evaluate_write_predicate(storage, ids, right, params)?),
+        Predicate::Xor(left, right) => Ok(evaluate_write_predicate(storage, ids, left, params)?
+            ^ evaluate_write_predicate(storage, ids, right, params)?),
+        Predicate::Not(inner) => Ok(!evaluate_write_predicate(storage, ids, inner, params)?),
+        Predicate::Pattern(pattern) => {
+            evaluate_write_pattern_predicate(storage, ids, pattern, params)
+        }
+        Predicate::IsNull(expression) => Ok(evaluate_write_expression_with_entities(
+            storage, ids, expression, params,
+        )? == Value::Null),
+        Predicate::IsNotNull(expression) => Ok(evaluate_write_expression_with_entities(
+            storage, ids, expression, params,
+        )? != Value::Null),
+        Predicate::Exists(operand) => {
+            Ok(evaluate_write_operand(storage, ids, operand, params)? != Value::Null)
+        }
+        Predicate::ExistsSubquery(matches) => {
+            evaluate_write_exists_subquery(storage, ids, matches, params)
+        }
+        Predicate::Boolean(expression) => {
+            match evaluate_write_expression_with_entities(storage, ids, expression, params)? {
+                Value::Boolean(value) => Ok(value),
+                Value::Null => Ok(false),
+                _ => Err(Error::Validation(
+                    "bare operands must evaluate to boolean".to_string(),
+                )),
+            }
+        }
+    }
+}
+
+fn evaluate_write_pattern_predicate(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    pattern: &Pattern,
+    params: &Params,
+) -> Result<bool> {
+    let Some(chain) = pattern.chains.first() else {
+        return Ok(false);
+    };
+
+    let start_id = write_pattern_node_binding(ids, pattern.start.variable.as_deref())?;
+    let end_id = write_pattern_node_binding(ids, chain.node.variable.as_deref())?;
+    let anchor_id = start_id.or(end_id).ok_or_else(|| {
+        Error::Execution("pattern predicate is missing a bound endpoint".to_string())
+    })?;
+
+    let relationship_ids = match (start_id.is_some(), chain.relationship.direction) {
+        (true, Direction::Outgoing) | (false, Direction::Incoming) => {
+            storage.outgoing_relationships(anchor_id).to_vec()
+        }
+        (true, Direction::Incoming) | (false, Direction::Outgoing) => {
+            storage.incoming_relationships(anchor_id).to_vec()
+        }
+        (_, Direction::Undirected) => storage
+            .outgoing_relationships(anchor_id)
+            .iter()
+            .chain(storage.incoming_relationships(anchor_id))
+            .copied()
+            .collect::<Vec<_>>(),
+    };
+
+    for relationship_id in relationship_ids {
+        let relationship = storage.relationship(relationship_id).ok_or_else(|| {
+            Error::Execution(format!("relationship id {relationship_id} does not exist"))
+        })?;
+        if !write_relationship_matches(storage, ids, relationship, &chain.relationship, params)? {
+            continue;
+        }
+        if let Some(variable) = &chain.relationship.variable {
+            match ids.get(variable) {
+                Some(EntityId::Relationship(bound_id)) if *bound_id == relationship_id => {}
+                Some(EntityId::Relationship(_)) => continue,
+                Some(EntityId::Node(_)) => return Ok(false),
+                None => {
+                    return Err(Error::Execution(format!(
+                        "pattern predicate relationship variable `{variable}` is not bound"
+                    )))
+                }
+            }
+        }
+
+        let (candidate_start, candidate_end) = match chain.relationship.direction {
+            Direction::Outgoing => (relationship.start, relationship.end),
+            Direction::Incoming => (relationship.end, relationship.start),
+            Direction::Undirected => {
+                if start_id == Some(relationship.start) || end_id == Some(relationship.end) {
+                    (relationship.start, relationship.end)
+                } else {
+                    (relationship.end, relationship.start)
+                }
+            }
+        };
+
+        if start_id.is_some_and(|node_id| node_id != candidate_start)
+            || end_id.is_some_and(|node_id| node_id != candidate_end)
+        {
+            continue;
+        }
+
+        let start_node = storage
+            .node(candidate_start)
+            .ok_or_else(|| Error::Execution(format!("node id {candidate_start} does not exist")))?;
+        let end_node = storage
+            .node(candidate_end)
+            .ok_or_else(|| Error::Execution(format!("node id {candidate_end} does not exist")))?;
+        if write_node_matches(storage, ids, start_node, &pattern.start, params)?
+            && write_node_matches(storage, ids, end_node, &chain.node, params)?
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn evaluate_write_exists_subquery(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    matches: &[MatchClause],
+    params: &Params,
+) -> Result<bool> {
+    for clause in matches {
+        if clause.optional_match {
+            return Err(Error::UnsupportedQueryFeature(
+                "write expressions do not support OPTIONAL MATCH in EXISTS subqueries".to_string(),
+            ));
+        }
+
+        let mut patterns = Vec::with_capacity(1 + clause.patterns.len());
+        patterns.push(&clause.pattern);
+        patterns.extend(clause.patterns.iter());
+        for pattern in patterns {
+            if !evaluate_write_pattern_predicate(storage, ids, pattern, params)? {
+                return Ok(false);
+            }
+        }
+
+        if let Some(predicate) = &clause.predicate {
+            if !evaluate_write_predicate(storage, ids, predicate, params)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    Ok(!matches.is_empty())
+}
+
+fn write_pattern_node_binding(
+    ids: &BTreeMap<String, EntityId>,
+    variable: Option<&str>,
+) -> Result<Option<NodeId>> {
+    let Some(variable) = variable else {
+        return Ok(None);
+    };
+
+    match ids.get(variable) {
+        Some(EntityId::Node(node_id)) => Ok(Some(*node_id)),
+        Some(EntityId::Relationship(_)) => Ok(None),
+        None => Err(Error::Validation(format!(
+            "variable `{variable}` is not bound"
+        ))),
+    }
+}
+
+fn write_optional_node_binding(
+    ids: &BTreeMap<String, EntityId>,
+    variable: Option<&str>,
+) -> Result<Option<NodeId>> {
+    let Some(variable) = variable else {
+        return Ok(None);
+    };
+
+    match ids.get(variable) {
+        Some(EntityId::Node(node_id)) => Ok(Some(*node_id)),
+        Some(EntityId::Relationship(_)) => Ok(None),
+        None => Ok(None),
+    }
+}
+
+fn write_node_matches(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    node: &crate::storage::Node,
+    pattern: &NodePattern,
+    params: &Params,
+) -> Result<bool> {
+    if !pattern
+        .labels
+        .iter()
+        .all(|label| node.labels.iter().any(|node_label| node_label == label))
+    {
+        return Ok(false);
+    }
+
+    write_properties_match(storage, ids, &node.properties, &pattern.properties, params)
+}
+
+fn write_relationship_matches(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    relationship: &crate::storage::Relationship,
+    pattern: &RelationshipPattern,
+    params: &Params,
+) -> Result<bool> {
+    if !pattern.types.is_empty()
+        && !pattern
+            .types
+            .iter()
+            .any(|relationship_type| relationship_type == &relationship.r#type)
+    {
+        return Ok(false);
+    }
+
+    write_properties_match(
+        storage,
+        ids,
+        &relationship.properties,
+        &pattern.properties,
+        params,
+    )
+}
+
+fn write_properties_match(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    properties: &Properties,
+    predicates: &[crate::cypher::ast::PropertyPredicate],
+    params: &Params,
+) -> Result<bool> {
+    for predicate in predicates {
+        let Some(actual) = properties.get(&predicate.key) else {
+            return Ok(false);
+        };
+        let expected =
+            evaluate_write_expression_with_entities(storage, ids, &predicate.expression, params)?;
+        if actual != &expected {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+fn evaluate_write_operand(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    operand: &Operand,
+    params: &Params,
+) -> Result<Value> {
+    match operand {
+        Operand::Literal(value) => Ok(value.clone()),
+        Operand::Parameter(name) => params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Validation(format!("missing query parameter `{name}`"))),
+        Operand::Property { variable, key } => entity_property_value(storage, ids, variable, key),
+        Operand::DynamicProperty { variable, key } => {
+            let key = evaluate_write_expression_with_entities(storage, ids, key, params)?;
+            let Value::String(key) = key else {
+                return Err(Error::Validation(
+                    "dynamic property keys must evaluate to strings".to_string(),
+                ));
+            };
+            entity_property_value(storage, ids, variable, &key)
+        }
+        Operand::Variable(variable) => match ids.get(variable) {
+            Some(EntityId::Node(node_id)) => Ok(Value::String(
+                storage
+                    .node(*node_id)
+                    .ok_or_else(|| Error::Execution(format!("node id {node_id} does not exist")))?
+                    .external_id
+                    .clone(),
+            )),
+            Some(EntityId::Relationship(relationship_id)) => Ok(Value::String(
+                storage
+                    .relationship(*relationship_id)
+                    .ok_or_else(|| {
+                        Error::Execution(format!(
+                            "relationship id {relationship_id} does not exist"
+                        ))
+                    })?
+                    .external_id
+                    .clone(),
+            )),
+            None => Err(Error::Validation(format!(
+                "variable `{variable}` is not bound"
+            ))),
+        },
+    }
+}
+
+fn entity_property_value(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    variable: &str,
+    key: &str,
+) -> Result<Value> {
+    match ids.get(variable) {
+        Some(EntityId::Node(node_id)) => Ok(storage
+            .node(*node_id)
+            .ok_or_else(|| Error::Execution(format!("node id {node_id} does not exist")))?
+            .properties
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)),
+        Some(EntityId::Relationship(relationship_id)) => Ok(storage
+            .relationship(*relationship_id)
+            .ok_or_else(|| {
+                Error::Execution(format!("relationship id {relationship_id} does not exist"))
+            })?
+            .properties
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)),
+        None => Err(Error::Validation(format!(
+            "variable `{variable}` is not bound"
+        ))),
+    }
+}
+
+fn entity_properties(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    variable: &str,
+) -> Result<Properties> {
+    match ids.get(variable) {
+        Some(EntityId::Node(node_id)) => Ok(storage
+            .node(*node_id)
+            .ok_or_else(|| Error::Execution(format!("node id {node_id} does not exist")))?
+            .properties
+            .clone()),
+        Some(EntityId::Relationship(relationship_id)) => Ok(storage
+            .relationship(*relationship_id)
+            .ok_or_else(|| {
+                Error::Execution(format!("relationship id {relationship_id} does not exist"))
+            })?
+            .properties
+            .clone()),
+        None => Err(Error::Validation(format!(
+            "variable `{variable}` is not bound"
+        ))),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WriteArithmeticOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+}
+
+#[derive(Clone, Copy)]
+enum WriteStringCaseFunction {
+    Lower,
+    Upper,
+}
+
+fn evaluate_write_string_case_value(
+    value: Value,
+    function: WriteStringCaseFunction,
+) -> Result<Value> {
+    match value {
+        Value::String(value) => Ok(Value::String(match function {
+            WriteStringCaseFunction::Lower => value.to_lowercase(),
+            WriteStringCaseFunction::Upper => value.to_uppercase(),
+        })),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "string case functions require string arguments".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_to_string_value(value: Value) -> Result<Value> {
+    match value {
+        Value::String(value) => Ok(Value::String(value)),
+        Value::Integer(value) => Ok(Value::String(value.to_string())),
+        Value::Float(value) => Ok(Value::String(value.to_string())),
+        Value::Boolean(value) => Ok(Value::String(value.to_string())),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "toString function requires a scalar argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_to_integer_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Integer(value) => Ok(Value::Integer(value)),
+        Value::Float(value) => Ok(Value::Integer(value as i64)),
+        Value::String(value) => Ok(value
+            .parse::<i64>()
+            .map(Value::Integer)
+            .unwrap_or(Value::Null)),
+        Value::Boolean(value) => Ok(Value::Integer(if value { 1 } else { 0 })),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "toInteger function requires a scalar argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_to_float_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Float(value) => Ok(Value::Float(value)),
+        Value::Integer(value) => Ok(Value::Float(value as f64)),
+        Value::String(value) => Ok(value
+            .parse::<f64>()
+            .map(Value::Float)
+            .unwrap_or(Value::Null)),
+        Value::Boolean(value) => Ok(Value::Float(if value { 1.0 } else { 0.0 })),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "toFloat function requires a scalar argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_to_boolean_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Boolean(value) => Ok(Value::Boolean(value)),
+        Value::Integer(value) => Ok(Value::Boolean(value != 0)),
+        Value::String(value) => match value.to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::Boolean(true)),
+            "false" => Ok(Value::Boolean(false)),
+            _ => Ok(Value::Null),
+        },
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "toBoolean function requires a scalar argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_to_string_or_null_value(value: Value) -> Result<Value> {
+    match evaluate_write_to_string_value(value) {
+        Ok(value) => Ok(value),
+        Err(Error::Validation(_)) => Ok(Value::Null),
+        Err(error) => Err(error),
+    }
+}
+
+fn evaluate_write_to_integer_or_null_value(value: Value) -> Result<Value> {
+    match evaluate_write_to_integer_value(value) {
+        Ok(value) => Ok(value),
+        Err(Error::Validation(_)) => Ok(Value::Null),
+        Err(error) => Err(error),
+    }
+}
+
+fn evaluate_write_to_float_or_null_value(value: Value) -> Result<Value> {
+    match evaluate_write_to_float_value(value) {
+        Ok(value) => Ok(value),
+        Err(Error::Validation(_)) => Ok(Value::Null),
+        Err(error) => Err(error),
+    }
+}
+
+fn evaluate_write_to_boolean_or_null_value(value: Value) -> Result<Value> {
+    match evaluate_write_to_boolean_value(value) {
+        Ok(value) => Ok(value),
+        Err(Error::Validation(_)) => Ok(Value::Null),
+        Err(error) => Err(error),
+    }
+}
+
+fn evaluate_write_is_empty_value(value: Value) -> Result<Value> {
+    match value {
+        Value::String(value) => Ok(Value::Boolean(value.is_empty())),
+        Value::List(values) => Ok(Value::Boolean(values.is_empty())),
+        Value::Map(values) => Ok(Value::Boolean(values.is_empty())),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "isEmpty function requires string, list, or map arguments".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_head_value(value: Value) -> Result<Value> {
+    match value {
+        Value::List(values) => Ok(values.into_iter().next().unwrap_or(Value::Null)),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "head function requires a list argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_last_value(value: Value) -> Result<Value> {
+    match value {
+        Value::List(values) => Ok(values.into_iter().last().unwrap_or(Value::Null)),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "last function requires a list argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_tail_value(value: Value) -> Result<Value> {
+    match value {
+        Value::List(values) => Ok(Value::List(values.into_iter().skip(1).collect())),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "tail function requires a list argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_range_value(start: Value, end: Value, step: Option<Value>) -> Result<Value> {
+    if matches!(start, Value::Null)
+        || matches!(end, Value::Null)
+        || step
+            .as_ref()
+            .is_some_and(|step| matches!(step, Value::Null))
+    {
+        return Ok(Value::Null);
+    }
+
+    let Value::Integer(start) = start else {
+        return Err(Error::Validation(
+            "range function requires integer arguments".to_string(),
+        ));
+    };
+    let Value::Integer(end) = end else {
+        return Err(Error::Validation(
+            "range function requires integer arguments".to_string(),
+        ));
+    };
+    let step = match step {
+        Some(Value::Integer(step)) => step,
+        Some(_) => {
+            return Err(Error::Validation(
+                "range function requires integer arguments".to_string(),
+            ))
+        }
+        None => 1,
+    };
+    if step == 0 {
+        return Err(Error::Validation(
+            "range function step cannot be zero".to_string(),
+        ));
+    }
+
+    let mut values = Vec::new();
+    let mut current = start;
+    if step > 0 {
+        while current <= end {
+            values.push(Value::Integer(current));
+            let Some(next) = current.checked_add(step) else {
+                break;
+            };
+            current = next;
+        }
+    } else {
+        while current >= end {
+            values.push(Value::Integer(current));
+            let Some(next) = current.checked_add(step) else {
+                break;
+            };
+            current = next;
+        }
+    }
+
+    Ok(Value::List(values))
+}
+
+fn evaluate_write_list_index_value(value: Value, index: Value) -> Result<Value> {
+    if matches!(value, Value::Null) || matches!(index, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    let Value::List(values) = value else {
+        return Err(Error::Validation(
+            "list index expression requires a list value".to_string(),
+        ));
+    };
+    let Value::Integer(index) = index else {
+        return Err(Error::Validation(
+            "list index expression requires an integer index".to_string(),
+        ));
+    };
+
+    let index = if index < 0 {
+        values.len() as i64 + index
+    } else {
+        index
+    };
+    if index < 0 {
+        return Ok(Value::Null);
+    }
+
+    Ok(values.get(index as usize).cloned().unwrap_or(Value::Null))
+}
+
+fn evaluate_write_list_slice_value(
+    value: Value,
+    start: Option<Value>,
+    end: Option<Value>,
+) -> Result<Value> {
+    if matches!(value, Value::Null)
+        || start
+            .as_ref()
+            .is_some_and(|start| matches!(start, Value::Null))
+        || end.as_ref().is_some_and(|end| matches!(end, Value::Null))
+    {
+        return Ok(Value::Null);
+    }
+
+    let Value::List(values) = value else {
+        return Err(Error::Validation(
+            "list slice expression requires a list value".to_string(),
+        ));
+    };
+    let start = match start {
+        Some(Value::Integer(start)) => normalize_write_slice_bound(start, values.len()),
+        Some(_) => {
+            return Err(Error::Validation(
+                "list slice expression requires integer bounds".to_string(),
+            ))
+        }
+        None => 0,
+    };
+    let end = match end {
+        Some(Value::Integer(end)) => normalize_write_slice_bound(end, values.len()),
+        Some(_) => {
+            return Err(Error::Validation(
+                "list slice expression requires integer bounds".to_string(),
+            ))
+        }
+        None => values.len(),
+    };
+
+    if start >= end {
+        return Ok(Value::List(Vec::new()));
+    }
+
+    Ok(Value::List(values[start..end].to_vec()))
+}
+
+fn normalize_write_slice_bound(bound: i64, len: usize) -> usize {
+    let len = len as i64;
+    let bound = if bound < 0 { len + bound } else { bound };
+    bound.clamp(0, len) as usize
+}
+
+fn evaluate_write_size_value(value: Value) -> Result<Value> {
+    match value {
+        Value::String(value) => Ok(Value::Integer(value.chars().count() as i64)),
+        Value::List(values) => Ok(Value::Integer(values.len() as i64)),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "size function requires string or list arguments".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_substring_value(
+    value: Value,
+    start: Value,
+    length: Option<Value>,
+) -> Result<Value> {
+    if matches!(value, Value::Null)
+        || matches!(start, Value::Null)
+        || length
+            .as_ref()
+            .is_some_and(|length| matches!(length, Value::Null))
+    {
+        return Ok(Value::Null);
+    }
+
+    let Value::String(value) = value else {
+        return Err(Error::Validation(
+            "substring function requires a string value".to_string(),
+        ));
+    };
+    let Value::Integer(start) = start else {
+        return Err(Error::Validation(
+            "substring start must be an integer".to_string(),
+        ));
+    };
+    if start < 0 {
+        return Err(Error::Validation(
+            "substring start must be non-negative".to_string(),
+        ));
+    }
+    let length = match length {
+        Some(Value::Integer(length)) if length >= 0 => Some(length as usize),
+        Some(Value::Integer(_)) => {
+            return Err(Error::Validation(
+                "substring length must be non-negative".to_string(),
+            ))
+        }
+        Some(_) => {
+            return Err(Error::Validation(
+                "substring length must be an integer".to_string(),
+            ))
+        }
+        None => None,
+    };
+
+    let chars = value.chars().skip(start as usize);
+    let substring = match length {
+        Some(length) => chars.take(length).collect(),
+        None => chars.collect(),
+    };
+    Ok(Value::String(substring))
+}
+
+fn evaluate_write_replace_value(value: Value, search: Value, replacement: Value) -> Result<Value> {
+    if matches!(value, Value::Null)
+        || matches!(search, Value::Null)
+        || matches!(replacement, Value::Null)
+    {
+        return Ok(Value::Null);
+    }
+
+    let Value::String(value) = value else {
+        return Err(Error::Validation(
+            "replace function requires a string value".to_string(),
+        ));
+    };
+    let Value::String(search) = search else {
+        return Err(Error::Validation(
+            "replace search must be a string".to_string(),
+        ));
+    };
+    let Value::String(replacement) = replacement else {
+        return Err(Error::Validation(
+            "replace replacement must be a string".to_string(),
+        ));
+    };
+
+    Ok(Value::String(value.replace(&search, &replacement)))
+}
+
+fn evaluate_write_trim_value(value: Value, mode: &TrimMode) -> Result<Value> {
+    match value {
+        Value::String(value) => Ok(Value::String(match mode {
+            TrimMode::Both => value.trim().to_string(),
+            TrimMode::Left => value.trim_start().to_string(),
+            TrimMode::Right => value.trim_end().to_string(),
+        })),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "trim functions require string arguments".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_split_value(value: Value, delimiter: Value) -> Result<Value> {
+    if matches!(value, Value::Null) || matches!(delimiter, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    let Value::String(value) = value else {
+        return Err(Error::Validation(
+            "split function requires a string value".to_string(),
+        ));
+    };
+    let Value::String(delimiter) = delimiter else {
+        return Err(Error::Validation(
+            "split delimiter must be a string".to_string(),
+        ));
+    };
+
+    Ok(Value::List(
+        value
+            .split(&delimiter)
+            .map(|part| Value::String(part.to_string()))
+            .collect(),
+    ))
+}
+
+fn evaluate_write_string_slice_value(
+    value: Value,
+    length: Value,
+    mode: &StringSliceMode,
+) -> Result<Value> {
+    if matches!(value, Value::Null) || matches!(length, Value::Null) {
+        return Ok(Value::Null);
+    }
+
+    let Value::String(value) = value else {
+        return Err(Error::Validation(
+            "left and right functions require a string value".to_string(),
+        ));
+    };
+    let Value::Integer(length) = length else {
+        return Err(Error::Validation(
+            "left and right length must be an integer".to_string(),
+        ));
+    };
+    if length < 0 {
+        return Err(Error::Validation(
+            "left and right length must be non-negative".to_string(),
+        ));
+    }
+
+    let length = length as usize;
+    let value = match mode {
+        StringSliceMode::Left => value.chars().take(length).collect(),
+        StringSliceMode::Right => {
+            let chars = value.chars().collect::<Vec<_>>();
+            chars
+                .iter()
+                .skip(chars.len().saturating_sub(length))
+                .collect()
+        }
+    };
+    Ok(Value::String(value))
+}
+
+fn evaluate_write_reverse_value(value: Value) -> Result<Value> {
+    match value {
+        Value::String(value) => Ok(Value::String(value.chars().rev().collect())),
+        Value::List(mut values) => {
+            values.reverse();
+            Ok(Value::List(values))
+        }
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "reverse function requires a string or list argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_abs_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Integer(value) => value
+            .checked_abs()
+            .map(Value::Integer)
+            .ok_or_else(|| Error::Execution("integer abs result exceeds i64 range".to_string())),
+        Value::Float(value) => Ok(Value::Float(value.abs())),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "abs function requires a numeric argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_rounding_value(value: Value, mode: &RoundingMode) -> Result<Value> {
+    match value {
+        Value::Integer(value) => Ok(Value::Integer(value)),
+        Value::Float(value) => Ok(Value::Float(match mode {
+            RoundingMode::Ceil => value.ceil(),
+            RoundingMode::Floor => value.floor(),
+        })),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "ceil and floor functions require numeric arguments".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_sign_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Integer(value) => Ok(Value::Integer(value.signum())),
+        Value::Float(value) => Ok(Value::Integer(if value > 0.0 {
+            1
+        } else if value < 0.0 {
+            -1
+        } else {
+            0
+        })),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "sign function requires a numeric argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_sqrt_value(value: Value) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "sqrt function requires a numeric argument".to_string(),
+            ))
+        }
+    };
+
+    if value < 0.0 {
+        return Err(Error::Validation(
+            "sqrt function requires a non-negative argument".to_string(),
+        ));
+    }
+
+    Ok(Value::Float(value.sqrt()))
+}
+
+fn evaluate_write_round_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Integer(value) => Ok(Value::Float(value as f64)),
+        Value::Float(value) => Ok(Value::Float(value.round())),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "round function requires a numeric argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_log_value(value: Value) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "log function requires a numeric argument".to_string(),
+            ))
+        }
+    };
+
+    if value <= 0.0 {
+        return Err(Error::Validation(
+            "log function requires a positive argument".to_string(),
+        ));
+    }
+
+    Ok(Value::Float(value.ln()))
+}
+
+fn evaluate_write_log10_value(value: Value) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "log10 function requires a numeric argument".to_string(),
+            ))
+        }
+    };
+
+    if value <= 0.0 {
+        return Err(Error::Validation(
+            "log10 function requires a positive argument".to_string(),
+        ));
+    }
+
+    Ok(Value::Float(value.log10()))
+}
+
+fn evaluate_write_exp_value(value: Value) -> Result<Value> {
+    match value {
+        Value::Integer(value) => Ok(Value::Float((value as f64).exp())),
+        Value::Float(value) => Ok(Value::Float(value.exp())),
+        Value::Null => Ok(Value::Null),
+        _ => Err(Error::Validation(
+            "exp function requires a numeric argument".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_angle_conversion_value(
+    value: Value,
+    mode: &AngleConversionMode,
+) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "degrees and radians functions require numeric arguments".to_string(),
+            ))
+        }
+    };
+
+    Ok(Value::Float(match mode {
+        AngleConversionMode::Degrees => value.to_degrees(),
+        AngleConversionMode::Radians => value.to_radians(),
+    }))
+}
+
+fn evaluate_write_trigonometric_value(value: Value, mode: &TrigonometricMode) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "trigonometric functions require numeric arguments".to_string(),
+            ))
+        }
+    };
+
+    Ok(Value::Float(match mode {
+        TrigonometricMode::Sin => value.sin(),
+        TrigonometricMode::Cos => value.cos(),
+        TrigonometricMode::Tan => value.tan(),
+        TrigonometricMode::Cot => 1.0 / value.tan(),
+    }))
+}
+
+fn evaluate_write_inverse_trigonometric_value(
+    value: Value,
+    mode: &InverseTrigonometricMode,
+) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "inverse trigonometric functions require numeric arguments".to_string(),
+            ))
+        }
+    };
+
+    Ok(Value::Float(match mode {
+        InverseTrigonometricMode::Acos => value.acos(),
+        InverseTrigonometricMode::Asin => value.asin(),
+        InverseTrigonometricMode::Atan => value.atan(),
+    }))
+}
+
+fn evaluate_write_atan2_value(y: Value, x: Value) -> Result<Value> {
+    if y == Value::Null || x == Value::Null {
+        return Ok(Value::Null);
+    }
+
+    let y = write_numeric_argument_value(y, "atan2")?;
+    let x = write_numeric_argument_value(x, "atan2")?;
+    Ok(Value::Float(y.atan2(x)))
+}
+
+fn evaluate_write_haversin_value(value: Value) -> Result<Value> {
+    let value = match value {
+        Value::Integer(value) => value as f64,
+        Value::Float(value) => value,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "haversin function requires a numeric argument".to_string(),
+            ))
+        }
+    };
+
+    let sine = (value / 2.0).sin();
+    Ok(Value::Float(sine * sine))
+}
+
+fn write_numeric_argument_value(value: Value, function: &str) -> Result<f64> {
+    match value {
+        Value::Integer(value) => Ok(value as f64),
+        Value::Float(value) => Ok(value),
+        _ => Err(Error::Validation(format!(
+            "{function} function requires numeric arguments"
+        ))),
+    }
+}
+
+fn evaluate_write_arithmetic_expression(
+    left: &Expression,
+    right: &Expression,
+    operator: WriteArithmeticOperator,
+    params: &Params,
+) -> Result<Value> {
+    let left = evaluate_write_expression(left, params)?;
+    let right = evaluate_write_expression(right, params)?;
+    evaluate_write_arithmetic_values(&left, &right, operator)
+}
+
+fn evaluate_write_arithmetic_expression_with_entities(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    left: &Expression,
+    right: &Expression,
+    operator: WriteArithmeticOperator,
+    params: &Params,
+) -> Result<Value> {
+    let left = evaluate_write_expression_with_entities(storage, ids, left, params)?;
+    let right = evaluate_write_expression_with_entities(storage, ids, right, params)?;
+    evaluate_write_arithmetic_values(&left, &right, operator)
+}
+
+fn compare_write_values(left: &Value, operator: ComparisonOperator, right: &Value) -> bool {
+    match operator {
+        ComparisonOperator::Equal => {
+            left == right || numeric_write_ordering(left, right) == Some(Ordering::Equal)
+        }
+        ComparisonOperator::NotEqual => {
+            left != right && numeric_write_ordering(left, right) != Some(Ordering::Equal)
+        }
+        ComparisonOperator::LessThan => {
+            numeric_or_scalar_write_ordering(left, right) == Some(Ordering::Less)
+        }
+        ComparisonOperator::LessThanOrEqual => matches!(
+            numeric_or_scalar_write_ordering(left, right),
+            Some(Ordering::Less | Ordering::Equal)
+        ),
+        ComparisonOperator::GreaterThan => {
+            numeric_or_scalar_write_ordering(left, right) == Some(Ordering::Greater)
+        }
+        ComparisonOperator::GreaterThanOrEqual => matches!(
+            numeric_or_scalar_write_ordering(left, right),
+            Some(Ordering::Greater | Ordering::Equal)
+        ),
+    }
+}
+
+fn evaluate_write_in_predicate(list: Value, item: Value) -> Result<bool> {
+    let Value::List(values) = list else {
+        return Err(Error::Validation(
+            "IN right-hand side must be a list".to_string(),
+        ));
+    };
+
+    Ok(values.iter().any(|value| {
+        item == *value || numeric_write_ordering(&item, value) == Some(Ordering::Equal)
+    }))
+}
+
+fn evaluate_write_string_predicate(
+    left: &Value,
+    operator: StringOperator,
+    right: &Value,
+) -> Result<bool> {
+    let (Value::String(left), Value::String(right)) = (left, right) else {
+        return Ok(false);
+    };
+
+    Ok(match operator {
+        StringOperator::StartsWith => left.starts_with(right),
+        StringOperator::EndsWith => left.ends_with(right),
+        StringOperator::Contains => left.contains(right),
+        StringOperator::Regex => Regex::new(right)
+            .map_err(|error| Error::Validation(format!("invalid regex pattern: {error}")))?
+            .is_match(left),
+    })
+}
+
+fn numeric_or_scalar_write_ordering(left: &Value, right: &Value) -> Option<Ordering> {
+    numeric_write_ordering(left, right).or_else(|| match (left, right) {
+        (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
+        (Value::Boolean(left), Value::Boolean(right)) => Some(left.cmp(right)),
+        _ => None,
+    })
+}
+
+fn numeric_write_ordering(left: &Value, right: &Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(right)),
+        (Value::Integer(left), Value::Float(right)) => (*left as f64).partial_cmp(right),
+        (Value::Float(left), Value::Integer(right)) => left.partial_cmp(&(*right as f64)),
+        (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
+        _ => None,
+    }
+}
+
+fn evaluate_write_arithmetic_values(
+    left: &Value,
+    right: &Value,
+    operator: WriteArithmeticOperator,
+) -> Result<Value> {
+    match (left, right, operator) {
+        (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Add) => {
+            left.checked_add(*right).map(Value::Integer).ok_or_else(|| {
+                Error::Execution("integer addition result exceeds i64 range".to_string())
+            })
+        }
+        (Value::String(left), Value::String(right), WriteArithmeticOperator::Add) => {
+            Ok(Value::String(format!("{left}{right}")))
+        }
+        (Value::List(left), Value::List(right), WriteArithmeticOperator::Add) => {
+            let mut values = left.clone();
+            values.extend(right.clone());
+            Ok(Value::List(values))
+        }
+        (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Subtract) => {
+            left.checked_sub(*right).map(Value::Integer).ok_or_else(|| {
+                Error::Execution("integer subtraction result exceeds i64 range".to_string())
+            })
+        }
+        (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Multiply) => {
+            left.checked_mul(*right).map(Value::Integer).ok_or_else(|| {
+                Error::Execution("integer multiplication result exceeds i64 range".to_string())
+            })
+        }
+        (Value::Integer(_), Value::Integer(0), WriteArithmeticOperator::Divide) => {
+            Err(Error::Validation("division by zero".to_string()))
+        }
+        (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Divide) => {
+            Ok(Value::Float(*left as f64 / *right as f64))
+        }
+        (Value::Integer(_), Value::Integer(0), WriteArithmeticOperator::Modulo) => {
+            Err(Error::Validation("modulo by zero".to_string()))
+        }
+        (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Modulo) => {
+            Ok(Value::Integer(left % right))
+        }
+        (Value::Integer(left), Value::Float(right), operator) => {
+            evaluate_write_float_arithmetic(*left as f64, *right, operator)
+        }
+        (Value::Float(left), Value::Integer(right), operator) => {
+            evaluate_write_float_arithmetic(*left, *right as f64, operator)
+        }
+        (Value::Float(left), Value::Float(right), operator) => {
+            evaluate_write_float_arithmetic(*left, *right, operator)
+        }
+        _ => Err(Error::Validation(
+            "arithmetic operators require numeric operands".to_string(),
+        )),
+    }
+}
+
+fn evaluate_write_float_arithmetic(
+    left: f64,
+    right: f64,
+    operator: WriteArithmeticOperator,
+) -> Result<Value> {
+    match operator {
+        WriteArithmeticOperator::Add => Ok(Value::Float(left + right)),
+        WriteArithmeticOperator::Subtract => Ok(Value::Float(left - right)),
+        WriteArithmeticOperator::Multiply => Ok(Value::Float(left * right)),
+        WriteArithmeticOperator::Divide if right == 0.0 => {
+            Err(Error::Validation("division by zero".to_string()))
+        }
+        WriteArithmeticOperator::Divide => Ok(Value::Float(left / right)),
+        WriteArithmeticOperator::Modulo if right == 0.0 => {
+            Err(Error::Validation("modulo by zero".to_string()))
+        }
+        WriteArithmeticOperator::Modulo => Ok(Value::Float(left % right)),
+    }
+}
+
+fn create_returns(
+    returns: &ReturnProjection,
+    created_variable: Option<&str>,
+) -> Result<Vec<ReturnItem>> {
+    match returns {
+        ReturnProjection::Items(items) => Ok(items.clone()),
+        ReturnProjection::Star => {
+            let variable = created_variable.ok_or_else(|| {
+                Error::Validation("CREATE RETURN * requires a node variable".to_string())
+            })?;
+            Ok(vec![ReturnItem {
+                expression: ReturnExpression::Variable(variable.to_string()),
+                alias: None,
+            }])
+        }
+    }
+}
+
+fn create_relationship_returns(
+    returns: &ReturnProjection,
+    path_variable: Option<&str>,
+    relationship_variables: &[String],
+) -> Result<Vec<ReturnItem>> {
+    match returns {
+        ReturnProjection::Items(items) => Ok(items.clone()),
+        ReturnProjection::Star => {
+            if path_variable.is_none() && relationship_variables.is_empty() {
+                return Err(Error::Validation(
+                    "CREATE relationship RETURN * requires a relationship variable".to_string(),
+                ));
+            }
+
+            let mut items = Vec::new();
+            if let Some(variable) = path_variable {
+                items.push(ReturnItem {
+                    expression: ReturnExpression::Variable(variable.to_string()),
+                    alias: None,
+                });
+            }
+            items.extend(relationship_variables.iter().map(|variable| ReturnItem {
+                expression: ReturnExpression::Variable(variable.clone()),
+                alias: None,
+            }));
+            Ok(items)
+        }
+    }
+}
+
+fn project_created_relationships_item(
+    storage: &Storage,
+    created: &CreatedRelationshipRow,
+    item: &ReturnItem,
+    params: &Params,
+) -> Result<Value> {
+    match &item.expression {
+        ReturnExpression::Variable(variable)
+            if created
+                .path
+                .as_ref()
+                .is_some_and(|path| path.variable == *variable) =>
+        {
+            created_path_value(
+                storage,
+                created.path.as_ref().expect("checked path variable"),
+            )
+        }
+        ReturnExpression::Variable(variable)
+        | ReturnExpression::Property { variable, .. }
+        | ReturnExpression::Type(variable)
+        | ReturnExpression::Properties(variable)
+        | ReturnExpression::Keys(variable)
+        | ReturnExpression::ElementId(variable) => {
+            let relationship_id =
+                created
+                    .relationships
+                    .get(variable)
+                    .copied()
+                    .ok_or_else(|| {
+                        Error::Validation(
+                            "CREATE relationship RETURN can only reference created relationships"
+                                .to_string(),
+                        )
+                    })?;
+            project_created_relationship_item(
+                storage,
+                relationship_id,
+                Some(variable),
+                item,
+                params,
+            )
+        }
+        ReturnExpression::Length(variable)
+            if created
+                .path
+                .as_ref()
+                .is_some_and(|path| path.variable == *variable) =>
+        {
+            Ok(Value::Integer(
+                created
+                    .path
+                    .as_ref()
+                    .expect("checked path variable")
+                    .relationships
+                    .len() as i64,
+            ))
+        }
+        ReturnExpression::Nodes(variable)
+            if created
+                .path
+                .as_ref()
+                .is_some_and(|path| path.variable == *variable) =>
+        {
+            created_path_nodes_value(
+                storage,
+                created.path.as_ref().expect("checked path variable"),
+            )
+        }
+        ReturnExpression::Relationships(variable)
+            if created
+                .path
+                .as_ref()
+                .is_some_and(|path| path.variable == *variable) =>
+        {
+            created_path_relationships_value(
+                storage,
+                created.path.as_ref().expect("checked path variable"),
+            )
+        }
+        ReturnExpression::Scalar(expression) => {
+            evaluate_create_return_expression(expression, params)
+        }
+        ReturnExpression::Star => Err(Error::Execution(
+            "CREATE relationship RETURN * should be expanded before projection".to_string(),
+        )),
+        _ => Err(Error::Validation(
+            "CREATE relationship RETURN can only reference created relationships".to_string(),
+        )),
+    }
+}
+
+fn created_path_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
+    let Value::List(nodes) = created_path_nodes_value(storage, path)? else {
+        unreachable!("created_path_nodes_value always returns Value::List")
+    };
+    let nodes = nodes
+        .into_iter()
+        .map(|value| {
+            let Value::Node(node) = value else {
+                unreachable!("created_path_nodes_value only returns node values")
+            };
+            node
+        })
+        .collect::<Vec<_>>();
+    let Value::List(relationships) = created_path_relationships_value(storage, path)? else {
+        unreachable!("created_path_relationships_value always returns Value::List")
+    };
+    let relationships = relationships
+        .into_iter()
+        .map(|value| {
+            let Value::Relationship(relationship) = value else {
+                unreachable!("created_path_relationships_value only returns relationship values")
+            };
+            relationship
+        })
+        .collect::<Vec<_>>();
+
+    Ok(Value::Path(crate::PathValue {
+        nodes,
+        relationships,
+    }))
+}
+
+fn created_path_nodes_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
+    path.nodes
+        .iter()
+        .map(|node_id| {
+            let node = storage
+                .node(*node_id)
+                .ok_or_else(|| Error::Execution("created path node is missing".to_string()))?;
+            Ok(crate::NodeValue::new(
+                node.external_id.clone(),
+                node.labels.clone(),
+                node.properties.clone(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|nodes| Value::List(nodes.into_iter().map(Value::Node).collect()))
+}
+
+fn created_path_relationships_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
+    path.relationships
+        .iter()
+        .map(|relationship_id| relationship_value(storage, *relationship_id))
+        .collect::<Result<Vec<_>>>()
+        .map(|relationships| {
+            Value::List(relationships.into_iter().map(Value::Relationship).collect())
+        })
+}
+
+fn project_created_item(
+    storage: &Storage,
+    node_id: NodeId,
+    created_variable: Option<&str>,
+    item: &ReturnItem,
+    params: &Params,
+) -> Result<Value> {
+    match &item.expression {
+        ReturnExpression::Variable(variable) if Some(variable.as_str()) == created_variable => {
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
+            Ok(Value::Node(crate::NodeValue::new(
+                node.external_id.clone(),
+                node.labels.clone(),
+                node.properties.clone(),
+            )))
+        }
+        ReturnExpression::Property { variable, key }
+            if Some(variable.as_str()) == created_variable =>
+        {
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
+            Ok(node.properties.get(key).cloned().unwrap_or(Value::Null))
+        }
+        ReturnExpression::Labels(variable) if Some(variable.as_str()) == created_variable => {
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
+            Ok(Value::List(
+                node.labels.iter().cloned().map(Value::String).collect(),
+            ))
+        }
+        ReturnExpression::Properties(variable) if Some(variable.as_str()) == created_variable => {
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
+            Ok(Value::Map(node.properties.clone()))
+        }
+        ReturnExpression::Keys(variable) if Some(variable.as_str()) == created_variable => {
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
+            Ok(Value::List(
+                node.properties.keys().cloned().map(Value::String).collect(),
+            ))
+        }
+        ReturnExpression::ElementId(variable) if Some(variable.as_str()) == created_variable => {
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
+            Ok(Value::String(node.external_id.clone()))
+        }
+        ReturnExpression::Scalar(expression) => {
+            if let Some(variable) = created_variable {
+                let ids = BTreeMap::from([(variable.to_string(), EntityId::Node(node_id))]);
+                evaluate_write_expression_with_entities(storage, &ids, expression, params)
+            } else {
+                evaluate_create_return_expression(expression, params)
+            }
+        }
+        ReturnExpression::Star => Err(Error::Execution(
+            "CREATE RETURN * should be expanded before projection".to_string(),
+        )),
+        _ => Err(Error::Validation(
+            "CREATE RETURN can only reference the created node".to_string(),
+        )),
+    }
+}
+
+fn project_created_relationship_item(
+    storage: &Storage,
+    relationship_id: RelationshipId,
+    created_variable: Option<&str>,
+    item: &ReturnItem,
+    params: &Params,
+) -> Result<Value> {
+    let relationship = storage
+        .relationship(relationship_id)
+        .ok_or_else(|| Error::Execution("created relationship is missing".to_string()))?;
+
+    match &item.expression {
+        ReturnExpression::Variable(variable) if Some(variable.as_str()) == created_variable => {
+            let start = storage.node(relationship.start).ok_or_else(|| {
+                Error::Execution("relationship start node is missing".to_string())
+            })?;
+            let end = storage
+                .node(relationship.end)
+                .ok_or_else(|| Error::Execution("relationship end node is missing".to_string()))?;
+            Ok(Value::Relationship(crate::RelationshipValue::new(
+                relationship.external_id.clone(),
+                start.external_id.clone(),
+                end.external_id.clone(),
+                relationship.r#type.clone(),
+                relationship.properties.clone(),
+            )))
+        }
+        ReturnExpression::Property { variable, key }
+            if Some(variable.as_str()) == created_variable =>
+        {
+            Ok(relationship
+                .properties
+                .get(key)
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
+        ReturnExpression::Type(variable) if Some(variable.as_str()) == created_variable => {
+            Ok(Value::String(relationship.r#type.clone()))
+        }
+        ReturnExpression::Properties(variable) if Some(variable.as_str()) == created_variable => {
+            Ok(Value::Map(relationship.properties.clone()))
+        }
+        ReturnExpression::Keys(variable) if Some(variable.as_str()) == created_variable => {
+            Ok(Value::List(
+                relationship
+                    .properties
+                    .keys()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ))
+        }
+        ReturnExpression::ElementId(variable) if Some(variable.as_str()) == created_variable => {
+            Ok(Value::String(relationship.external_id.clone()))
+        }
+        ReturnExpression::Scalar(expression) => {
+            evaluate_create_return_expression(expression, params)
+        }
+        ReturnExpression::Star => Err(Error::Execution(
+            "CREATE relationship RETURN * should be expanded before projection".to_string(),
+        )),
+        _ => Err(Error::Validation(
+            "CREATE relationship RETURN can only reference the created relationship".to_string(),
+        )),
+    }
+}
+
+fn set_returns(
+    returns: &ReturnProjection,
+    target_variables: &BTreeSet<String>,
+) -> Result<Vec<ReturnItem>> {
+    match returns {
+        ReturnProjection::Items(items) => Ok(items.clone()),
+        ReturnProjection::Star => Ok(target_variables
+            .iter()
+            .map(|variable| ReturnItem {
+                expression: ReturnExpression::Variable(variable.clone()),
+                alias: None,
+            })
+            .collect()),
+    }
+}
+
+fn project_set_item(
+    storage: &Storage,
+    ids: &BTreeMap<String, EntityId>,
+    item: &ReturnItem,
+    params: &Params,
+) -> Result<Value> {
+    match &item.expression {
+        ReturnExpression::Variable(variable) => match set_entity_id(ids, variable)? {
+            EntityId::Node(node_id) => {
+                let node = storage
+                    .node(node_id)
+                    .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
+                Ok(Value::Node(crate::NodeValue::new(
+                    node.external_id.clone(),
+                    node.labels.clone(),
+                    node.properties.clone(),
+                )))
+            }
+            EntityId::Relationship(relationship_id) => {
+                relationship_value(storage, relationship_id).map(Value::Relationship)
+            }
+        },
+        ReturnExpression::Property { variable, key } => match set_entity_id(ids, variable)? {
+            EntityId::Node(node_id) => {
+                let node = storage
+                    .node(node_id)
+                    .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
+                Ok(node.properties.get(key).cloned().unwrap_or(Value::Null))
+            }
+            EntityId::Relationship(relationship_id) => {
+                let relationship = storage.relationship(relationship_id).ok_or_else(|| {
+                    Error::Execution("updated relationship is missing".to_string())
+                })?;
+                Ok(relationship
+                    .properties
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
+        },
+        ReturnExpression::Labels(variable) => {
+            let EntityId::Node(node_id) = set_entity_id(ids, variable)? else {
+                return Err(Error::Validation(
+                    "labels() requires a node binding".to_string(),
+                ));
+            };
+            let node = storage
+                .node(node_id)
+                .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
+            Ok(Value::List(
+                node.labels.iter().cloned().map(Value::String).collect(),
+            ))
+        }
+        ReturnExpression::Keys(variable) => {
+            let properties = match set_entity_id(ids, variable)? {
+                EntityId::Node(node_id) => {
+                    let node = storage
+                        .node(node_id)
+                        .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
+                    &node.properties
+                }
+                EntityId::Relationship(relationship_id) => {
+                    let relationship = storage.relationship(relationship_id).ok_or_else(|| {
+                        Error::Execution("updated relationship is missing".to_string())
+                    })?;
+                    &relationship.properties
+                }
+            };
+            Ok(Value::List(
+                properties.keys().cloned().map(Value::String).collect(),
+            ))
+        }
+        ReturnExpression::Properties(variable) => {
+            let properties = match set_entity_id(ids, variable)? {
+                EntityId::Node(node_id) => {
+                    let node = storage
+                        .node(node_id)
+                        .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
+                    node.properties.clone()
+                }
+                EntityId::Relationship(relationship_id) => {
+                    let relationship = storage.relationship(relationship_id).ok_or_else(|| {
+                        Error::Execution("updated relationship is missing".to_string())
+                    })?;
+                    relationship.properties.clone()
+                }
+            };
+            Ok(Value::Map(properties))
+        }
+        ReturnExpression::ElementId(variable) => {
+            let external_id = match set_entity_id(ids, variable)? {
+                EntityId::Node(node_id) => {
+                    let node = storage
+                        .node(node_id)
+                        .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
+                    node.external_id.clone()
+                }
+                EntityId::Relationship(relationship_id) => {
+                    let relationship = storage.relationship(relationship_id).ok_or_else(|| {
+                        Error::Execution("updated relationship is missing".to_string())
+                    })?;
+                    relationship.external_id.clone()
+                }
+            };
+            Ok(Value::String(external_id))
+        }
+        ReturnExpression::Type(variable) => {
+            let EntityId::Relationship(relationship_id) = set_entity_id(ids, variable)? else {
+                return Err(Error::Validation(
+                    "type() requires a relationship binding".to_string(),
+                ));
+            };
+            let relationship = storage
+                .relationship(relationship_id)
+                .ok_or_else(|| Error::Execution("updated relationship is missing".to_string()))?;
+            Ok(Value::String(relationship.r#type.clone()))
+        }
+        ReturnExpression::Scalar(expression) => {
+            evaluate_write_expression_with_entities(storage, ids, expression, params)
+        }
+        ReturnExpression::Star => Err(Error::Execution(
+            "SET RETURN * should be expanded before projection".to_string(),
+        )),
+        _ => Err(Error::Validation(
+            "SET RETURN currently supports updated node variables and properties".to_string(),
+        )),
+    }
+}
+
+fn set_entity_id(ids: &BTreeMap<String, EntityId>, variable: &str) -> Result<EntityId> {
+    ids.get(variable)
+        .copied()
+        .ok_or_else(|| Error::Validation(format!("SET RETURN variable `{variable}` is not bound")))
+}
+
+fn relationship_value(
+    storage: &Storage,
+    relationship_id: RelationshipId,
+) -> Result<crate::RelationshipValue> {
+    let relationship = storage
+        .relationship(relationship_id)
+        .ok_or_else(|| Error::Execution("relationship is missing".to_string()))?;
+    let start = storage
+        .node(relationship.start)
+        .ok_or_else(|| Error::Execution("relationship start node is missing".to_string()))?;
+    let end = storage
+        .node(relationship.end)
+        .ok_or_else(|| Error::Execution("relationship end node is missing".to_string()))?;
+    Ok(crate::RelationshipValue::new(
+        relationship.external_id.clone(),
+        start.external_id.clone(),
+        end.external_id.clone(),
+        relationship.r#type.clone(),
+        relationship.properties.clone(),
+    ))
+}
+
+fn evaluate_create_return_expression(expression: &Expression, params: &Params) -> Result<Value> {
+    evaluate_write_expression(expression, params)
+}
+
+fn create_return_column(item: &ReturnItem) -> String {
+    item.alias
+        .clone()
+        .unwrap_or_else(|| match &item.expression {
+            ReturnExpression::Variable(variable) => variable.clone(),
+            ReturnExpression::Property { variable, key } => format!("{variable}.{key}"),
+            ReturnExpression::Scalar(Expression::Literal(value))
+            | ReturnExpression::Scalar(Expression::Operand(Operand::Literal(value))) => {
+                format!("{value:?}")
+            }
+            _ => "expr".to_string(),
+        })
+}
+
+fn deduplicate_rows(rows: &mut Vec<Record>) {
+    let mut seen = Vec::<Record>::new();
+    rows.retain(|row| {
+        if seen.iter().any(|seen_row| seen_row == row) {
+            false
+        } else {
+            seen.push(row.clone());
+            true
+        }
+    });
+}
+
+fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> Result<Query> {
+    let first_match = matches
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::Parse("write statement is missing MATCH".to_string()))?;
+    Ok(Query {
+        has_initial_match: true,
+        optional_match: first_match.optional_match,
+        pattern: first_match.pattern.clone(),
+        patterns: first_match.patterns,
+        predicate: first_match.predicate,
+        extra_matches: matches.into_iter().skip(1).collect(),
+        unwinds: Vec::new(),
+        post_unwind_matches: Vec::new(),
+        with: None,
+        with_predicate: None,
+        with_order_by: Vec::new(),
+        with_skip: None,
+        with_limit: None,
+        post_with_unwinds: Vec::new(),
+        post_with_matches: Vec::new(),
+        post_with_with: None,
+        post_with_with_predicate: None,
+        post_with_with_order_by: Vec::new(),
+        post_with_with_skip: None,
+        post_with_with_limit: None,
+        post_with_with_unwinds: Vec::new(),
+        post_with_with_matches: Vec::new(),
+        post_with_with_calls: Vec::new(),
+        calls: Vec::new(),
+        post_call_unwinds: Vec::new(),
+        post_call_matches: Vec::new(),
+        post_call_with: None,
+        post_call_with_predicate: None,
+        post_call_with_order_by: Vec::new(),
+        post_call_with_skip: None,
+        post_call_with_limit: None,
+        post_call_with_unwinds: Vec::new(),
+        post_call_with_matches: Vec::new(),
+        distinct: false,
+        returns,
+        order_by: Vec::new(),
+        skip: None,
+        limit: None,
+    })
 }

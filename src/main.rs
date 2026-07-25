@@ -21,8 +21,8 @@ fn run() -> littlegraph::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     };
 
-    let graph = Graph::load(&paths.nodes_path, &paths.relationships_path)?;
-    littlegraph::console::run_repl(&graph)?;
+    let mut graph = Graph::load(&paths.nodes_path, &paths.relationships_path)?;
+    littlegraph::console::run_repl(&mut graph)?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -14,6 +14,7 @@ pub enum Value {
     Map(BTreeMap<String, Value>),
     Node(NodeValue),
     Relationship(RelationshipValue),
+    Path(PathValue),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +31,12 @@ pub struct RelationshipValue {
     pub end: String,
     pub r#type: String,
     pub properties: Properties,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathValue {
+    pub nodes: Vec<NodeValue>,
+    pub relationships: Vec<RelationshipValue>,
 }
 
 impl NodeValue {

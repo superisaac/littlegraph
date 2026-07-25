@@ -8,4 +8,4 @@ mod cypher;
 
 pub use api::{Graph, Params, QueryResult, Record};
 pub use error::{Error, Result};
-pub use value::{NodeValue, RelationshipValue, Value};
+pub use value::{NodeValue, PathValue, RelationshipValue, Value};
