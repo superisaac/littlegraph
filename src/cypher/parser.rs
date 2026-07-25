@@ -1,27 +1,435 @@
 use std::collections::BTreeMap;
 
 use cypher_rs::{
-    BinOp as CypherBinOp, Clause, Direction as CypherDirection, Expr, Literal,
-    MatchClause as CypherMatchClause, NodePattern as CypherNodePattern, Pattern as CypherPattern,
-    RelPattern as CypherRelPattern, ReturnClause, UnOp as CypherUnOp,
+    BinOp as CypherBinOp, Clause, CreateClause as CypherCreateClause,
+    DeleteClause as CypherDeleteClause, Direction as CypherDirection, Expr, Literal,
+    MatchClause as CypherMatchClause, MergeAction as CypherMergeAction,
+    MergeActionKind as CypherMergeActionKind, MergeClause as CypherMergeClause,
+    NodePattern as CypherNodePattern, Pattern as CypherPattern, RelPattern as CypherRelPattern,
+    ReturnClause, SetClause as CypherSetClause, SetItem as CypherSetItem, UnOp as CypherUnOp,
+    UnwindClause as CypherUnwindClause,
 };
 
 use crate::cypher::ast::{
-    ComparisonOperator, Direction, Expression, MatchClause, NodePattern, Operand, OrderDirection,
-    OrderItem, Pattern, PatternChain, Predicate, PropertyPredicate, Query, RelationshipPattern,
-    ReturnExpression, ReturnItem, ReturnProjection, RowCount, Statement, StringOperator,
+    ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
+    Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
+    OrderDirection, OrderItem, Pattern, PatternChain, Predicate, PropertyPredicate, Query,
+    RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
+    ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator, UnwindClause,
     WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
 
 pub fn parse_statement(input: &str) -> Result<Statement> {
-    parse_query(input).map(Statement::Single)
+    if find_top_level_keyword(input, "REMOVE").is_some() {
+        return parse_remove_statement(input).map(Statement::Remove);
+    }
+
+    let query = cypher_rs::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
+    build_statement(query.clauses)
 }
 
+#[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
     let query = cypher_rs::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
     QueryBuilder::default().build(query.clauses)
+}
+
+fn build_statement(clauses: Vec<Clause>) -> Result<Statement> {
+    let write_indexes = clauses
+        .iter()
+        .enumerate()
+        .filter_map(|(index, clause)| {
+            matches!(
+                clause,
+                Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_)
+            )
+            .then_some(index)
+        })
+        .collect::<Vec<_>>();
+
+    let Some(&write_index) = write_indexes.first() else {
+        return QueryBuilder::default()
+            .build(clauses)
+            .map(Statement::Single);
+    };
+    if write_indexes.len() != 1 {
+        return Err(Error::UnsupportedWriteQuery(
+            "multiple write clauses in one query".to_string(),
+        ));
+    }
+
+    let mut clauses = clauses;
+    let trailing = clauses.split_off(write_index + 1);
+    let write = clauses
+        .pop()
+        .ok_or_else(|| Error::Parse("write clause is missing".to_string()))?;
+    let matches = convert_write_prefix(clauses)?;
+
+    match write {
+        Clause::Create(create) => build_create_statement(matches, create, trailing),
+        Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
+        Clause::Set(set) => build_set_statement(matches, set, trailing),
+        Clause::Delete(delete) => build_delete_statement(matches, delete, trailing),
+        _ => unreachable!(),
+    }
+}
+
+fn build_create_statement(
+    matches: Vec<MatchClause>,
+    create: CypherCreateClause,
+    trailing: Vec<Clause>,
+) -> Result<Statement> {
+    let returns = convert_write_return(trailing)?;
+    let mut patterns = create.patterns;
+    if patterns.len() != 1 {
+        return Err(Error::UnsupportedWriteQuery(
+            "CREATE currently supports one pattern".to_string(),
+        ));
+    }
+    let pattern = convert_pattern(patterns.remove(0))?;
+
+    if pattern.chains.is_empty() {
+        if !matches.is_empty() {
+            return Err(Error::UnsupportedWriteQuery(
+                "CREATE node after MATCH".to_string(),
+            ));
+        }
+        return Ok(Statement::Create(CreateStatement {
+            node: pattern.start,
+            returns,
+        }));
+    }
+    if matches.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "relationship CREATE without MATCH".to_string(),
+        ));
+    }
+    Ok(Statement::CreateRelationship(CreateRelationshipStatement {
+        matches,
+        pattern,
+        returns,
+    }))
+}
+
+fn build_merge_statement(
+    matches: Vec<MatchClause>,
+    merge_clause: CypherMergeClause,
+    trailing: Vec<Clause>,
+) -> Result<Statement> {
+    let returns = convert_write_return(trailing)?;
+    let pattern = convert_pattern(merge_clause.pattern)?;
+    let actions = merge_clause
+        .actions
+        .into_iter()
+        .map(convert_merge_action)
+        .collect::<Result<Vec<_>>>()?;
+
+    if pattern.chains.is_empty() {
+        if !matches.is_empty() {
+            return Err(Error::UnsupportedWriteQuery(
+                "MERGE node after MATCH".to_string(),
+            ));
+        }
+        return Ok(Statement::Merge(MergeStatement::Node {
+            node: pattern.start,
+            actions,
+            returns,
+        }));
+    }
+    if matches.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "relationship MERGE without MATCH".to_string(),
+        ));
+    }
+    Ok(Statement::Merge(MergeStatement::Relationship {
+        matches,
+        pattern,
+        actions,
+        returns,
+    }))
+}
+
+fn build_set_statement(
+    matches: Vec<MatchClause>,
+    set: CypherSetClause,
+    trailing: Vec<Clause>,
+) -> Result<Statement> {
+    if matches.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "SET without MATCH".to_string(),
+        ));
+    }
+    Ok(Statement::Set(SetStatement {
+        matches,
+        items: set
+            .items
+            .into_iter()
+            .map(convert_set_item)
+            .collect::<Result<Vec<_>>>()?,
+        returns: convert_write_return(trailing)?,
+    }))
+}
+
+fn build_delete_statement(
+    matches: Vec<MatchClause>,
+    delete: CypherDeleteClause,
+    trailing: Vec<Clause>,
+) -> Result<Statement> {
+    if matches.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "DELETE without MATCH".to_string(),
+        ));
+    }
+    if !trailing.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "clauses after DELETE".to_string(),
+        ));
+    }
+    let variables = delete
+        .expressions
+        .into_iter()
+        .map(|expression| match expression {
+            Expr::Variable(variable) => Ok(variable),
+            _ => Err(Error::UnsupportedWriteQuery(
+                "DELETE currently supports variables".to_string(),
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Statement::Delete(DeleteStatement {
+        matches,
+        variables,
+        detach: delete.detach,
+    }))
+}
+
+fn convert_write_prefix(clauses: Vec<Clause>) -> Result<Vec<MatchClause>> {
+    let mut matches = Vec::<MatchClause>::new();
+    for clause in clauses {
+        match clause {
+            Clause::Match(clause) => matches.push(convert_match(clause)?),
+            Clause::Where(expression) => {
+                let clause = matches.last_mut().ok_or_else(|| {
+                    Error::Parse("WHERE must immediately follow MATCH".to_string())
+                })?;
+                if clause.predicate.is_some() {
+                    return Err(Error::Parse(
+                        "MATCH contains multiple WHERE clauses".to_string(),
+                    ));
+                }
+                clause.predicate = Some(convert_predicate(expression)?);
+            }
+            _ => {
+                return Err(Error::UnsupportedWriteQuery(
+                    "write clauses currently support a MATCH prefix".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(matches)
+}
+
+fn convert_write_return(clauses: Vec<Clause>) -> Result<ReturnProjection> {
+    let mut clauses = clauses.into_iter();
+    match (clauses.next(), clauses.next()) {
+        (None, None) => Ok(ReturnProjection::Items(Vec::new())),
+        (Some(Clause::Return(clause)), None) => convert_projection(clause),
+        _ => Err(Error::UnsupportedWriteQuery(
+            "write clause may only be followed by RETURN".to_string(),
+        )),
+    }
+}
+
+fn convert_merge_action(action: CypherMergeAction) -> Result<MergeAction> {
+    Ok(MergeAction {
+        branch: match action.kind {
+            CypherMergeActionKind::OnCreate => MergeBranch::OnCreate,
+            CypherMergeActionKind::OnMatch => MergeBranch::OnMatch,
+        },
+        items: action
+            .items
+            .into_iter()
+            .map(convert_set_item)
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+fn convert_set_item(item: CypherSetItem) -> Result<SetItem> {
+    match item {
+        CypherSetItem::Property { property, value } => {
+            let Expr::Property { base, key } = property else {
+                return Err(Error::Parse("SET property target is invalid".to_string()));
+            };
+            let Expr::Variable(variable) = *base else {
+                return Err(Error::UnsupportedWriteQuery(
+                    "nested SET property targets".to_string(),
+                ));
+            };
+            Ok(SetItem::Property {
+                variable,
+                key,
+                expression: convert_expression(value)?,
+            })
+        }
+        CypherSetItem::AllProperties { variable, value } => Ok(SetItem::PropertiesReplace {
+            variable,
+            expression: convert_expression(value)?,
+        }),
+        CypherSetItem::MergeProperties { variable, value } => Ok(SetItem::PropertiesMerge {
+            variable,
+            expression: convert_expression(value)?,
+        }),
+        CypherSetItem::Labels { variable, labels } => Ok(SetItem::Label { variable, labels }),
+    }
+}
+
+fn parse_remove_statement(input: &str) -> Result<RemoveStatement> {
+    let remove_index = find_top_level_keyword(input, "REMOVE")
+        .ok_or_else(|| Error::Parse("REMOVE clause is missing".to_string()))?;
+    let prefix = input[..remove_index].trim();
+    let item_text = input[remove_index + "REMOVE".len()..].trim();
+    if prefix.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "REMOVE without MATCH".to_string(),
+        ));
+    }
+    if item_text.is_empty() {
+        return Err(Error::Parse("REMOVE clause has no items".to_string()));
+    }
+
+    let query = cypher_rs::parse(prefix).map_err(|error| Error::Parse(error.to_string()))?;
+    let matches = convert_write_prefix(query.clauses)?;
+    if matches.is_empty() {
+        return Err(Error::UnsupportedWriteQuery(
+            "REMOVE without MATCH".to_string(),
+        ));
+    }
+    let items = split_top_level(item_text, ',')
+        .into_iter()
+        .map(convert_remove_item)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RemoveStatement { matches, items })
+}
+
+fn convert_remove_item(item: &str) -> Result<RemoveItem> {
+    let item = item.trim();
+    if let Some((variable, key)) = item.split_once('.') {
+        if key.contains('.') {
+            return Err(Error::UnsupportedWriteQuery(
+                "nested REMOVE property targets".to_string(),
+            ));
+        }
+        return Ok(RemoveItem::Property {
+            variable: parse_remove_identifier(variable)?,
+            key: parse_remove_identifier(key)?,
+        });
+    }
+
+    let mut identifiers = item.split(':').map(parse_remove_identifier);
+    let variable = identifiers
+        .next()
+        .ok_or_else(|| Error::Parse("REMOVE item is empty".to_string()))??;
+    let labels = identifiers.collect::<Result<Vec<_>>>()?;
+    if labels.is_empty() {
+        return Err(Error::Parse(format!(
+            "REMOVE item `{item}` must be a property or label target"
+        )));
+    }
+    Ok(RemoveItem::Label { variable, labels })
+}
+
+fn parse_remove_identifier(input: &str) -> Result<String> {
+    let input = input.trim();
+    if input.starts_with('`') && input.ends_with('`') && input.len() > 2 {
+        return Ok(input[1..input.len() - 1].replace("``", "`"));
+    }
+    let mut characters = input.chars();
+    let Some(first) = characters.next() else {
+        return Err(Error::Parse("REMOVE identifier is empty".to_string()));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err(Error::Parse(format!("invalid REMOVE identifier `{input}`")));
+    }
+    Ok(input.to_string())
+}
+
+fn split_top_level(input: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, character) in input.char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => quote = Some(character),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if character == separator && depth == 0 => {
+                parts.push(input[start..index].trim());
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
+fn find_top_level_keyword(input: &str, keyword: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+
+    for (index, character) in input.char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => quote = Some(character),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && keyword_at(input, index, keyword) => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn keyword_at(input: &str, index: usize, keyword: &str) -> bool {
+    let Some(candidate) = input.get(index..index + keyword.len()) else {
+        return false;
+    };
+    if !candidate.eq_ignore_ascii_case(keyword) {
+        return false;
+    }
+    let before = input[..index].chars().next_back();
+    let after = input[index + keyword.len()..].chars().next();
+    !before.is_some_and(is_identifier_continue) && !after.is_some_and(is_identifier_continue)
+}
+
+fn is_identifier_continue(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -34,8 +442,16 @@ enum Scope {
 }
 
 #[derive(Clone, Copy)]
+enum MatchTarget {
+    Initial,
+    PostUnwind,
+    PostWith,
+    PostSecondWith,
+}
+
+#[derive(Clone, Copy)]
 enum PredicateTarget {
-    Match(Scope, usize),
+    Match(MatchTarget, usize),
     With(Scope),
 }
 
@@ -43,7 +459,11 @@ enum PredicateTarget {
 struct QueryBuilder {
     scope: Scope,
     initial_matches: Vec<MatchClause>,
+    unwinds: Vec<UnwindClause>,
+    post_unwind_matches: Vec<MatchClause>,
+    post_with_unwinds: Vec<UnwindClause>,
     post_with_matches: Vec<MatchClause>,
+    post_second_with_unwinds: Vec<UnwindClause>,
     post_second_with_matches: Vec<MatchClause>,
     with: Option<WithProjection>,
     with_predicate: Option<Predicate>,
@@ -87,21 +507,21 @@ impl QueryBuilder {
             patterns: first_match.patterns,
             predicate: first_match.predicate,
             extra_matches: self.initial_matches.into_iter().skip(1).collect(),
-            unwinds: Vec::new(),
-            post_unwind_matches: Vec::new(),
+            unwinds: self.unwinds,
+            post_unwind_matches: self.post_unwind_matches,
             with: self.with,
             with_predicate: self.with_predicate,
             with_order_by: self.with_order_by,
             with_skip: self.with_skip,
             with_limit: self.with_limit,
-            post_with_unwinds: Vec::new(),
+            post_with_unwinds: self.post_with_unwinds,
             post_with_matches: self.post_with_matches,
             post_with_with: self.second_with,
             post_with_with_predicate: self.second_with_predicate,
             post_with_with_order_by: self.second_with_order_by,
             post_with_with_skip: self.second_with_skip,
             post_with_with_limit: self.second_with_limit,
-            post_with_with_unwinds: Vec::new(),
+            post_with_with_unwinds: self.post_second_with_unwinds,
             post_with_with_matches: self.post_second_with_matches,
             post_with_with_calls: Vec::new(),
             calls: Vec::new(),
@@ -131,6 +551,11 @@ impl QueryBuilder {
             Clause::OrderBy(items) => self.push_order_by(items),
             Clause::Skip(expression) => self.push_row_count(expression, false),
             Clause::Limit(expression) => self.push_row_count(expression, true),
+            Clause::Unwind(clause) => self.push_unwind(clause),
+            Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
+            Clause::Merge(_) => Err(Error::UnsupportedWriteQuery("MERGE".to_string())),
+            Clause::Set(_) => Err(Error::UnsupportedWriteQuery("SET".to_string())),
+            Clause::Delete(_) => Err(Error::UnsupportedWriteQuery("DELETE".to_string())),
         }
     }
 
@@ -139,26 +564,66 @@ impl QueryBuilder {
             return Err(Error::Parse("MATCH cannot appear after RETURN".to_string()));
         }
         let clause = convert_match(clause)?;
-        let matches = match self.scope {
-            Scope::Initial => &mut self.initial_matches,
-            Scope::AfterWith => &mut self.post_with_matches,
-            Scope::AfterSecondWith => &mut self.post_second_with_matches,
+        let (target, matches) = match self.scope {
+            Scope::Initial if self.unwinds.is_empty() => {
+                (MatchTarget::Initial, &mut self.initial_matches)
+            }
+            Scope::Initial => (MatchTarget::PostUnwind, &mut self.post_unwind_matches),
+            Scope::AfterWith => (MatchTarget::PostWith, &mut self.post_with_matches),
+            Scope::AfterSecondWith => (
+                MatchTarget::PostSecondWith,
+                &mut self.post_second_with_matches,
+            ),
             Scope::Returned => unreachable!(),
         };
         matches.push(clause);
-        self.predicate_target = Some(PredicateTarget::Match(self.scope, matches.len() - 1));
+        self.predicate_target = Some(PredicateTarget::Match(target, matches.len() - 1));
+        Ok(())
+    }
+
+    fn push_unwind(&mut self, clause: CypherUnwindClause) -> Result<()> {
+        let unwind = UnwindClause {
+            expression: convert_expression(clause.expr)?,
+            variable: clause.alias,
+        };
+        match self.scope {
+            Scope::Initial if !self.post_unwind_matches.is_empty() => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "UNWIND after a post-UNWIND MATCH".to_string(),
+                ));
+            }
+            Scope::Initial => self.unwinds.push(unwind),
+            Scope::AfterWith if !self.post_with_matches.is_empty() => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "UNWIND after MATCH in a WITH scope".to_string(),
+                ));
+            }
+            Scope::AfterWith => self.post_with_unwinds.push(unwind),
+            Scope::AfterSecondWith if !self.post_second_with_matches.is_empty() => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "UNWIND after MATCH in a second WITH scope".to_string(),
+                ));
+            }
+            Scope::AfterSecondWith => self.post_second_with_unwinds.push(unwind),
+            Scope::Returned => {
+                return Err(Error::Parse(
+                    "UNWIND cannot appear after RETURN".to_string(),
+                ));
+            }
+        }
+        self.predicate_target = None;
         Ok(())
     }
 
     fn push_where(&mut self, expression: Expr) -> Result<()> {
         let predicate = convert_predicate(expression)?;
         match self.predicate_target.take() {
-            Some(PredicateTarget::Match(scope, index)) => {
-                let matches = match scope {
-                    Scope::Initial => &mut self.initial_matches,
-                    Scope::AfterWith => &mut self.post_with_matches,
-                    Scope::AfterSecondWith => &mut self.post_second_with_matches,
-                    Scope::Returned => unreachable!(),
+            Some(PredicateTarget::Match(target, index)) => {
+                let matches = match target {
+                    MatchTarget::Initial => &mut self.initial_matches,
+                    MatchTarget::PostUnwind => &mut self.post_unwind_matches,
+                    MatchTarget::PostWith => &mut self.post_with_matches,
+                    MatchTarget::PostSecondWith => &mut self.post_second_with_matches,
                 };
                 matches[index].predicate = Some(predicate);
             }

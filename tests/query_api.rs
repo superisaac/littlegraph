@@ -167,6 +167,209 @@ fn matches_multiple_patterns() {
 }
 
 #[test]
+fn unwinds_lists_and_matches_after_unwind() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+    let values = graph
+        .query(
+            "UNWIND [3, 1, 2] AS value RETURN value ORDER BY value",
+            Params::new(),
+        )
+        .expect("unwind values");
+    let names = graph
+        .query(
+            "UNWIND ['Alice', 'Carol'] AS name \
+             MATCH (n:Person {name: name}) RETURN n.name ORDER BY n.name",
+            Params::new(),
+        )
+        .expect("match after unwind");
+
+    assert_eq!(
+        values.rows,
+        [
+            Record {
+                values: vec![Value::Integer(1)]
+            },
+            Record {
+                values: vec![Value::Integer(2)]
+            },
+            Record {
+                values: vec![Value::Integer(3)]
+            },
+        ]
+    );
+    assert_eq!(
+        names.rows,
+        [
+            Record {
+                values: vec![Value::String("Alice".to_string())]
+            },
+            Record {
+                values: vec![Value::String("Carol".to_string())]
+            },
+        ]
+    );
+}
+
+#[test]
+fn creates_and_merges_nodes() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+    let created = graph
+        .query(
+            "CREATE (n:Person {name: 'Dave', age: 22}) RETURN n.name, n.age",
+            Params::new(),
+        )
+        .expect("create node");
+    let first_merge = graph
+        .query(
+            "MERGE (n:Person {name: 'Eve'}) \
+             ON CREATE SET n.created = true ON MATCH SET n.seen = true \
+             RETURN n.created, n.seen",
+            Params::new(),
+        )
+        .expect("merge new node");
+    let second_merge = graph
+        .query(
+            "MERGE (n:Person {name: 'Eve'}) \
+             ON CREATE SET n.created = true ON MATCH SET n.seen = true \
+             RETURN n.created, n.seen",
+            Params::new(),
+        )
+        .expect("merge existing node");
+
+    assert_eq!(
+        created.rows[0].values,
+        [Value::String("Dave".to_string()), Value::Integer(22)]
+    );
+    assert_eq!(
+        first_merge.rows[0].values,
+        [Value::Boolean(true), Value::Null]
+    );
+    assert_eq!(
+        second_merge.rows[0].values,
+        [Value::Boolean(true), Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn creates_and_merges_relationships() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+    let created = graph
+        .query(
+            "MATCH (a:Person {name: 'Bob'}) MATCH (b:Person {name: 'Carol'}) \
+             CREATE (a)-[r:KNOWS {since: 2025}]->(b) RETURN r.since",
+            Params::new(),
+        )
+        .expect("create relationship");
+    let merged = graph
+        .query(
+            "MATCH (a:Person {name: 'Bob'}) MATCH (b:Person {name: 'Carol'}) \
+             MERGE (a)-[r:KNOWS {since: 2025}]->(b) RETURN r.since",
+            Params::new(),
+        )
+        .expect("merge relationship");
+
+    assert_eq!(created.rows[0].values, [Value::Integer(2025)]);
+    assert_eq!(merged.rows[0].values, [Value::Integer(2025)]);
+}
+
+#[test]
+fn sets_and_removes_properties_and_labels() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+    let updated = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) \
+             SET n.age = 31, n:Employee RETURN n.age",
+            Params::new(),
+        )
+        .expect("set property and label");
+    graph
+        .query(
+            "MATCH (n:Employee {name: 'Alice'}) REMOVE n.age, n:Employee",
+            Params::new(),
+        )
+        .expect("remove property and label");
+    let after_remove = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) RETURN n.age",
+            Params::new(),
+        )
+        .expect("query removed property");
+    let employee = graph
+        .query(
+            "MATCH (n:Employee {name: 'Alice'}) RETURN n.name",
+            Params::new(),
+        )
+        .expect("query removed label");
+
+    assert_eq!(updated.rows[0].values, [Value::Integer(31)]);
+    assert_eq!(after_remove.rows[0].values, [Value::Null]);
+    assert!(employee.rows.is_empty());
+}
+
+#[test]
+fn merges_and_replaces_property_maps() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+    let merged = graph
+        .query(
+            "MATCH (n:Person {name: 'Bob'}) \
+             SET n += {score: 7, active: null} RETURN n.score, n.active",
+            Params::new(),
+        )
+        .expect("merge properties");
+    let replaced = graph
+        .query(
+            "MATCH (n:Person {name: 'Bob'}) \
+             SET n = {name: 'Bob', score: 8} RETURN n.score, n.age",
+            Params::new(),
+        )
+        .expect("replace properties");
+
+    assert_eq!(merged.rows[0].values, [Value::Integer(7), Value::Null]);
+    assert_eq!(replaced.rows[0].values, [Value::Integer(8), Value::Null]);
+}
+
+#[test]
+fn deletes_matched_entities() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+    graph
+        .query(
+            "CREATE (n:Person {name: 'Dave'}) RETURN n.name",
+            Params::new(),
+        )
+        .expect("create node");
+    graph
+        .query("MATCH (n:Person {name: 'Dave'}) DELETE n", Params::new())
+        .expect("delete node");
+    let result = graph
+        .query(
+            "MATCH (n:Person {name: 'Dave'}) RETURN n.name",
+            Params::new(),
+        )
+        .expect("query deleted node");
+    graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) DETACH DELETE n",
+            Params::new(),
+        )
+        .expect("detach delete node");
+    let detached = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) RETURN n.name",
+            Params::new(),
+        )
+        .expect("query detach deleted node");
+
+    assert!(result.rows.is_empty());
+    assert!(detached.rows.is_empty());
+}
+
+#[test]
 fn rejects_unbound_variables() {
     let fixture = Fixture::new();
     let error = fixture
@@ -182,7 +385,7 @@ fn reports_cypher_rs_parse_errors() {
     let fixture = Fixture::new();
     let error = fixture
         .graph()
-        .query("CREATE (n:Person)", Params::new())
+        .query("MATCH (", Params::new())
         .expect_err("unsupported syntax");
 
     assert!(matches!(error, Error::Parse(message) if message.contains("parse error")));
