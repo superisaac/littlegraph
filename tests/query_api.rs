@@ -1,8 +1,53 @@
 use std::fs;
-use std::path::Path;
 
 use littlegraph::{Error, Graph, Params, Record, Value};
 use tempfile::TempDir;
+
+#[test]
+fn loads_cypher_files_with_multiple_statements() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let graph_path = dir.path().join("graph.cyp");
+    fs::write(
+        &graph_path,
+        "CREATE (:Note {text: 'first; note'}); CREATE (:Note {text: 'second'})",
+    )
+    .expect("write graph");
+
+    let mut graph = Graph::load(&graph_path).expect("load graph");
+    let result = graph
+        .query(
+            "MATCH (n:Note) RETURN n.text ORDER BY n.text",
+            Params::new(),
+        )
+        .expect("query notes");
+
+    assert_eq!(
+        result.rows,
+        [
+            Record {
+                values: vec![Value::String("first; note".to_string())]
+            },
+            Record {
+                values: vec![Value::String("second".to_string())]
+            }
+        ]
+    );
+}
+
+#[test]
+fn reports_the_failing_cypher_file_statement() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let graph_path = dir.path().join("graph.cyp");
+    fs::write(&graph_path, "CREATE (:Note); INVALID QUERY;").expect("write graph");
+
+    let error = Graph::load(&graph_path).expect_err("invalid graph file");
+    assert!(matches!(
+        error,
+        Error::Parse(message)
+            if message.contains(&graph_path.display().to_string())
+                && message.contains("statement 2")
+    ));
+}
 
 #[test]
 fn returns_static_expressions_and_parameters() {
@@ -393,42 +438,31 @@ fn reports_cypher_rs_parse_errors() {
 
 struct Fixture {
     _dir: TempDir,
-    nodes_path: std::path::PathBuf,
-    relationships_path: std::path::PathBuf,
+    graph_path: std::path::PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("create temp dir");
-        let nodes_path = dir.path().join("nodes.jsonl");
-        let relationships_path = dir.path().join("relationships.jsonl");
-        write(
-            &nodes_path,
-            [
-                r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice","age":30,"active":true}}"#,
-                r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob","age":17,"active":true}}"#,
-                r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol","age":41}}"#,
-            ],
-        );
-        write(
-            &relationships_path,
-            [
-                r#"{"id":"knows-1","start":"alice","end":"bob","type":"KNOWS","properties":{"since":2020}}"#,
-                r#"{"id":"likes-1","start":"carol","end":"alice","type":"LIKES","properties":{"reason":"mentor"}}"#,
-            ],
-        );
+        let graph_path = dir.path().join("graph.cyp");
+        fs::write(
+            &graph_path,
+            r#"
+CREATE (:Person {id: 'alice', name: 'Alice', age: 30, active: true});
+CREATE (:Person {id: 'bob', name: 'Bob', age: 17, active: true});
+CREATE (:Person {id: 'carol', name: 'Carol', age: 41});
+MATCH (a:Person {id: 'alice'}), (b:Person {id: 'bob'}) CREATE (a)-[:KNOWS {since: 2020}]->(b);
+MATCH (c:Person {id: 'carol'}), (a:Person {id: 'alice'}) CREATE (c)-[:LIKES {reason: 'mentor'}]->(a);
+"#,
+        )
+        .expect("write fixture");
         Self {
             _dir: dir,
-            nodes_path,
-            relationships_path,
+            graph_path,
         }
     }
 
     fn graph(&self) -> Graph {
-        Graph::load(&self.nodes_path, &self.relationships_path).expect("load graph")
+        Graph::load(&self.graph_path).expect("load graph")
     }
-}
-
-fn write(path: &Path, lines: impl IntoIterator<Item = &'static str>) {
-    fs::write(path, lines.into_iter().collect::<Vec<_>>().join("\n")).expect("write fixture");
 }

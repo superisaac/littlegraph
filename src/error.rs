@@ -3,8 +3,8 @@ use std::io;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("failed to load JSONL data: {0}")]
-    JsonlLoad(String),
+    #[error("failed to load data: {0}")]
+    DataLoad(String),
     #[error("invalid graph reference: {0}")]
     InvalidGraphReference(String),
     #[error("failed to parse Cypher query: {0}")]

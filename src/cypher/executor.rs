@@ -5885,11 +5885,6 @@ fn storage_relationship(
 // cypher-rs-backed public query path is covered by tests/query_api.rs.
 #[cfg(all(test, any()))]
 mod tests {
-    use std::fs;
-    use std::path::Path;
-
-    use tempfile::TempDir;
-
     use crate::api::{Params, Record};
     use crate::cypher::parser::parse_query;
     use crate::cypher::planner::plan;
@@ -7088,45 +7083,73 @@ mod tests {
     }
 
     struct Fixture {
-        _dir: TempDir,
         storage: Storage,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let dir = tempfile::tempdir().expect("create temp dir");
-            let nodes_path = dir.path().join("nodes.jsonl");
-            let relationships_path = dir.path().join("relationships.jsonl");
-
-            write(
-                &nodes_path,
-                [
-                    r#"{"id":"alice","labels":["Person"],"properties":{"name":"Alice","age":30,"active":true}}"#,
-                    r#"{"id":"bob","labels":["Person"],"properties":{"name":"Bob","age":17,"active":true}}"#,
-                    r#"{"id":"carol","labels":["Person"],"properties":{"name":"Carol","age":41,"active":false,"deleted":true}}"#,
-                ],
-            );
-            write(
-                &relationships_path,
-                [
-                    r#"{"id":"knows-1","start":"alice","end":"bob","type":"KNOWS","properties":{"since":2020}}"#,
-                    r#"{"id":"likes-1","start":"carol","end":"alice","type":"LIKES","properties":{"reason":"mentor"}}"#,
-                    r#"{"id":"loop-1","start":"alice","end":"alice","type":"KNOWS","properties":{"kind":"self"}}"#,
-                ],
-            );
-
-            let storage = Storage::load(&nodes_path, &relationships_path).expect("load storage");
-
-            Self { _dir: dir, storage }
+            let mut storage = Storage::default();
+            let alice = storage
+                .create_node(
+                    vec!["Person".to_string()],
+                    props([
+                        ("name", Value::String("Alice".to_string())),
+                        ("age", Value::Integer(30)),
+                        ("active", Value::Boolean(true)),
+                    ]),
+                )
+                .expect("alice");
+            let bob = storage
+                .create_node(
+                    vec!["Person".to_string()],
+                    props([
+                        ("name", Value::String("Bob".to_string())),
+                        ("age", Value::Integer(17)),
+                        ("active", Value::Boolean(true)),
+                    ]),
+                )
+                .expect("bob");
+            let carol = storage
+                .create_node(
+                    vec!["Person".to_string()],
+                    props([
+                        ("name", Value::String("Carol".to_string())),
+                        ("age", Value::Integer(41)),
+                        ("active", Value::Boolean(false)),
+                        ("deleted", Value::Boolean(true)),
+                    ]),
+                )
+                .expect("carol");
+            storage
+                .create_relationship(
+                    alice,
+                    bob,
+                    "KNOWS".to_string(),
+                    props([("since", Value::Integer(2020))]),
+                )
+                .expect("knows");
+            storage
+                .create_relationship(
+                    carol,
+                    alice,
+                    "LIKES".to_string(),
+                    props([("reason", Value::String("mentor".to_string()))]),
+                )
+                .expect("likes");
+            storage
+                .create_relationship(
+                    alice,
+                    alice,
+                    "KNOWS".to_string(),
+                    props([("kind", Value::String("self".to_string()))]),
+                )
+                .expect("loop");
+            Self { storage }
         }
 
         fn storage(&self) -> Storage {
             self.storage.clone()
         }
-    }
-
-    fn write(path: &Path, lines: impl IntoIterator<Item = &'static str>) {
-        fs::write(path, lines.into_iter().collect::<Vec<_>>().join("\n")).expect("write fixture");
     }
 
     fn props(items: impl IntoIterator<Item = (&'static str, Value)>) -> crate::value::Properties {

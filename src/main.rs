@@ -21,14 +21,13 @@ fn run() -> littlegraph::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     };
 
-    let mut graph = Graph::load(&paths.nodes_path, &paths.relationships_path)?;
+    let mut graph = Graph::load(&paths.cypher_path)?;
     littlegraph::console::run_repl(&mut graph)?;
     Ok(ExitCode::SUCCESS)
 }
 
 struct GraphPaths {
-    nodes_path: PathBuf,
-    relationships_path: PathBuf,
+    cypher_path: PathBuf,
 }
 
 fn graph_paths_from_args(args: &[String]) -> Option<GraphPaths> {
@@ -38,8 +37,7 @@ fn graph_paths_from_args(args: &[String]) -> Option<GraphPaths> {
 
     let graph_dir = PathBuf::from(&args[1]);
     Some(GraphPaths {
-        nodes_path: graph_dir.join("nodes.jsonl"),
-        relationships_path: graph_dir.join("relationships.jsonl"),
+        cypher_path: graph_dir.join("graph.cyp"),
     })
 }
 
@@ -48,16 +46,12 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn resolves_fixed_jsonl_filenames_from_graph_directory() {
+    fn resolves_fixed_cypher_filename_from_graph_directory() {
         let paths =
             super::graph_paths_from_args(&["littlegraph".to_string(), "/data/graph".to_string()])
                 .expect("graph directory argument");
 
-        assert_eq!(paths.nodes_path, PathBuf::from("/data/graph/nodes.jsonl"));
-        assert_eq!(
-            paths.relationships_path,
-            PathBuf::from("/data/graph/relationships.jsonl")
-        );
+        assert_eq!(paths.cypher_path, PathBuf::from("/data/graph/graph.cyp"));
     }
 
     #[test]
@@ -65,8 +59,8 @@ mod tests {
         assert!(super::graph_paths_from_args(&["littlegraph".to_string()]).is_none());
         assert!(super::graph_paths_from_args(&[
             "littlegraph".to_string(),
-            "nodes.jsonl".to_string(),
-            "relationships.jsonl".to_string(),
+            "graph.cyp".to_string(),
+            "extra".to_string(),
         ])
         .is_none());
     }

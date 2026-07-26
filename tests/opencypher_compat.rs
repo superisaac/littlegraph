@@ -5,27 +5,18 @@ use littlegraph::{Graph, Params, Record, Value};
 #[test]
 fn supported_opencypher_scenarios_pass() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let nodes = dir.path().join("nodes.jsonl");
-    let relationships = dir.path().join("relationships.jsonl");
+    let graph_path = dir.path().join("graph.cyp");
     fs::write(
-        &nodes,
-        [
-            r#"{"id":"alice","labels":["User"],"properties":{"name":"Alice","active":true}}"#,
-            r#"{"id":"bob","labels":["User"],"properties":{"name":"Bob","active":false}}"#,
-            r#"{"id":"carol","labels":["User"],"properties":{"name":"Carol"}}"#,
-        ]
-        .join("\n"),
+        &graph_path,
+        r#"
+CREATE (:User {id: 'alice', name: 'Alice', active: true});
+CREATE (:User {id: 'bob', name: 'Bob', active: false});
+CREATE (:User {id: 'carol', name: 'Carol'});
+MATCH (a:User {id: 'alice'}), (b:User {id: 'bob'}) CREATE (a)-[:FRIEND {since: 2020}]->(b);
+MATCH (b:User {id: 'bob'}), (c:User {id: 'carol'}) CREATE (b)-[:FRIEND {since: 2021}]->(c);
+"#,
     )
-    .expect("nodes");
-    fs::write(
-        &relationships,
-        [
-            r#"{"id":"friend-1","start":"alice","end":"bob","type":"FRIEND","properties":{"since":2020}}"#,
-            r#"{"id":"friend-2","start":"bob","end":"carol","type":"FRIEND","properties":{"since":2021}}"#,
-        ]
-        .join("\n"),
-    )
-    .expect("relationships");
+    .expect("graph");
 
     let scenarios = [
         (
@@ -49,7 +40,7 @@ fn supported_opencypher_scenarios_pass() {
     ];
 
     for (query, expected) in scenarios {
-        let mut graph = Graph::load(&nodes, &relationships).expect("graph");
+        let mut graph = Graph::load(&graph_path).expect("graph");
         let result = graph.query(query, Params::new()).expect(query);
         assert_eq!(result.rows, expected, "{query}");
     }

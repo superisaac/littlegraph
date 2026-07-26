@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
 use regex::Regex;
@@ -57,12 +58,24 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub fn load(
-        nodes_path: impl AsRef<Path>,
-        relationships_path: impl AsRef<Path>,
-    ) -> Result<Self> {
-        let storage = Storage::load(nodes_path, relationships_path)?;
-        Ok(Self { storage })
+    /// Load a graph by executing the Cypher statements in a `.cyp` file.
+    /// Statements are separated by semicolons; semicolons inside quoted
+    /// strings are preserved.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let input = fs::read_to_string(path)?;
+        let mut graph = Self::default();
+        for (index, statement) in split_cypher_statements(&input).into_iter().enumerate() {
+            if let Err(error) = graph.query(&statement, Params::new()) {
+                return Err(Error::Parse(format!(
+                    "{} statement {}: {}",
+                    path.display(),
+                    index + 1,
+                    error
+                )));
+            }
+        }
+        Ok(graph)
     }
 
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
@@ -618,6 +631,45 @@ impl Graph {
 
         Ok(QueryResult { columns, rows })
     }
+}
+
+fn split_cypher_statements(input: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+
+    for character in input.chars() {
+        if let Some(delimiter) = quote {
+            current.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            ';' => {
+                if !current.trim().is_empty() {
+                    statements.push(current.trim().to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        statements.push(current.trim().to_string());
+    }
+    statements
 }
 
 fn create_properties(node: &NodePattern, params: &Params) -> Result<Properties> {

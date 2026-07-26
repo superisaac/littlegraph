@@ -95,13 +95,13 @@ fn number_from_json(value: serde_json::Number) -> Result<Value> {
 
     let raw = value.to_string();
     if value.as_u64().is_some() || !raw.contains(['.', 'e', 'E']) {
-        return Err(Error::JsonlLoad(format!("unsupported JSON number {value}")));
+        return Err(Error::DataLoad(format!("unsupported JSON number {value}")));
     }
 
     value
         .as_f64()
         .map(Value::Float)
-        .ok_or_else(|| Error::JsonlLoad(format!("unsupported JSON number {value}")))
+        .ok_or_else(|| Error::DataLoad(format!("unsupported JSON number {value}")))
 }
 
 pub type Properties = BTreeMap<String, Value>;
