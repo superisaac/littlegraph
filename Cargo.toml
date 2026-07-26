@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-cypher-rs = { git = "https://github.com/superisaac/cypher-rs.git", rev = "9e7752e8c4c3bf4ee3f2f67a6706cac02b05c1dc" }
+cypher-rs = { git = "https://github.com/superisaac/cypher-rs.git", tag = "1.0.0" }
 regex = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }

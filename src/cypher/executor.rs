@@ -15,6 +15,7 @@ use crate::cypher::ast::{
 use crate::cypher::planner::Plan;
 use crate::error::{Error, Result};
 use crate::storage::{Node, NodeId, Relationship, RelationshipId, Storage};
+use crate::storage_interface::StorageInterface;
 use crate::value::{NodeValue, PathValue, RelationshipValue, Value};
 
 #[derive(Clone, Debug, Default)]
@@ -44,7 +45,7 @@ impl Binding {
 
 type Row = BTreeMap<String, Binding>;
 
-pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryResult> {
+pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> Result<QueryResult> {
     let match_clauses = plan_match_clauses(&plan);
     for clause in &match_clauses {
         for pattern in &clause.patterns {
@@ -170,7 +171,7 @@ pub fn execute(storage: &Storage, plan: Plan, params: &Params) -> Result<QueryRe
 }
 
 fn apply_call_subquery(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: Vec<Row>,
     call: &crate::cypher::planner::PlannedCallSubquery,
@@ -273,7 +274,7 @@ fn apply_call_subquery(
 }
 
 fn apply_unwind_clause(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: Vec<Row>,
     unwind: &crate::cypher::ast::UnwindClause,
@@ -302,7 +303,7 @@ fn apply_unwind_clause(
 }
 
 fn apply_with_projection(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: Vec<Row>,
     with: &crate::cypher::planner::PlannedWithProjection,
@@ -342,7 +343,7 @@ fn apply_with_projection(
 }
 
 fn apply_with_aggregate_projection(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: Vec<Row>,
     with: &crate::cypher::planner::PlannedWithProjection,
@@ -384,7 +385,7 @@ fn apply_with_aggregate_projection(
 }
 
 fn filter_with_predicate(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: &mut Vec<Row>,
     predicate: Option<&Predicate>,
@@ -414,7 +415,7 @@ fn apply_row_limit(rows: &mut Vec<Row>, limit: Option<&RowCount>, params: &Param
 }
 
 fn apply_row_order_by(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: &mut Vec<Row>,
     order_by: &[OrderItem],
@@ -444,7 +445,7 @@ fn apply_row_order_by(
 }
 
 fn apply_return_row_order_by(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     rows: &mut Vec<Row>,
     returns: &[ReturnItem],
@@ -510,7 +511,7 @@ fn apply_row_skip(rows: &mut Vec<Row>, skip: Option<&RowCount>, params: &Params)
 }
 
 fn project_with_aggregate_group(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     group: &AggregateGroup,
     items: &[ReturnItem],
@@ -563,7 +564,7 @@ fn project_with_aggregate_group(
 }
 
 fn project_with_row(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     row: Row,
     items: &[ReturnItem],
@@ -633,7 +634,7 @@ fn plan_match_clauses(plan: &Plan) -> Vec<MatchClause> {
 }
 
 fn apply_match_clause(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     input_rows: Vec<Row>,
     clause: &MatchClause,
@@ -686,7 +687,7 @@ fn apply_match_clause(
 }
 
 fn match_pattern(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     input_row: &Row,
     pattern: &Pattern,
@@ -760,7 +761,7 @@ fn match_pattern(
 }
 
 fn evaluate_pattern_comprehension_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     pattern: &Pattern,
     predicate: Option<&Predicate>,
@@ -795,7 +796,7 @@ struct ShortestPathState {
 }
 
 fn match_shortest_path_pattern(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     input_row: &Row,
     pattern: &Pattern,
@@ -878,7 +879,7 @@ fn match_shortest_path_pattern(
 }
 
 fn match_multi_segment_shortest_path_pattern(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     input_row: &Row,
     pattern: &Pattern,
@@ -959,7 +960,7 @@ fn shortest_path_internal_relationship_variable(index: usize) -> String {
 }
 
 fn fixed_length_shortest_paths_from(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     chain: &crate::cypher::ast::PatternChain,
     start_id: NodeId,
@@ -1008,7 +1009,7 @@ fn fixed_length_shortest_paths_from(
 }
 
 fn shortest_paths_from(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     chain: &crate::cypher::ast::PatternChain,
     start_id: NodeId,
@@ -1418,7 +1419,7 @@ fn validate_in_list_parameter_ref(list: &Expression, params: &Params) -> Result<
     }
 }
 
-fn start_node_ids(storage: &Storage, pattern: &NodePattern) -> Vec<NodeId> {
+fn start_node_ids(storage: &dyn StorageInterface, pattern: &NodePattern) -> Vec<NodeId> {
     pattern.labels.first().map_or_else(
         || storage.node_ids(),
         |label| storage.nodes_with_label(label).to_vec(),
@@ -1426,7 +1427,7 @@ fn start_node_ids(storage: &Storage, pattern: &NodePattern) -> Vec<NodeId> {
 }
 
 fn start_node_ids_for_row(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     pattern: &NodePattern,
 ) -> Result<Vec<NodeId>> {
@@ -1451,7 +1452,7 @@ fn start_node_ids_for_row(
 }
 
 fn relationship_ids_for_direction(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     source_id: NodeId,
     direction: Direction,
 ) -> Vec<RelationshipId> {
@@ -1476,7 +1477,7 @@ fn relationship_ids_for_direction(
 }
 
 fn expand_fixed_length_chain(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     chain: &crate::cypher::ast::PatternChain,
     row: &Row,
@@ -1522,7 +1523,7 @@ fn expand_fixed_length_chain(
 }
 
 fn expand_variable_length_chain(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     chain: &crate::cypher::ast::PatternChain,
     row: &Row,
@@ -1546,7 +1547,7 @@ fn expand_variable_length_chain(
 }
 
 fn expand_variable_length_from(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     params: &Params,
     chain: &crate::cypher::ast::PatternChain,
     row: &Row,
@@ -1642,7 +1643,7 @@ fn endpoint_for_direction(
 }
 
 fn node_matches(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     node: &Node,
     pattern: &NodePattern,
@@ -1660,7 +1661,7 @@ fn node_matches(
 }
 
 fn relationship_matches(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     relationship: &Relationship,
     pattern: &RelationshipPattern,
@@ -1685,7 +1686,7 @@ fn relationship_matches(
 }
 
 fn properties_match(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     properties: &crate::value::Properties,
     predicates: &[PropertyPredicate],
@@ -2068,7 +2069,7 @@ fn evaluate_static_operand(operand: &Operand, params: &Params) -> Result<Value> 
 }
 
 fn evaluate_row_expression(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     expression: &Expression,
     params: &Params,
@@ -3162,7 +3163,7 @@ fn evaluate_float_arithmetic(left: f64, right: f64, operator: ArithmeticOperator
 }
 
 fn evaluate_predicate(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     predicate: &Predicate,
     params: &Params,
@@ -3224,7 +3225,7 @@ fn evaluate_predicate(
 }
 
 fn evaluate_exists_subquery(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     matches: &[MatchClause],
     params: &Params,
@@ -3241,7 +3242,7 @@ fn evaluate_exists_subquery(
 }
 
 fn evaluate_pattern_predicate(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     pattern: &Pattern,
     params: &Params,
@@ -3429,7 +3430,7 @@ fn evaluate_reduce_value(
 }
 
 fn evaluate_row_expression_with_local(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     expression: &Expression,
     variable: &str,
@@ -3453,7 +3454,7 @@ fn evaluate_expression_with_local(
 }
 
 fn evaluate_row_predicate_with_local(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     predicate: &Predicate,
     variable: &str,
@@ -3538,7 +3539,7 @@ fn evaluate_row_predicate_with_local(
 }
 
 fn evaluate_row_operand_with_local(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     operand: &Operand,
     variable: &str,
@@ -3646,7 +3647,7 @@ fn evaluate_operand_with_local(
 }
 
 fn evaluate_operand(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     operand: &Operand,
     params: &Params,
@@ -3671,7 +3672,12 @@ fn evaluate_operand(
     }
 }
 
-fn property_value(storage: &Storage, row: &Row, variable: &str, key: &str) -> Result<Value> {
+fn property_value(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    variable: &str,
+    key: &str,
+) -> Result<Value> {
     match row.get(variable) {
         Some(Binding::Null) => Ok(Value::Null),
         Some(Binding::Node(node_id)) => Ok(storage_node(storage, *node_id)?
@@ -3694,7 +3700,7 @@ fn property_value(storage: &Storage, row: &Row, variable: &str, key: &str) -> Re
     }
 }
 
-fn binding_value(storage: &Storage, row: &Row, variable: &str) -> Result<Value> {
+fn binding_value(storage: &dyn StorageInterface, row: &Row, variable: &str) -> Result<Value> {
     match row.get(variable) {
         Some(Binding::Null) => Ok(Value::Null),
         Some(Binding::Node(node_id)) => Ok(node_value(storage_node(storage, *node_id)?)),
@@ -3944,7 +3950,7 @@ fn bind_relationship(
     bind(row, variable, Binding::Relationship(relationship_id))
 }
 
-fn bind_path(storage: &Storage, row: &mut Row, pattern: &Pattern) -> Result<()> {
+fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -> Result<()> {
     let Some(variable) = &pattern.variable else {
         return Ok(());
     };
@@ -4088,7 +4094,7 @@ fn push_unique_variable(variables: &mut Vec<String>, variable: Option<&String>) 
 }
 
 fn project_row(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     returns: &[ReturnItem],
     params: &Params,
@@ -4158,7 +4164,7 @@ struct AggregateProjection {
 }
 
 fn project_aggregate_rows(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     returns: &[ReturnItem],
     order_by: &[OrderItem],
@@ -4183,7 +4189,7 @@ fn project_aggregate_rows(
 }
 
 fn aggregate_groups(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     group_items: &[&ReturnItem],
     params: &Params,
@@ -4218,7 +4224,7 @@ fn aggregate_groups(
 }
 
 fn aggregate_projection(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     group: &AggregateGroup,
     returns: &[ReturnItem],
     order_by: &[OrderItem],
@@ -4254,7 +4260,7 @@ fn aggregate_projection(
 }
 
 fn aggregate_order_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     group: &AggregateGroup,
     returns: &[ReturnItem],
     record: &Record,
@@ -4274,7 +4280,7 @@ fn aggregate_order_value(
 }
 
 fn aggregate_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &ReturnExpression,
     params: &Params,
@@ -4370,7 +4376,7 @@ fn sort_aggregate_projections(projections: &mut [AggregateProjection], order_by:
 }
 
 fn count_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &ReturnExpression,
     params: &Params,
@@ -4460,7 +4466,7 @@ fn count_value(
 }
 
 fn count_property_values(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     variable: &str,
     key: &str,
@@ -4475,7 +4481,7 @@ fn count_property_values(
 }
 
 fn count_distinct_property_values(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     variable: &str,
     key: &str,
@@ -4494,7 +4500,7 @@ fn count_distinct_property_values(
 }
 
 fn count_expression_values(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4506,7 +4512,7 @@ fn count_expression_values(
 }
 
 fn count_distinct_expression_values(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4521,7 +4527,12 @@ fn count_distinct_expression_values(
     Ok(seen.len())
 }
 
-fn sum_property_value(storage: &Storage, rows: &[Row], variable: &str, key: &str) -> Result<Value> {
+fn sum_property_value(
+    storage: &dyn StorageInterface,
+    rows: &[Row],
+    variable: &str,
+    key: &str,
+) -> Result<Value> {
     let mut integer_sum = 0_i64;
     let mut float_sum = 0.0_f64;
     let mut saw_float = false;
@@ -4563,7 +4574,7 @@ fn sum_property_value(storage: &Storage, rows: &[Row], variable: &str, key: &str
 }
 
 fn sum_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4606,7 +4617,7 @@ fn sum_expression_value(
 }
 
 fn sum_distinct_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4624,7 +4635,12 @@ fn sum_distinct_expression_value(
     )
 }
 
-fn avg_property_value(storage: &Storage, rows: &[Row], variable: &str, key: &str) -> Result<Value> {
+fn avg_property_value(
+    storage: &dyn StorageInterface,
+    rows: &[Row],
+    variable: &str,
+    key: &str,
+) -> Result<Value> {
     let mut sum = 0.0_f64;
     let mut count = 0_usize;
 
@@ -4658,7 +4674,7 @@ fn avg_property_value(storage: &Storage, rows: &[Row], variable: &str, key: &str
 }
 
 fn avg_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4693,7 +4709,7 @@ fn avg_expression_value(
 }
 
 fn avg_distinct_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4712,7 +4728,7 @@ fn avg_distinct_expression_value(
 }
 
 fn distinct_expression_values(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4734,7 +4750,7 @@ enum MinMax {
 }
 
 fn min_max_property_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     variable: &str,
     key: &str,
@@ -4769,7 +4785,7 @@ fn min_max_property_value(
 }
 
 fn min_max_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4801,7 +4817,7 @@ fn min_max_expression_value(
 }
 
 fn collect_property_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     variable: &str,
     key: &str,
@@ -4819,7 +4835,11 @@ fn collect_property_value(
     Ok(Value::List(values))
 }
 
-fn collect_variable_value(storage: &Storage, rows: &[Row], variable: &str) -> Result<Value> {
+fn collect_variable_value(
+    storage: &dyn StorageInterface,
+    rows: &[Row],
+    variable: &str,
+) -> Result<Value> {
     rows.iter()
         .filter_map(|row| row.get(variable))
         .filter(|binding| !binding.is_null())
@@ -4829,7 +4849,7 @@ fn collect_variable_value(storage: &Storage, rows: &[Row], variable: &str) -> Re
 }
 
 fn collect_distinct_variable_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     variable: &str,
 ) -> Result<Value> {
@@ -4850,7 +4870,7 @@ fn collect_distinct_variable_value(
 }
 
 fn collect_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4863,7 +4883,7 @@ fn collect_expression_value(
 }
 
 fn collect_distinct_expression_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     expression: &Expression,
     params: &Params,
@@ -4879,7 +4899,7 @@ fn collect_distinct_expression_value(
 }
 
 fn collect_distinct_property_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     rows: &[Row],
     variable: &str,
     key: &str,
@@ -4897,7 +4917,12 @@ fn collect_distinct_property_value(
     Ok(Value::List(values))
 }
 
-fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params) -> Result<Value> {
+fn project_item(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    item: &ReturnItem,
+    params: &Params,
+) -> Result<Value> {
     match &item.expression {
         ReturnExpression::Star => Err(Error::Execution(
             "RETURN * should be expanded before execution".to_string(),
@@ -5048,7 +5073,7 @@ fn project_item(storage: &Storage, row: &Row, item: &ReturnItem, params: &Params
     }
 }
 
-fn labels_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn labels_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     if binding.is_null() {
         return Ok(Value::Null);
     }
@@ -5064,7 +5089,7 @@ fn labels_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     ))
 }
 
-fn relationship_type_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn relationship_type_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     if binding.is_null() {
         return Ok(Value::Null);
     }
@@ -5078,7 +5103,7 @@ fn relationship_type_value(storage: &Storage, binding: &Binding) -> Result<Value
     Ok(Value::String(relationship.r#type.clone()))
 }
 
-fn properties_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn properties_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     match binding {
         Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(Value::Map(
@@ -5099,7 +5124,7 @@ fn properties_value(storage: &Storage, binding: &Binding) -> Result<Value> {
 }
 
 fn evaluate_map_projection_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     row: &Row,
     variable: &str,
     items: &[crate::cypher::ast::MapProjectionItem],
@@ -5144,7 +5169,10 @@ fn evaluate_map_projection_value(
     Ok(Value::Map(values))
 }
 
-fn binding_properties(storage: &Storage, binding: &Binding) -> Result<BTreeMap<String, Value>> {
+fn binding_properties(
+    storage: &dyn StorageInterface,
+    binding: &Binding,
+) -> Result<BTreeMap<String, Value>> {
     match binding {
         Binding::Null => Ok(BTreeMap::new()),
         Binding::Node(node_id) => Ok(storage_node(storage, *node_id)?.properties.clone()),
@@ -5162,7 +5190,7 @@ fn binding_properties(storage: &Storage, binding: &Binding) -> Result<BTreeMap<S
     }
 }
 
-fn keys_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn keys_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     let properties = match binding {
         Binding::Null => return Ok(Value::Null),
         Binding::Node(node_id) => &storage_node(storage, *node_id)?.properties,
@@ -5186,7 +5214,7 @@ fn keys_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     ))
 }
 
-fn element_id_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn element_id_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     match binding {
         Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(Value::String(
@@ -5227,7 +5255,7 @@ enum RelationshipEndpoint {
 }
 
 fn relationship_endpoint_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     binding: &Binding,
     endpoint: RelationshipEndpoint,
 ) -> Result<Value> {
@@ -5247,7 +5275,7 @@ fn relationship_endpoint_value(
     Ok(node_value(storage_node(storage, node_id)?))
 }
 
-fn path_nodes_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn path_nodes_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     let Binding::Path(path) = binding else {
         return Err(Error::Validation(
             "nodes() requires a path variable".to_string(),
@@ -5261,7 +5289,7 @@ fn path_nodes_value(storage: &Storage, binding: &Binding) -> Result<Value> {
         .map(Value::List)
 }
 
-fn path_relationships_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn path_relationships_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     let Binding::Path(path) = binding else {
         return Err(Error::Validation(
             "relationships() requires a path variable".to_string(),
@@ -5287,7 +5315,7 @@ fn path_length_value(binding: &Binding) -> Result<Value> {
     Ok(Value::Integer(path.relationships.len() as i64))
 }
 
-fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn binding_entity_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     match binding {
         Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(node_value(storage_node(storage, *node_id)?)),
@@ -5299,7 +5327,11 @@ fn binding_entity_value(storage: &Storage, binding: &Binding) -> Result<Value> {
     }
 }
 
-fn binding_property_value(storage: &Storage, binding: &Binding, property: &str) -> Result<Value> {
+fn binding_property_value(
+    storage: &dyn StorageInterface,
+    binding: &Binding,
+    property: &str,
+) -> Result<Value> {
     match binding {
         Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => {
@@ -5323,7 +5355,7 @@ fn binding_property_value(storage: &Storage, binding: &Binding, property: &str) 
     }
 }
 
-fn binding_value_from_binding(storage: &Storage, binding: &Binding) -> Result<Value> {
+fn binding_value_from_binding(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     match binding {
         Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(node_value(storage_node(storage, *node_id)?)),
@@ -5784,12 +5816,15 @@ fn node_value(node: &Node) -> Value {
     ))
 }
 
-fn relationship_value(storage: &Storage, relationship: &Relationship) -> Result<Value> {
+fn relationship_value(
+    storage: &dyn StorageInterface,
+    relationship: &Relationship,
+) -> Result<Value> {
     relationship_value_data(storage, relationship).map(Value::Relationship)
 }
 
 fn relationship_value_data(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     relationship: &Relationship,
 ) -> Result<RelationshipValue> {
     let start = storage_node(storage, relationship.start)?
@@ -5806,7 +5841,7 @@ fn relationship_value_data(
     ))
 }
 
-fn path_value(storage: &Storage, path: &PathBinding) -> Result<Value> {
+fn path_value(storage: &dyn StorageInterface, path: &PathBinding) -> Result<Value> {
     let nodes = path
         .nodes
         .iter()
@@ -5831,14 +5866,14 @@ fn path_value(storage: &Storage, path: &PathBinding) -> Result<Value> {
     }))
 }
 
-fn storage_node(storage: &Storage, node_id: NodeId) -> Result<&Node> {
+fn storage_node(storage: &dyn StorageInterface, node_id: NodeId) -> Result<&Node> {
     storage
         .node(node_id)
         .ok_or_else(|| Error::Execution(format!("missing node id {node_id}")))
 }
 
 fn storage_relationship(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     relationship_id: RelationshipId,
 ) -> Result<&Relationship> {
     storage

@@ -1,6 +1,7 @@
 mod api;
 mod error;
 mod storage;
+mod storage_interface;
 mod value;
 
 pub mod console;

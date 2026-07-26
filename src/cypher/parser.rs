@@ -555,7 +555,16 @@ impl QueryBuilder {
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Merge(_) => Err(Error::UnsupportedWriteQuery("MERGE".to_string())),
             Clause::Set(_) => Err(Error::UnsupportedWriteQuery("SET".to_string())),
+            Clause::Remove(_) => Err(Error::UnsupportedWriteQuery("REMOVE".to_string())),
             Clause::Delete(_) => Err(Error::UnsupportedWriteQuery("DELETE".to_string())),
+            Clause::Foreach(_) => Err(Error::UnsupportedWriteQuery("FOREACH".to_string())),
+            Clause::SchemaCommand(_) => Err(Error::UnsupportedQueryFeature(
+                "schema commands".to_string(),
+            )),
+            Clause::Start(_) => Err(Error::UnsupportedQueryFeature("START".to_string())),
+            Clause::LoadCsv(_) => Err(Error::UnsupportedQueryFeature("LOAD CSV".to_string())),
+            Clause::Call(_) => Err(Error::UnsupportedQueryFeature("CALL".to_string())),
+            Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
         }
     }
 
@@ -869,6 +878,7 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             }
         }
         Expr::Unary { op, operand } => match op {
+            CypherUnOp::Pos => convert_expression(*operand),
             CypherUnOp::Neg => Ok(Expression::Subtract(
                 Box::new(Expression::Literal(Value::Integer(0))),
                 Box::new(convert_expression(*operand)?),
@@ -877,6 +887,9 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 Expression::Predicate(Box::new(convert_unary_predicate(op, *operand)?)),
             ),
         },
+        expression => Err(Error::UnsupportedQueryFeature(format!(
+            "expression `{expression:?}`"
+        ))),
     }
 }
 
@@ -954,7 +967,9 @@ fn convert_unary_predicate(op: CypherUnOp, operand: Expr) -> Result<Predicate> {
         CypherUnOp::Not => Ok(Predicate::Not(Box::new(convert_predicate(operand)?))),
         CypherUnOp::IsNull => Ok(Predicate::IsNull(convert_expression(operand)?)),
         CypherUnOp::IsNotNull => Ok(Predicate::IsNotNull(convert_expression(operand)?)),
-        CypherUnOp::Neg => Err(Error::Parse("expected a predicate expression".to_string())),
+        CypherUnOp::Pos | CypherUnOp::Neg => {
+            Err(Error::Parse("expected a predicate expression".to_string()))
+        }
     }
 }
 

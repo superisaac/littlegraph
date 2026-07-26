@@ -40,8 +40,8 @@ dependencies = [
 
 [[package]]
 name = "cypher-rs"
-version = "0.11.0"
-source = "git+https://github.com/superisaac/cypher-rs.git?rev=9e7752e8c4c3bf4ee3f2f67a6706cac02b05c1dc#9e7752e8c4c3bf4ee3f2f67a6706cac02b05c1dc"
+version = "1.0.0"
+source = "git+https://github.com/superisaac/cypher-rs.git?tag=1.0.0#e5ca09f261211cef187ba0b228a1bb6f5e298375"
 dependencies = [
  "pest",
  "pest_derive",
