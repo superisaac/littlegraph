@@ -1546,6 +1546,7 @@ fn expand_variable_length_chain(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_variable_length_from(
     storage: &dyn StorageInterface,
     params: &Params,

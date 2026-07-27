@@ -17,7 +17,9 @@ use crate::cypher::executor::execute;
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
 use crate::error::{Error, Result};
+use crate::neo4j_storage::Neo4jStorage;
 use crate::storage::{NodeId, RelationshipId, Storage};
+use crate::storage_interface::StorageInterface;
 use crate::value::{Properties, Value};
 
 pub type Params = BTreeMap<String, Value>;
@@ -55,6 +57,7 @@ struct CreatedPath {
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     storage: Storage,
+    neo4j_storage: Option<Neo4jStorage>,
 }
 
 impl Graph {
@@ -78,16 +81,31 @@ impl Graph {
         Ok(graph)
     }
 
+    /// Open a normally closed Neo4j record-store database as a read-only graph.
+    pub fn open_neo4j(database_directory: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            storage: Storage::default(),
+            neo4j_storage: Some(Neo4jStorage::open(database_directory)?),
+        })
+    }
+
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
         let statement = parse_statement(query)?;
         self.execute_statement(statement, &params)
     }
 
     fn execute_statement(&mut self, statement: Statement, params: &Params) -> Result<QueryResult> {
+        if self.neo4j_storage.is_some()
+            && !matches!(&statement, Statement::Single(_) | Statement::Union { .. })
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "Neo4j storage is read-only".to_owned(),
+            ));
+        }
         match statement {
             Statement::Single(query) => {
                 let plan = plan(query)?;
-                execute(&self.storage, plan, params)
+                execute(self.read_storage(), plan, params)
             }
             Statement::Create(create) => self.execute_create(create, params),
             Statement::CreateRelationship(create) => {
@@ -99,11 +117,11 @@ impl Graph {
             Statement::Remove(remove) => self.execute_remove(remove, params),
             Statement::Merge(merge) => self.execute_merge(merge, params),
             Statement::Union { first, parts } => {
-                let mut result = execute(&self.storage, plan(first)?, params)?;
+                let mut result = execute(self.read_storage(), plan(first)?, params)?;
                 let columns = result.columns.clone();
 
                 for part in parts {
-                    let mut next = execute(&self.storage, plan(part.query)?, params)?;
+                    let mut next = execute(self.read_storage(), plan(part.query)?, params)?;
                     if next.columns != columns {
                         return Err(Error::Validation(format!(
                             "UNION query columns must match: expected {:?}, got {:?}",
@@ -120,6 +138,13 @@ impl Graph {
                 Ok(result)
             }
         }
+    }
+
+    fn read_storage(&self) -> &dyn StorageInterface {
+        self.neo4j_storage
+            .as_ref()
+            .map(|storage| storage as &dyn StorageInterface)
+            .unwrap_or(&self.storage)
     }
 
     fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
@@ -2963,6 +2988,7 @@ fn evaluate_write_list_predicate_with_entities(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_write_reduce_with_entities(
     storage: &Storage,
     ids: &BTreeMap<String, EntityId>,

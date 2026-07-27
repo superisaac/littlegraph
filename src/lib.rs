@@ -1,5 +1,6 @@
 mod api;
 mod error;
+mod neo4j_storage;
 mod storage;
 mod storage_interface;
 mod value;
@@ -8,5 +9,6 @@ pub mod console;
 mod cypher;
 
 pub use api::{Graph, Params, QueryResult, Record};
-pub use error::{Error, Result};
+pub use error::{Error, Neo4jStoreError, Result};
+pub use neo4j_storage::{Neo4jStorage, Neo4jStoreFormat};
 pub use value::{NodeValue, PathValue, RelationshipValue, Value};

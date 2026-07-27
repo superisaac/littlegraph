@@ -1660,13 +1660,11 @@ fn validate_pattern_predicate(pattern: &Pattern, bound_variables: &[String]) -> 
             "WHERE pattern predicate must contain at least one bound endpoint variable".to_string(),
         ));
     }
-    for variable in variables {
-        if let Some(variable) = variable {
-            if !bound_variables.iter().any(|bound| bound == variable) {
-                return Err(Error::Validation(format!(
-                    "WHERE pattern predicate variable `{variable}` is not bound by the MATCH pattern"
-                )));
-            }
+    for variable in variables.into_iter().flatten() {
+        if !bound_variables.iter().any(|bound| bound == variable) {
+            return Err(Error::Validation(format!(
+                "WHERE pattern predicate variable `{variable}` is not bound by the MATCH pattern"
+            )));
         }
     }
 

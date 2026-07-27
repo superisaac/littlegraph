@@ -1,4 +1,80 @@
 use std::io;
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Neo4jStoreError {
+    #[error("Neo4j database path is not a directory: {path}")]
+    NotADirectory { path: PathBuf },
+    #[error("required Neo4j store file is missing: {path}")]
+    MissingFile { path: PathBuf },
+    #[error("failed to read Neo4j store file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "truncated Neo4j store file {path} at offset {offset}: expected {expected} bytes, found {actual}"
+    )]
+    Truncated {
+        path: PathBuf,
+        offset: u64,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("invalid Neo4j metadata in {path} at offset {offset}: {message}")]
+    InvalidMetadata {
+        path: PathBuf,
+        offset: u64,
+        message: String,
+    },
+    #[error("invalid Neo4j page layout for {path}: {message}")]
+    InvalidPageLayout { path: PathBuf, message: String },
+    #[error(
+        "Neo4j {record_type} record {record_id} is outside {path}: byte offset {offset}, record size {record_size}, file size {file_size}"
+    )]
+    RecordOutOfBounds {
+        path: PathBuf,
+        record_type: String,
+        record_id: u64,
+        offset: u64,
+        record_size: usize,
+        file_size: u64,
+    },
+    #[error(
+        "failed to read Neo4j {record_type} record {record_id} from {path} at offset {offset}: {source}"
+    )]
+    RecordRead {
+        path: PathBuf,
+        record_type: String,
+        record_id: u64,
+        offset: u64,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "invalid Neo4j {record_type} record {record_id} in {path} at offset {offset} ({context}): {message}"
+    )]
+    InvalidRecord {
+        path: PathBuf,
+        record_type: String,
+        record_id: u64,
+        offset: u64,
+        context: String,
+        message: String,
+    },
+    #[error(
+        "unsupported Neo4j store format in {path}: storage engine '{storage_engine}', format '{format_name}', version {major_version}.{minor_version}; supported formats are record/standard-1.1 and record/aligned-1.1"
+    )]
+    UnsupportedFormat {
+        path: PathBuf,
+        storage_engine: String,
+        format_name: String,
+        major_version: i8,
+        minor_version: i8,
+    },
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -19,6 +95,8 @@ pub enum Error {
     Execution(String),
     #[error("console error: {0}")]
     Console(String),
+    #[error(transparent)]
+    Neo4jStore(#[from] Neo4jStoreError),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("json error: {0}")]
