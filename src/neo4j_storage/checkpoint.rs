@@ -1,0 +1,272 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::{Neo4jStoreError, Result};
+
+const CHECKPOINT_PREFIX: &str = "checkpoint.";
+const TRANSACTION_LOG_PREFIX: &str = "neostore.transaction.db.";
+const LOG_HEADER_SIZE: usize = 128;
+const CHECKPOINT_RECORD_SIZE: usize = 232;
+const DETACHED_CHECKPOINT_TYPE: u8 = 9;
+
+pub(super) fn validate_clean_shutdown(database_directory: &Path) -> Result<()> {
+    let transaction_directory = transaction_directory(database_directory)?;
+    let (checkpoint_version, checkpoint_path) = latest_versioned_file(
+        &transaction_directory,
+        CHECKPOINT_PREFIX,
+        database_directory,
+    )?
+    .ok_or_else(|| unsupported(database_directory, "no checkpoint log was found"))?;
+    let bytes = fs::read(&checkpoint_path).map_err(|source| Neo4jStoreError::Read {
+        path: checkpoint_path.clone(),
+        source,
+    })?;
+    let body = bytes.get(LOG_HEADER_SIZE..).ok_or_else(|| {
+        unsupported(
+            database_directory,
+            format!(
+                "checkpoint log {} has a truncated header",
+                checkpoint_path.display()
+            ),
+        )
+    })?;
+    if body.is_empty() || body.len() % CHECKPOINT_RECORD_SIZE != 0 {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint log {} does not end on a complete checkpoint record",
+                checkpoint_path.display()
+            ),
+        ));
+    }
+
+    let record = &body[body.len() - CHECKPOINT_RECORD_SIZE..];
+    if record[1] != DETACHED_CHECKPOINT_TYPE {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint log {} uses unsupported entry type {}",
+                checkpoint_path.display(),
+                record[1]
+            ),
+        ));
+    }
+    let expected_checksum = u32::from_le_bytes(
+        record[CHECKPOINT_RECORD_SIZE - 4..]
+            .try_into()
+            .expect("checkpoint checksum has fixed size"),
+    );
+    let actual_checksum = crc32c(&record[..CHECKPOINT_RECORD_SIZE - 4]);
+    if actual_checksum != expected_checksum {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint log {} has an invalid checksum",
+                checkpoint_path.display()
+            ),
+        ));
+    }
+
+    let log_version = u64::from_le_bytes(record[2..10].try_into().expect("fixed log version"));
+    let log_offset = u64::from_le_bytes(record[10..18].try_into().expect("fixed log offset"));
+    let (highest_log_version, highest_log_path) = latest_versioned_file(
+        &transaction_directory,
+        TRANSACTION_LOG_PREFIX,
+        database_directory,
+    )?
+    .ok_or_else(|| unsupported(database_directory, "no transaction log was found"))?;
+    if highest_log_version != log_version {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint {} points to transaction log {log_version}, but highest log version is {highest_log_version}",
+                checkpoint_version
+            ),
+        ));
+    }
+    let log_len = fs::metadata(&highest_log_path)
+        .map_err(|source| Neo4jStoreError::Read {
+            path: highest_log_path.clone(),
+            source,
+        })?
+        .len();
+    if log_len != log_offset {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint points to byte {log_offset} of transaction log {log_version}, whose length is {log_len}; recovery may be required"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn transaction_directory(database_directory: &Path) -> Result<PathBuf> {
+    let database_name = database_directory
+        .file_name()
+        .ok_or_else(|| unsupported(database_directory, "database path has no database name"))?;
+    let databases_directory = database_directory
+        .parent()
+        .ok_or_else(|| unsupported(database_directory, "database path has no parent directory"))?;
+    if databases_directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some("databases")
+    {
+        return Err(unsupported(
+            database_directory,
+            "cannot locate transaction logs: expected a data/databases/<database> layout",
+        ));
+    }
+    let data_directory = databases_directory
+        .parent()
+        .ok_or_else(|| unsupported(database_directory, "database path has no data directory"))?;
+    let path = data_directory.join("transactions").join(database_name);
+    if !path.is_dir() {
+        return Err(unsupported(
+            database_directory,
+            format!("transaction log directory is missing: {}", path.display()),
+        ));
+    }
+    Ok(path)
+}
+
+fn latest_versioned_file(
+    directory: &Path,
+    prefix: &str,
+    database_directory: &Path,
+) -> Result<Option<(u64, PathBuf)>> {
+    let entries = fs::read_dir(directory).map_err(|source| Neo4jStoreError::Read {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    let mut latest = None;
+    for entry in entries {
+        let entry = entry.map_err(|source| Neo4jStoreError::Read {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let Some(version) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix))
+            .and_then(|version| version.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let file_type = entry.file_type().map_err(|source| Neo4jStoreError::Read {
+            path: entry.path(),
+            source,
+        })?;
+        if !file_type.is_file() {
+            return Err(unsupported(
+                database_directory,
+                format!("log entry is not a file: {}", entry.path().display()),
+            ));
+        }
+        if latest
+            .as_ref()
+            .is_none_or(|(latest_version, _)| version > *latest_version)
+        {
+            latest = Some((version, entry.path()));
+        }
+    }
+    Ok(latest)
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for byte in bytes {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82f6_3b78 & (0_u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+fn unsupported(path: &Path, message: impl Into<String>) -> crate::Error {
+    Neo4jStoreError::UnsupportedWritableStore {
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database(log_offset: u64) -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        let transactions = home.path().join("data/transactions/neo4j");
+        fs::create_dir_all(&database).unwrap();
+        fs::create_dir_all(&transactions).unwrap();
+        fs::write(
+            transactions.join("neostore.transaction.db.0"),
+            vec![0_u8; log_offset as usize],
+        )
+        .unwrap();
+        let mut checkpoint = vec![0_u8; LOG_HEADER_SIZE + CHECKPOINT_RECORD_SIZE];
+        let record = &mut checkpoint[LOG_HEADER_SIZE..];
+        record[0] = 30;
+        record[1] = DETACHED_CHECKPOINT_TYPE;
+        record[2..10].copy_from_slice(&0_u64.to_le_bytes());
+        record[10..18].copy_from_slice(&log_offset.to_le_bytes());
+        let checksum = crc32c(&record[..CHECKPOINT_RECORD_SIZE - 4]);
+        record[CHECKPOINT_RECORD_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+        fs::write(transactions.join("checkpoint.0"), checkpoint).unwrap();
+        (home, database)
+    }
+
+    #[test]
+    fn crc32c_matches_the_standard_test_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    }
+
+    #[test]
+    fn accepts_a_checkpoint_at_the_transaction_log_tail() {
+        let (_home, database) = database(256);
+        validate_clean_shutdown(&database).unwrap();
+    }
+
+    #[test]
+    fn rejects_transactions_after_the_checkpoint() {
+        let (home, database) = database(256);
+        fs::write(
+            home.path()
+                .join("data/transactions/neo4j/neostore.transaction.db.0"),
+            vec![0_u8; 257],
+        )
+        .unwrap();
+
+        let error = validate_clean_shutdown(&database).expect_err("recovery must be required");
+        assert!(matches!(
+            error,
+            crate::Error::Neo4jStore(Neo4jStoreError::UnsupportedWritableStore {
+                message,
+                ..
+            }) if message.contains("recovery may be required")
+        ));
+    }
+
+    #[test]
+    fn rejects_a_corrupt_checkpoint() {
+        let (home, database) = database(256);
+        let path = home.path().join("data/transactions/neo4j/checkpoint.0");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[LOG_HEADER_SIZE + 20] ^= 1;
+        fs::write(path, bytes).unwrap();
+
+        let error = validate_clean_shutdown(&database).expect_err("checksum must be checked");
+        assert!(error.to_string().contains("invalid checksum"));
+    }
+
+    #[test]
+    #[ignore = "requires NEO4J_REAL_FIXTURE generated by tools/neo4j-fixture-generator"]
+    fn validates_a_real_neo4j_shutdown_checkpoint() {
+        let database = std::env::var("NEO4J_REAL_FIXTURE").unwrap();
+        validate_clean_shutdown(Path::new(&database)).unwrap();
+    }
+}

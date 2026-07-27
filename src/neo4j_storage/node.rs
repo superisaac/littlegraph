@@ -12,6 +12,9 @@ const NODE_RECORD_SIZE: usize = 15;
 const DYNAMIC_LABEL_FLAG: u64 = 0x80_0000_0000;
 const LABEL_BODY_MASK: u64 = 0x0f_ffff_ffff;
 const LONG_PROPERTY_TYPE: u8 = 6;
+const MAX_RELATIONSHIP_REFERENCE: u64 = 0x07_ffff_ffff;
+const MAX_PROPERTY_REFERENCE: u64 = 0x0f_ffff_ffff;
+const MAX_LABEL_FIELD: u64 = 0xff_ffff_ffff;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct NodeCatalog {
@@ -127,6 +130,162 @@ fn decode_reference(low: u32, modifier: u64) -> Option<u64> {
     } else {
         Some(modifier | low as u64)
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn encode_record(
+    next_property: Option<u64>,
+    next_relationship: Option<u64>,
+    dense: bool,
+    label_field: u64,
+) -> std::result::Result<[u8; NODE_RECORD_SIZE], String> {
+    let next_property =
+        encode_reference(next_property, MAX_PROPERTY_REFERENCE, "node next-property")?;
+    let next_relationship = encode_reference(
+        next_relationship,
+        MAX_RELATIONSHIP_REFERENCE,
+        "node next-relationship",
+    )?;
+    if label_field > MAX_LABEL_FIELD {
+        return Err(format!(
+            "node label field {label_field} exceeds the 40-bit record field"
+        ));
+    }
+
+    let mut bytes = [0_u8; NODE_RECORD_SIZE];
+    bytes[0] = 1 | ((next_relationship >> 31) as u8 & 0x0e) | ((next_property >> 28) as u8 & 0xf0);
+    bytes[1..5].copy_from_slice(&(next_relationship as u32).to_be_bytes());
+    bytes[5..9].copy_from_slice(&(next_property as u32).to_be_bytes());
+    bytes[9..13].copy_from_slice(&(label_field as u32).to_be_bytes());
+    bytes[13] = (label_field >> 32) as u8;
+    bytes[14] = u8::from(dense);
+    Ok(bytes)
+}
+
+pub(super) fn encode_inline_label_field(label_ids: &[u32]) -> std::result::Result<u64, String> {
+    if label_ids.len() > 7 {
+        return Err("more than 7 labels require dynamic node-label records".to_owned());
+    }
+    if label_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut label_ids = label_ids.to_vec();
+    label_ids.sort_unstable();
+    if label_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("node labels contain a duplicate token ID".to_owned());
+    }
+    let label_count = label_ids.len();
+    let bits_per_label = 36 / label_count;
+    let limit = 1_u64 << bits_per_label;
+    let mut body = 0_u64;
+    for (position, label_id) in label_ids.into_iter().enumerate() {
+        if label_id as u64 >= limit {
+            return Err(format!(
+                "label token ID {label_id} does not fit {bits_per_label} inline bits"
+            ));
+        }
+        body |= (label_id as u64) << (position * bits_per_label);
+    }
+    Ok((label_count as u64) << 36 | body)
+}
+
+pub(super) fn encode_dynamic_label_payload(
+    node_id: u64,
+    label_ids: &[u32],
+) -> std::result::Result<Vec<u8>, String> {
+    if label_ids.is_empty() {
+        return Err("dynamic node-label array cannot be empty".to_owned());
+    }
+    let mut values = Vec::with_capacity(label_ids.len() + 1);
+    values.push(node_id);
+    values.extend(label_ids.iter().map(|id| *id as u64));
+    let bits_per_value = values
+        .iter()
+        .map(|value| (64 - value.leading_zeros()) as usize)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let total_bits = values
+        .len()
+        .checked_mul(bits_per_value)
+        .ok_or_else(|| "dynamic node-label bit length overflow".to_owned())?;
+    let body_len = total_bits.div_ceil(8);
+    let bits_in_last_byte = match total_bits % 8 {
+        0 => 8,
+        remainder => remainder,
+    };
+    let mut bytes = vec![0_u8; 3 + body_len];
+    bytes[0] = LONG_PROPERTY_TYPE;
+    bytes[1] = bits_in_last_byte as u8;
+    bytes[2] = bits_per_value as u8;
+    for (index, value) in values.into_iter().enumerate() {
+        for bit in 0..bits_per_value {
+            bytes[3 + (index * bits_per_value + bit) / 8] |=
+                (((value >> bit) & 1) as u8) << ((index * bits_per_value + bit) % 8);
+        }
+    }
+    Ok(bytes)
+}
+
+fn encode_reference(
+    reference: Option<u64>,
+    maximum: u64,
+    field: &str,
+) -> std::result::Result<u64, String> {
+    let Some(reference) = reference else {
+        return Ok(u32::MAX as u64);
+    };
+    if reference > maximum {
+        return Err(format!(
+            "{field} reference {reference} exceeds its record field"
+        ));
+    }
+    if reference == u32::MAX as u64 {
+        return Err(format!(
+            "{field} reference {reference} conflicts with the no-reference sentinel"
+        ));
+    }
+    Ok(reference)
+}
+
+pub(super) fn read_with_next_property(
+    database_directory: &Path,
+    format: Neo4jStoreFormat,
+    record_id: u64,
+    next_property: u64,
+) -> Result<[u8; NODE_RECORD_SIZE]> {
+    let mut bytes = read_record(database_directory, format, record_id)?;
+    set_next_property(&mut bytes, next_property);
+    Ok(bytes)
+}
+
+pub(super) fn read_record(
+    database_directory: &Path,
+    format: Neo4jStoreFormat,
+    record_id: u64,
+) -> Result<[u8; NODE_RECORD_SIZE]> {
+    let path = database_directory.join("neostore.nodestore.db");
+    let layout = PageLayout::new(&path, format, NODE_RECORD_SIZE)?;
+    let mut reader = RecordReader::open(&path, "node", layout)?;
+    let bytes: [u8; NODE_RECORD_SIZE] = reader
+        .read(record_id)?
+        .try_into()
+        .expect("record reader returns the configured size");
+    Ok(bytes)
+}
+
+pub(super) fn set_next_property(bytes: &mut [u8; NODE_RECORD_SIZE], next_property: u64) {
+    bytes[0] = (bytes[0] & 0x0f) | ((next_property >> 28) as u8 & 0xf0);
+    bytes[5..9].copy_from_slice(&(next_property as u32).to_be_bytes());
+}
+
+pub(super) fn label_field(bytes: &[u8; NODE_RECORD_SIZE]) -> u64 {
+    read_u32(&bytes[9..13]) as u64 | (bytes[13] as u64) << 32
+}
+
+pub(super) fn set_label_field(bytes: &mut [u8; NODE_RECORD_SIZE], label_field: u64) {
+    bytes[9..13].copy_from_slice(&(label_field as u32).to_be_bytes());
+    bytes[13] = (label_field >> 32) as u8;
 }
 
 fn decode_inline_labels(label_field: u64) -> Vec<u32> {
@@ -260,6 +419,75 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     use super::*;
+
+    #[test]
+    fn encodes_an_empty_in_use_node_record() {
+        let bytes = encode_record(None, None, false, 0).unwrap();
+        assert_eq!(bytes[0], 1);
+        assert_eq!(&bytes[1..5], &u32::MAX.to_be_bytes());
+        assert_eq!(&bytes[5..9], &u32::MAX.to_be_bytes());
+        assert_eq!(&bytes[9..], &[0; 6]);
+
+        let decoded = decode_record(&bytes);
+        assert_eq!(decoded.next_property, None);
+        assert_eq!(decoded.next_relationship, None);
+        assert!(!decoded.dense);
+        assert_eq!(decoded.label_field, 0);
+    }
+
+    #[test]
+    fn node_record_codec_preserves_all_bit_fields() {
+        let property = 0x0e_1234_5678;
+        let relationship = 0x05_2345_6789;
+        let label_field = 0xab_cdef_0123;
+        let bytes = encode_record(Some(property), Some(relationship), true, label_field).unwrap();
+        let decoded = decode_record(&bytes);
+        assert_eq!(decoded.next_property, Some(property));
+        assert_eq!(decoded.next_relationship, Some(relationship));
+        assert!(decoded.dense);
+        assert_eq!(decoded.label_field, label_field);
+    }
+
+    #[test]
+    fn node_record_encoder_rejects_unrepresentable_fields() {
+        assert!(encode_record(Some(MAX_PROPERTY_REFERENCE + 1), None, false, 0).is_err());
+        assert!(encode_record(None, Some(MAX_RELATIONSHIP_REFERENCE + 1), false, 0).is_err());
+        assert!(encode_record(None, None, false, MAX_LABEL_FIELD + 1).is_err());
+        assert!(encode_record(Some(u32::MAX as u64), None, false, 0)
+            .unwrap_err()
+            .contains("sentinel"));
+    }
+
+    #[test]
+    fn encodes_sorted_inline_label_ids() {
+        let field = encode_inline_label_field(&[17, 2, 9]).unwrap();
+        assert_eq!(decode_inline_labels(field), [2, 9, 17]);
+        assert_eq!((field >> 36) & 0x0f, 3);
+    }
+
+    #[test]
+    fn rejects_labels_that_require_dynamic_records() {
+        assert!(encode_inline_label_field(&[0, 1, 2, 3, 4, 5, 6, 7])
+            .unwrap_err()
+            .contains("dynamic"));
+        assert!(encode_inline_label_field(&[1, 1])
+            .unwrap_err()
+            .contains("duplicate"));
+        assert!(encode_inline_label_field(&[64, 1, 2, 3, 4, 5, 6])
+            .unwrap_err()
+            .contains("does not fit"));
+    }
+
+    #[test]
+    fn encodes_dynamic_labels_with_the_owning_node_id() {
+        let payload =
+            encode_dynamic_label_payload(900, &[2, 9, 17, 33, 65, 129, 257, 513]).unwrap();
+        assert_eq!(payload[0], LONG_PROPERTY_TYPE);
+        let width = payload[2] as usize;
+        assert_eq!(read_bits(&payload[3..], 0, width), 900);
+        assert_eq!(read_bits(&payload[3..], width, width), 2);
+        assert_eq!(read_bits(&payload[3..], width * 8, width), 513);
+    }
     use crate::neo4j_storage::dynamic::NO_NEXT_BLOCK;
 
     fn inline_field(labels: &[u32]) -> u64 {
@@ -362,6 +590,28 @@ mod tests {
         assert_eq!(decoded.next_property, None);
         assert!(!decoded.dense);
         assert!(decode_inline_labels(decoded.label_field).is_empty());
+    }
+
+    #[test]
+    fn setting_property_head_preserves_other_node_fields() {
+        let mut bytes = node_record(Some(0x07_1234_5678), None, true, inline_field(&[3, 9]));
+        let before = bytes;
+        set_next_property(&mut bytes, 0x0d_89ab_cdef);
+        assert_eq!(decode_record(&bytes).next_property, Some(0x0d_89ab_cdef));
+        assert_eq!(bytes[0] & 0x0f, before[0] & 0x0f);
+        assert_eq!(&bytes[1..5], &before[1..5]);
+        assert_eq!(&bytes[9..], &before[9..]);
+    }
+
+    #[test]
+    fn setting_label_field_preserves_other_node_fields() {
+        let mut bytes = node_record(Some(0x07_1234_5678), Some(0x0d_89ab_cdef), true, 0);
+        let before = bytes;
+        let labels = encode_inline_label_field(&[3, 9, 17]).unwrap();
+        set_label_field(&mut bytes, labels);
+        assert_eq!(label_field(&bytes), labels);
+        assert_eq!(&bytes[..9], &before[..9]);
+        assert_eq!(bytes[14], before[14]);
     }
 
     #[test]

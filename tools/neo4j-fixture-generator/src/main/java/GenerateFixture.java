@@ -3,6 +3,7 @@ import org.neo4j.configuration.GraphDatabaseSettings;
 import org.neo4j.dbms.api.DatabaseManagementServiceBuilder;
 import org.neo4j.graphdb.Label;
 import org.neo4j.graphdb.RelationshipType;
+import org.neo4j.graphdb.schema.IndexDefinition;
 
 public final class GenerateFixture {
     public static void main(String[] args) {
@@ -13,6 +14,12 @@ public final class GenerateFixture {
                 .build();
         try {
             var database = management.database(GraphDatabaseSettings.DEFAULT_DATABASE_NAME);
+            try (var tx = database.beginTx()) {
+                for (IndexDefinition index : tx.schema().getIndexes()) {
+                    index.drop();
+                }
+                tx.commit();
+            }
             try (var tx = database.beginTx()) {
                 var alice = tx.createNode(Label.label("Person"), Label.label("Admin"));
                 alice.setProperty("name", "Alice");

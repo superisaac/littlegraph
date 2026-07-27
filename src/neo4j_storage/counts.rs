@@ -1,0 +1,646 @@
+use std::fs;
+use std::path::Path;
+
+use crate::error::{Neo4jStoreError, Result};
+
+const PAGE_SIZE: usize = 8192;
+const META_PAGE_ID: usize = 0;
+const STATE_PAGE_IDS: [usize; 2] = [1, 2];
+const STATE_FIELDS_SIZE: usize = 57;
+const STATE_SIZE: usize = STATE_FIELDS_SIZE * 2;
+const BASE_HEADER_SIZE: usize = 82;
+const KEY_SIZE: usize = 13;
+const VALUE_SIZE: usize = 8;
+const MAX_KEY_COUNT: usize = (PAGE_SIZE - BASE_HEADER_SIZE) / (KEY_SIZE + VALUE_SIZE);
+const COUNTS_LAYOUT_IDENTIFIER: [u8; 8] = [b'C', b'o', b'L', b'a', 0, 0, 3, 0xdb];
+const TREE_NODE: u8 = 1;
+const LEAF_NODE: u8 = 1;
+const DATA_LAYER: u8 = 0;
+const NODE_COUNT_KEY_TYPE: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CountEntry {
+    pub(super) value_offset: u64,
+    pub(super) count: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CountsUpdate {
+    pub(super) appended_page: Vec<u8>,
+    pub(super) state_page_offset: u64,
+    pub(super) state_page: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TreeState {
+    page_id: usize,
+    stable_generation: u32,
+    unstable_generation: u32,
+    root_id: u64,
+    root_generation: u64,
+    last_id: u64,
+    free_list_write_page_id: u64,
+    free_list_read_page_id: u64,
+    free_list_write_position: u32,
+    free_list_read_position: u32,
+    clean: bool,
+    valid: bool,
+}
+
+pub(super) fn locate_node_count(path: &Path, label_id: i32) -> Result<CountEntry> {
+    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    validate_metadata(path, &bytes)?;
+    let state_a = read_state(path, &bytes, STATE_PAGE_IDS[0])?;
+    let state_b = read_state(path, &bytes, STATE_PAGE_IDS[1])?;
+    let state = select_state(path, state_a, state_b)?;
+    let root_id = usize::try_from(state.root_id)
+        .map_err(|_| invalid(path, 0, "counts tree root page ID exceeds usize"))?;
+    let root_offset = root_id
+        .checked_mul(PAGE_SIZE)
+        .ok_or_else(|| invalid(path, 0, "counts tree root page offset overflow"))?;
+    let root = bytes
+        .get(root_offset..root_offset + PAGE_SIZE)
+        .ok_or_else(|| invalid(path, root_offset, "counts tree root page is truncated"))?;
+    if root[0] != TREE_NODE || root[1] & 0x0f != LEAF_NODE || (root[1] >> 4) & 0x0f != DATA_LAYER {
+        return Err(invalid(
+            path,
+            root_offset,
+            "counts tree root is not a single data leaf",
+        ));
+    }
+    let root_generation = read_u32(root, 2) as u64;
+    if root_generation != state.root_generation {
+        return Err(invalid(
+            path,
+            root_offset + 2,
+            "counts tree root generation does not match the selected state",
+        ));
+    }
+    let key_count = read_u32(root, 6) as usize;
+    if key_count > MAX_KEY_COUNT {
+        return Err(invalid(
+            path,
+            root_offset + 6,
+            "counts leaf key count exceeds fixed-size page capacity",
+        ));
+    }
+    let target_first = label_id as i64 as u64;
+    for position in 0..key_count {
+        let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+        let key = &root[key_offset..key_offset + KEY_SIZE];
+        if key[0] == NODE_COUNT_KEY_TYPE
+            && read_u64(key, 1) == target_first
+            && read_u32(key, 9) == 0
+        {
+            let value_in_page = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE + position * VALUE_SIZE;
+            let count = read_u64(root, value_in_page);
+            return Ok(CountEntry {
+                value_offset: (root_offset + value_in_page) as u64,
+                count,
+            });
+        }
+    }
+    Err(invalid(
+        path,
+        root_offset,
+        format!("counts tree has no node-count entry for label ID {label_id}"),
+    ))
+}
+
+pub(super) fn prepare_node_count_increment(
+    path: &Path,
+    label_id: i32,
+    increment: u64,
+) -> Result<CountsUpdate> {
+    prepare_node_count_increments(path, &[(label_id, increment)])
+}
+
+pub(super) fn prepare_node_count_increments(
+    path: &Path,
+    increments: &[(i32, u64)],
+) -> Result<CountsUpdate> {
+    if increments.is_empty() || increments.iter().any(|(_, increment)| *increment == 0) {
+        return Err(invalid(
+            path,
+            0,
+            "counts increment must be greater than zero",
+        ));
+    }
+    let deltas = increments
+        .iter()
+        .map(|(label_id, increment)| {
+            i64::try_from(*increment)
+                .map(|increment| (*label_id, increment))
+                .map_err(|_| invalid(path, 0, "counts increment exceeds i64"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    prepare_node_count_deltas(path, &deltas)
+}
+
+pub(super) fn prepare_node_count_deltas(
+    path: &Path,
+    deltas: &[(i32, i64)],
+) -> Result<CountsUpdate> {
+    prepare_node_count_changes(path, deltas, &[])
+}
+
+pub(super) fn prepare_node_count_changes(
+    path: &Path,
+    deltas: &[(i32, i64)],
+    insert_missing: &[i32],
+) -> Result<CountsUpdate> {
+    if deltas.is_empty() || deltas.iter().any(|(_, delta)| *delta == 0) {
+        return Err(invalid(path, 0, "counts delta must be non-zero"));
+    }
+    let mut keys = deltas
+        .iter()
+        .map(|(label_id, _)| *label_id)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid(
+            path,
+            0,
+            "counts increments contain a duplicate key",
+        ));
+    }
+    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    validate_metadata(path, &bytes)?;
+    let state_a = read_state(path, &bytes, STATE_PAGE_IDS[0])?;
+    let state_b = read_state(path, &bytes, STATE_PAGE_IDS[1])?;
+    let selected = select_state(path, state_a, state_b)?;
+    let target_state_page = if selected.page_id == state_a.page_id {
+        state_b.page_id
+    } else {
+        state_a.page_id
+    };
+    let expected_pages = selected
+        .last_id
+        .checked_add(1)
+        .ok_or_else(|| invalid(path, 0, "counts tree last page ID overflow"))?;
+    let expected_length = expected_pages
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or_else(|| invalid(path, 0, "counts tree file length overflow"))?;
+    if bytes.len() as u64 != expected_length {
+        return Err(invalid(
+            path,
+            0,
+            "counts tree file length does not end at its last allocated page",
+        ));
+    }
+    let new_root_id = expected_pages;
+    let root_offset = usize::try_from(selected.root_id)
+        .ok()
+        .and_then(|id| id.checked_mul(PAGE_SIZE))
+        .ok_or_else(|| invalid(path, 0, "counts tree root page offset overflow"))?;
+    let mut new_root = bytes
+        .get(root_offset..root_offset + PAGE_SIZE)
+        .ok_or_else(|| invalid(path, root_offset, "counts tree root page is truncated"))?
+        .to_vec();
+    validate_root(path, root_offset, &new_root, selected.root_generation)?;
+    new_root[2..6].copy_from_slice(&selected.unstable_generation.to_be_bytes());
+    let key_count = read_u32(&new_root, 6) as usize;
+    let mut entries = (0..key_count)
+        .map(|position| {
+            let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+            let value_offset = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE + position * VALUE_SIZE;
+            let key: [u8; KEY_SIZE] = new_root[key_offset..key_offset + KEY_SIZE]
+                .try_into()
+                .expect("validated fixed-size counts key");
+            let value = read_u64(&new_root, value_offset);
+            (key, value)
+        })
+        .collect::<Vec<_>>();
+    for (label_id, delta) in deltas {
+        let position = entries.iter().position(|(key, _)| {
+            key[0] == NODE_COUNT_KEY_TYPE
+                && read_u64(key, 1) == *label_id as i64 as u64
+                && read_u32(key, 9) == 0
+        });
+        let count = position.map(|position| entries[position].1).unwrap_or(0);
+        if position.is_none() && !insert_missing.contains(label_id) {
+            return Err(invalid(
+                path,
+                root_offset,
+                format!("counts tree has no node-count entry for label ID {label_id}"),
+            ));
+        }
+        if position.is_none() && *delta < 0 {
+            return Err(invalid(
+                path,
+                root_offset,
+                "cannot insert a counts key with a negative value",
+            ));
+        }
+        let count = i64::try_from(count)
+            .map_err(|_| invalid(path, root_offset, "node count exceeds i64"))?;
+        let next_count = count
+            .checked_add(*delta)
+            .filter(|count| *count >= 0)
+            .ok_or_else(|| invalid(path, root_offset, "node count overflow or underflow"))?
+            as u64;
+        if let Some(position) = position {
+            entries[position].1 = next_count;
+        } else {
+            let mut key = [0_u8; KEY_SIZE];
+            key[0] = NODE_COUNT_KEY_TYPE;
+            key[1..9].copy_from_slice(&(*label_id as i64).to_be_bytes());
+            entries.push((key, next_count));
+        }
+    }
+    entries.sort_unstable_by(|(left, _), (right, _)| compare_keys(left, right));
+    if entries.len() > MAX_KEY_COUNT {
+        return Err(invalid(
+            path,
+            root_offset,
+            "counts leaf has no capacity for a new key",
+        ));
+    }
+    new_root[6..10].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+    let key_area_end = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE;
+    let value_area_end = key_area_end + MAX_KEY_COUNT * VALUE_SIZE;
+    new_root[BASE_HEADER_SIZE..key_area_end].fill(0);
+    new_root[key_area_end..value_area_end].fill(0);
+    for (position, (key, value)) in entries.into_iter().enumerate() {
+        let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+        new_root[key_offset..key_offset + KEY_SIZE].copy_from_slice(&key);
+        let value_offset = key_area_end + position * VALUE_SIZE;
+        new_root[value_offset..value_offset + VALUE_SIZE].copy_from_slice(&value.to_be_bytes());
+    }
+
+    let source_state_offset = selected.page_id * PAGE_SIZE;
+    let mut state_page = bytes[source_state_offset..source_state_offset + PAGE_SIZE].to_vec();
+    let next_unstable = selected
+        .unstable_generation
+        .checked_add(1)
+        .ok_or_else(|| invalid(path, source_state_offset + 4, "counts generation overflow"))?;
+    let fields = encode_checkpoint_state(selected, new_root_id, next_unstable);
+    state_page[..STATE_FIELDS_SIZE].copy_from_slice(&fields);
+    state_page[STATE_FIELDS_SIZE..STATE_SIZE].copy_from_slice(&fields);
+    Ok(CountsUpdate {
+        appended_page: new_root,
+        state_page_offset: (target_state_page * PAGE_SIZE) as u64,
+        state_page,
+    })
+}
+
+fn compare_keys(left: &[u8; KEY_SIZE], right: &[u8; KEY_SIZE]) -> std::cmp::Ordering {
+    (left[0] as i8)
+        .cmp(&(right[0] as i8))
+        .then_with(|| (read_u64(left, 1) as i64).cmp(&(read_u64(right, 1) as i64)))
+        .then_with(|| (read_u32(left, 9) as i32).cmp(&(read_u32(right, 9) as i32)))
+}
+
+fn validate_root(path: &Path, root_offset: usize, root: &[u8], root_generation: u64) -> Result<()> {
+    if root[0] != TREE_NODE || root[1] & 0x0f != LEAF_NODE || (root[1] >> 4) & 0x0f != DATA_LAYER {
+        return Err(invalid(
+            path,
+            root_offset,
+            "counts tree root is not a single data leaf",
+        ));
+    }
+    if read_u32(root, 2) as u64 != root_generation {
+        return Err(invalid(
+            path,
+            root_offset + 2,
+            "counts tree root generation does not match the selected state",
+        ));
+    }
+    let key_count = read_u32(root, 6) as usize;
+    if key_count > MAX_KEY_COUNT {
+        return Err(invalid(
+            path,
+            root_offset + 6,
+            "counts leaf key count exceeds fixed-size page capacity",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_checkpoint_state(
+    previous: TreeState,
+    new_root_id: u64,
+    next_unstable_generation: u32,
+) -> [u8; STATE_FIELDS_SIZE] {
+    let mut fields = [0_u8; STATE_FIELDS_SIZE];
+    fields[0..4].copy_from_slice(&previous.unstable_generation.to_be_bytes());
+    fields[4..8].copy_from_slice(&next_unstable_generation.to_be_bytes());
+    fields[8..16].copy_from_slice(&new_root_id.to_be_bytes());
+    fields[16..24].copy_from_slice(&(previous.unstable_generation as u64).to_be_bytes());
+    fields[24..32].copy_from_slice(&new_root_id.to_be_bytes());
+    fields[32..40].copy_from_slice(&previous.free_list_write_page_id.to_be_bytes());
+    fields[40..48].copy_from_slice(&previous.free_list_read_page_id.to_be_bytes());
+    fields[48..52].copy_from_slice(&previous.free_list_write_position.to_be_bytes());
+    fields[52..56].copy_from_slice(&previous.free_list_read_position.to_be_bytes());
+    fields[56] = 1;
+    fields
+}
+
+fn validate_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
+    let metadata = bytes
+        .get(META_PAGE_ID * PAGE_SIZE..(META_PAGE_ID + 1) * PAGE_SIZE)
+        .ok_or_else(|| invalid(path, 0, "counts tree metadata page is truncated"))?;
+    if read_u32(metadata, 4) as usize != PAGE_SIZE {
+        return Err(invalid(path, 4, "counts tree does not use 8192-byte pages"));
+    }
+    if metadata[8..16] != COUNTS_LAYOUT_IDENTIFIER {
+        return Err(invalid(path, 8, "unexpected counts tree layout identifier"));
+    }
+    Ok(())
+}
+
+fn read_state(path: &Path, bytes: &[u8], page_id: usize) -> Result<TreeState> {
+    let offset = page_id * PAGE_SIZE;
+    let state = bytes
+        .get(offset..offset + STATE_SIZE)
+        .ok_or_else(|| invalid(path, offset, "counts tree state page is truncated"))?;
+    let fields = &state[..STATE_FIELDS_SIZE];
+    let checksum = &state[STATE_FIELDS_SIZE..];
+    Ok(TreeState {
+        page_id,
+        stable_generation: read_u32(fields, 0),
+        unstable_generation: read_u32(fields, 4),
+        root_id: read_u64(fields, 8),
+        root_generation: read_u64(fields, 16),
+        last_id: read_u64(fields, 24),
+        free_list_write_page_id: read_u64(fields, 32),
+        free_list_read_page_id: read_u64(fields, 40),
+        free_list_write_position: read_u32(fields, 48),
+        free_list_read_position: read_u32(fields, 52),
+        clean: fields[56] == 1,
+        valid: fields == checksum && fields[..56].iter().any(|byte| *byte != 0),
+    })
+}
+
+fn select_state(path: &Path, a: TreeState, b: TreeState) -> Result<TreeState> {
+    match (a.valid, b.valid) {
+        (true, false) => Ok(a),
+        (false, true) => Ok(b),
+        (false, false) => Err(invalid(
+            path,
+            PAGE_SIZE,
+            "both counts tree state pages are invalid",
+        )),
+        (true, true)
+            if a.stable_generation == b.stable_generation
+                && a.unstable_generation == b.unstable_generation
+                && a.clean != b.clean =>
+        {
+            Ok(if a.clean { a } else { b })
+        }
+        (true, true)
+            if a.stable_generation >= b.stable_generation
+                && a.unstable_generation > b.unstable_generation =>
+        {
+            Ok(a)
+        }
+        (true, true)
+            if b.stable_generation >= a.stable_generation
+                && b.unstable_generation > a.unstable_generation =>
+        {
+            Ok(b)
+        }
+        _ => Err(invalid(
+            path,
+            a.page_id * PAGE_SIZE,
+            "counts tree state generations do not identify a newest page",
+        )),
+    }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("validated page field"),
+    )
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_be_bytes(
+        bytes[offset..offset + 8]
+            .try_into()
+            .expect("validated page field"),
+    )
+}
+
+fn invalid(path: &Path, offset: usize, message: impl Into<String>) -> crate::Error {
+    Neo4jStoreError::InvalidMetadata {
+        path: path.to_path_buf(),
+        offset: offset as u64,
+        message: message.into(),
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_state(bytes: &mut [u8], page_id: usize, unstable: u32, clean: bool) {
+        let offset = page_id * PAGE_SIZE;
+        let fields = &mut bytes[offset..offset + STATE_FIELDS_SIZE];
+        fields[0..4].copy_from_slice(&4_u32.to_be_bytes());
+        fields[4..8].copy_from_slice(&unstable.to_be_bytes());
+        fields[8..16].copy_from_slice(&5_u64.to_be_bytes());
+        fields[16..24].copy_from_slice(&4_u64.to_be_bytes());
+        fields[24..32].copy_from_slice(&5_u64.to_be_bytes());
+        fields[56] = u8::from(clean);
+        let fields = fields.to_vec();
+        bytes[offset + STATE_FIELDS_SIZE..offset + STATE_SIZE].copy_from_slice(&fields);
+    }
+
+    fn counts_file(entries: &[(i32, u64)]) -> Vec<u8> {
+        let mut bytes = vec![0_u8; PAGE_SIZE * 6];
+        bytes[4..8].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+        bytes[8..16].copy_from_slice(&COUNTS_LAYOUT_IDENTIFIER);
+        write_state(&mut bytes, 1, 5, true);
+        write_state(&mut bytes, 2, 5, false);
+        let root = &mut bytes[5 * PAGE_SIZE..6 * PAGE_SIZE];
+        root[0] = TREE_NODE;
+        root[1] = LEAF_NODE;
+        root[2..6].copy_from_slice(&4_u32.to_be_bytes());
+        root[6..10].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (position, (label_id, count)) in entries.iter().enumerate() {
+            let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+            root[key_offset] = NODE_COUNT_KEY_TYPE;
+            root[key_offset + 1..key_offset + 9]
+                .copy_from_slice(&(*label_id as i64 as u64).to_be_bytes());
+            let value_offset = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE + position * VALUE_SIZE;
+            root[value_offset..value_offset + VALUE_SIZE].copy_from_slice(&count.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn locates_fixed_size_node_count_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::write(&path, counts_file(&[(-1, 62), (0, 1)])).unwrap();
+
+        let total = locate_node_count(&path, -1).unwrap();
+        assert_eq!(total.count, 62);
+        assert_eq!(total.value_offset, (5 * PAGE_SIZE + 5100) as u64);
+        assert_eq!(locate_node_count(&path, 0).unwrap().count, 1);
+    }
+
+    #[test]
+    fn prepares_node_count_decrements_and_rejects_underflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::write(&path, counts_file(&[(0, 2), (1, 0)])).unwrap();
+
+        let update = prepare_node_count_deltas(&path, &[(0, -1)]).unwrap();
+        assert_eq!(read_u64(&update.appended_page, 5100), 1);
+        assert!(prepare_node_count_deltas(&path, &[(1, -1)])
+            .unwrap_err()
+            .to_string()
+            .contains("underflow"));
+    }
+
+    #[test]
+    fn inserts_a_new_node_count_key_in_comparator_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::write(&path, counts_file(&[(-1, 62), (0, 1), (2, 4)])).unwrap();
+
+        let update = prepare_node_count_changes(&path, &[(1, 1), (2, 1)], &[1]).unwrap();
+        assert_eq!(read_u32(&update.appended_page, 6), 4);
+        for (position, expected) in [-1_i64, 0, 1, 2].into_iter().enumerate() {
+            let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+            assert_eq!(
+                read_u64(&update.appended_page, key_offset + 1) as i64,
+                expected
+            );
+        }
+        let values = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE;
+        assert_eq!(read_u64(&update.appended_page, values + 2 * VALUE_SIZE), 1);
+        assert_eq!(read_u64(&update.appended_page, values + 3 * VALUE_SIZE), 5);
+        assert!(prepare_node_count_changes(&path, &[(3, 1)], &[])
+            .unwrap_err()
+            .to_string()
+            .contains("no node-count entry"));
+    }
+
+    #[test]
+    fn rejects_non_leaf_roots_and_missing_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        let mut bytes = counts_file(&[(-1, 62)]);
+        bytes[5 * PAGE_SIZE + 1] = 0;
+        fs::write(&path, bytes).unwrap();
+        assert!(locate_node_count(&path, -1)
+            .unwrap_err()
+            .to_string()
+            .contains("not a single data leaf"));
+
+        fs::write(&path, counts_file(&[(-1, 62)])).unwrap();
+        assert!(locate_node_count(&path, 7)
+            .unwrap_err()
+            .to_string()
+            .contains("no node-count entry"));
+    }
+
+    #[test]
+    fn prepares_checkpoint_style_node_count_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::write(&path, counts_file(&[(-1, 62), (0, 1)])).unwrap();
+
+        let update = prepare_node_count_increments(&path, &[(-1, 1), (0, 1)]).unwrap();
+        assert_eq!(update.appended_page.len(), PAGE_SIZE);
+        assert_eq!(read_u32(&update.appended_page, 2), 5);
+        assert_eq!(read_u64(&update.appended_page, 5100), 63);
+        assert_eq!(update.state_page_offset, (2 * PAGE_SIZE) as u64);
+        assert_eq!(read_u32(&update.state_page, 0), 5);
+        assert_eq!(read_u32(&update.state_page, 4), 6);
+        assert_eq!(read_u64(&update.state_page, 8), 6);
+        assert_eq!(read_u64(&update.state_page, 16), 5);
+        assert_eq!(read_u64(&update.state_page, 24), 6);
+        assert_eq!(
+            &update.state_page[..STATE_FIELDS_SIZE],
+            &update.state_page[STATE_FIELDS_SIZE..STATE_SIZE]
+        );
+
+        let update = prepare_node_count_increments(&path, &[(-1, 2), (0, 2)]).unwrap();
+        assert_eq!(read_u64(&update.appended_page, 5100), 64);
+        assert_eq!(read_u64(&update.appended_page, 5108), 3);
+    }
+
+    #[test]
+    fn commits_repeated_counts_copy_on_write_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("neostore"), b"counts-test-store").unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::write(&path, counts_file(&[(-1, 62), (0, 1)])).unwrap();
+
+        for expected in [63, 64] {
+            let update = prepare_node_count_increment(&path, -1, 1).unwrap();
+            let mut change_set =
+                super::super::transaction::ChangeSet::new(directory.path()).unwrap();
+            change_set
+                .append("neostore.counts.db", update.appended_page)
+                .unwrap();
+            change_set
+                .overwrite(
+                    "neostore.counts.db",
+                    update.state_page_offset,
+                    update.state_page,
+                )
+                .unwrap();
+            super::super::transaction::commit(&change_set).unwrap();
+            assert_eq!(locate_node_count(&path, -1).unwrap().count, expected);
+        }
+        assert_eq!(fs::metadata(path).unwrap().len(), (8 * PAGE_SIZE) as u64);
+    }
+
+    #[test]
+    fn rejects_counts_increment_overflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::write(&path, counts_file(&[(-1, i64::MAX as u64)])).unwrap();
+        assert!(prepare_node_count_increment(&path, -1, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("overflow"));
+        assert!(prepare_node_count_increments(&path, &[(-1, 1), (-1, 1)])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+    }
+
+    #[test]
+    #[ignore = "requires NEO4J_REAL_FIXTURE generated by tools/neo4j-fixture-generator"]
+    fn reads_total_nodes_from_a_real_counts_store() {
+        let database = std::env::var("NEO4J_REAL_FIXTURE").unwrap();
+        let source = Path::new(&database);
+        let entry = locate_node_count(&source.join("neostore.counts.db"), -1).unwrap();
+        assert_eq!(entry.count, 62);
+
+        let directory = tempfile::tempdir().unwrap();
+        fs::copy(source.join("neostore"), directory.path().join("neostore")).unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        fs::copy(source.join("neostore.counts.db"), &path).unwrap();
+        let update = prepare_node_count_increments(&path, &[(-1, 1), (0, 1)]).unwrap();
+        let mut change_set = super::super::transaction::ChangeSet::new(directory.path()).unwrap();
+        change_set
+            .append("neostore.counts.db", update.appended_page)
+            .unwrap();
+        change_set
+            .overwrite(
+                "neostore.counts.db",
+                update.state_page_offset,
+                update.state_page,
+            )
+            .unwrap();
+        super::super::transaction::commit(&change_set).unwrap();
+        assert_eq!(locate_node_count(&path, -1).unwrap().count, 63);
+        assert_eq!(locate_node_count(&path, 0).unwrap().count, 2);
+    }
+}

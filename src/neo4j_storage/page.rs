@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -202,6 +202,144 @@ impl RecordReader {
     }
 }
 
+/// Positional writer for a single Neo4j fixed-size record store.
+///
+/// Record IDs may overwrite an existing record or append exactly one record at
+/// the current high ID. Skipping IDs is rejected so callers cannot accidentally
+/// create untracked holes in a store.
+#[allow(dead_code)]
+pub(super) struct RecordWriter {
+    file: File,
+    path: PathBuf,
+    record_type: String,
+    file_size: u64,
+    layout: PageLayout,
+}
+
+#[allow(dead_code)]
+impl RecordWriter {
+    pub(super) fn open(
+        path: impl AsRef<Path>,
+        record_type: impl Into<String>,
+        layout: PageLayout,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|source| Neo4jStoreError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let file_size = file
+            .metadata()
+            .map_err(|source| Neo4jStoreError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .len();
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            record_type: record_type.into(),
+            file_size,
+            layout,
+        })
+    }
+
+    pub(super) fn file_len(&self) -> u64 {
+        self.file_size
+    }
+
+    pub(super) fn record_count(&self) -> u64 {
+        self.layout.record_count(self.file_size)
+    }
+
+    pub(super) fn write(&mut self, record_id: u64, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.layout.record_size() {
+            return Err(self.invalid(
+                record_id,
+                format!(
+                    "record has {} bytes, expected {}",
+                    bytes.len(),
+                    self.layout.record_size()
+                ),
+            ));
+        }
+
+        let record_count = self.record_count();
+        if record_id > record_count {
+            return Err(self.invalid(
+                record_id,
+                format!(
+                    "cannot skip record IDs while appending: current high ID is {record_count}"
+                ),
+            ));
+        }
+
+        let offset = self.layout.offset(record_id, &self.path)?;
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|source| self.write_error(record_id, offset, source))?;
+        self.file
+            .write_all(bytes)
+            .map_err(|source| self.write_error(record_id, offset, source))?;
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid_layout(&self.path, "record end offset overflow"))?;
+        self.file_size = self.file_size.max(end);
+        Ok(())
+    }
+
+    pub(super) fn restore_len(&mut self, file_size: u64) -> Result<()> {
+        self.file
+            .set_len(file_size)
+            .map_err(|source| Neo4jStoreError::Write {
+                path: self.path.clone(),
+                source,
+            })?;
+        self.file_size = file_size;
+        Ok(())
+    }
+
+    pub(super) fn sync_all(&self) -> Result<()> {
+        self.file
+            .sync_all()
+            .map_err(|source| Neo4jStoreError::Write {
+                path: self.path.clone(),
+                source,
+            })?;
+        Ok(())
+    }
+
+    fn invalid(&self, record_id: u64, message: impl Into<String>) -> crate::Error {
+        Neo4jStoreError::InvalidRecord {
+            path: self.path.clone(),
+            record_type: self.record_type.clone(),
+            record_id,
+            offset: self
+                .layout
+                .offset(record_id, &self.path)
+                .unwrap_or(u64::MAX),
+            context: "record write".to_owned(),
+            message: message.into(),
+        }
+        .into()
+    }
+
+    fn write_error(&self, record_id: u64, offset: u64, source: std::io::Error) -> crate::Error {
+        Neo4jStoreError::RecordWrite {
+            path: self.path.clone(),
+            record_type: self.record_type.clone(),
+            record_id,
+            offset,
+            source,
+        }
+        .into()
+    }
+}
+
 fn invalid_layout(path: &Path, message: impl Into<String>) -> crate::Error {
     Neo4jStoreError::InvalidPageLayout {
         path: path.to_path_buf(),
@@ -320,5 +458,57 @@ mod tests {
         assert_eq!(layout.file_page_size, PAGE_SIZE);
         assert_eq!(layout.reserved_bytes, 0);
         assert_eq!(layout.records_per_page, 546);
+    }
+
+    #[test]
+    fn writer_overwrites_and_appends_standard_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("standard.store");
+        std::fs::write(&path, [1_u8, 2, 3, 4, 5, 6]).unwrap();
+        let mut writer =
+            RecordWriter::open(&path, "test", layout(Neo4jStoreFormat::StandardV5_0, 0)).unwrap();
+        let original_len = writer.file_len();
+
+        writer.write(1, &[7, 8, 9]).unwrap();
+        writer.write(2, &[10, 11, 12]).unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [1, 2, 3, 7, 8, 9, 10, 11, 12]
+        );
+
+        writer.restore_len(original_len).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 7, 8, 9]);
+    }
+
+    #[test]
+    fn writer_preserves_aligned_padding_and_appends_on_the_next_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("aligned.store");
+        std::fs::write(&path, [1_u8, 2, 3, 4, 5, 6, 0xee, 0xee]).unwrap();
+        let mut writer =
+            RecordWriter::open(&path, "test", layout(Neo4jStoreFormat::AlignedV5_0, 0)).unwrap();
+
+        writer.write(1, &[7, 8, 9]).unwrap();
+        writer.write(2, &[10, 11, 12]).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [1, 2, 3, 7, 8, 9, 0xee, 0xee, 10, 11, 12]
+        );
+    }
+
+    #[test]
+    fn writer_rejects_bad_record_sizes_and_skipped_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.store");
+        std::fs::write(&path, [1_u8, 2, 3]).unwrap();
+        let mut writer =
+            RecordWriter::open(&path, "node", layout(Neo4jStoreFormat::StandardV5_0, 0)).unwrap();
+
+        let bad_size = writer.write(0, &[1, 2]).unwrap_err();
+        assert!(bad_size.to_string().contains("expected 3"));
+        let skipped = writer.write(2, &[4, 5, 6]).unwrap_err();
+        assert!(skipped.to_string().contains("current high ID is 1"));
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
     }
 }

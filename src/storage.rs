@@ -34,10 +34,38 @@ pub struct Storage {
     outgoing: Vec<Vec<RelationshipId>>,
     incoming: Vec<Vec<RelationshipId>>,
     label_index: BTreeMap<String, Vec<NodeId>>,
+    statement_snapshot: Option<Box<Storage>>,
 }
 
 #[allow(dead_code)]
 impl Storage {
+    pub(crate) fn begin_statement(&mut self) -> Result<()> {
+        if self.statement_snapshot.is_some() {
+            return Err(Error::Execution(
+                "a storage statement transaction is already active".to_owned(),
+            ));
+        }
+        self.statement_snapshot = Some(Box::new(self.clone()));
+        Ok(())
+    }
+
+    pub(crate) fn commit_statement(&mut self) -> Result<()> {
+        if self.statement_snapshot.take().is_none() {
+            return Err(Error::Execution(
+                "no storage statement transaction is active".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_statement(&mut self) -> Result<()> {
+        let snapshot = self.statement_snapshot.take().ok_or_else(|| {
+            Error::Execution("no storage statement transaction is active".to_owned())
+        })?;
+        *self = *snapshot;
+        Ok(())
+    }
+
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }

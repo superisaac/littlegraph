@@ -14,6 +14,24 @@ pub enum Neo4jStoreError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to write Neo4j store file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Neo4j database is locked by another process: {path}")]
+    DatabaseLocked { path: PathBuf },
+    #[error("failed to lock Neo4j database at {path}: {source}")]
+    DatabaseLock {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid littlegraph journal {path}: {message}")]
+    InvalidJournal { path: PathBuf, message: String },
+    #[error("Neo4j database is not supported for writable access: {path}: {message}")]
+    UnsupportedWritableStore { path: PathBuf, message: String },
     #[error(
         "truncated Neo4j store file {path} at offset {offset}: expected {expected} bytes, found {actual}"
     )]
@@ -46,6 +64,17 @@ pub enum Neo4jStoreError {
         "failed to read Neo4j {record_type} record {record_id} from {path} at offset {offset}: {source}"
     )]
     RecordRead {
+        path: PathBuf,
+        record_type: String,
+        record_id: u64,
+        offset: u64,
+        #[source]
+        source: io::Error,
+    },
+    #[error(
+        "failed to write Neo4j {record_type} record {record_id} to {path} at offset {offset}: {source}"
+    )]
+    RecordWrite {
         path: PathBuf,
         record_type: String,
         record_id: u64,

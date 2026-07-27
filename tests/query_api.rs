@@ -1,6 +1,6 @@
 use std::fs;
 
-use littlegraph::{Error, Graph, Params, Record, Value};
+use littlegraph::{Error, Graph, Neo4jStoreError, Params, Record, Value};
 use tempfile::TempDir;
 
 #[test]
@@ -353,6 +353,39 @@ fn sets_and_removes_properties_and_labels() {
     assert_eq!(updated.rows[0].values, [Value::Integer(31)]);
     assert_eq!(after_remove.rows[0].values, [Value::Null]);
     assert!(employee.rows.is_empty());
+}
+
+#[test]
+fn rolls_back_a_write_statement_when_a_later_item_fails() {
+    let fixture = Fixture::new();
+    let mut graph = fixture.graph();
+
+    let error = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) SET n.age = 99, n = 1",
+            Params::new(),
+        )
+        .expect_err("invalid property replacement");
+    assert!(matches!(error, Error::Validation(_)));
+
+    let result = graph
+        .query(
+            "MATCH (n:Person {name: 'Alice'}) RETURN n.age",
+            Params::new(),
+        )
+        .expect("query rolled back node");
+    assert_eq!(result.rows[0].values, [Value::Integer(30)]);
+}
+
+#[test]
+fn writable_neo4j_open_validates_the_database_path() {
+    let error = Graph::open_neo4j_writable("unused")
+        .expect_err("missing Neo4j database should be rejected");
+
+    assert!(matches!(
+        error,
+        Error::Neo4jStore(Neo4jStoreError::DatabaseLock { .. })
+    ));
 }
 
 #[test]

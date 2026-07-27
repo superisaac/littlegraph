@@ -2,6 +2,7 @@ mod api;
 mod error;
 mod neo4j_storage;
 mod storage;
+mod storage_backend;
 mod storage_interface;
 mod value;
 

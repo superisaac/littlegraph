@@ -17,9 +17,10 @@ use crate::cypher::executor::execute;
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
 use crate::error::{Error, Result};
-use crate::neo4j_storage::Neo4jStorage;
-use crate::storage::{NodeId, RelationshipId, Storage};
-use crate::storage_interface::StorageInterface;
+use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
+use crate::storage::{NodeId, RelationshipId};
+use crate::storage_backend::StorageBackend;
+use crate::storage_interface::{StorageInterface, WritableStorage};
 use crate::value::{Properties, Value};
 
 pub type Params = BTreeMap<String, Value>;
@@ -54,10 +55,9 @@ struct CreatedPath {
     relationships: Vec<RelationshipId>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Graph {
-    storage: Storage,
-    neo4j_storage: Option<Neo4jStorage>,
+    backend: StorageBackend,
 }
 
 impl Graph {
@@ -84,8 +84,19 @@ impl Graph {
     /// Open a normally closed Neo4j record-store database as a read-only graph.
     pub fn open_neo4j(database_directory: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
-            storage: Storage::default(),
-            neo4j_storage: Some(Neo4jStorage::open(database_directory)?),
+            backend: StorageBackend::Neo4j(Neo4jStorage::open(database_directory)?),
+        })
+    }
+
+    /// Open a Neo4j record-store database for offline writes.
+    ///
+    /// This acquires Neo4j's database lock for the lifetime of the graph and
+    /// rejects stores whose schema cannot be maintained by the offline writer.
+    pub fn open_neo4j_writable(database_directory: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            backend: StorageBackend::Neo4jWritable(Box::new(Neo4jWritableStorage::open(
+                database_directory,
+            )?)),
         })
     }
 
@@ -95,14 +106,19 @@ impl Graph {
     }
 
     fn execute_statement(&mut self, statement: Statement, params: &Params) -> Result<QueryResult> {
-        if self.neo4j_storage.is_some()
+        if !self.backend.is_writable()
             && !matches!(&statement, Statement::Single(_) | Statement::Union { .. })
         {
             return Err(Error::UnsupportedWriteQuery(
                 "Neo4j storage is read-only".to_owned(),
             ));
         }
-        match statement {
+        let is_write = !matches!(&statement, Statement::Single(_) | Statement::Union { .. });
+        if is_write {
+            self.write_storage()?.begin_statement()?;
+        }
+
+        let result = match statement {
             Statement::Single(query) => {
                 let plan = plan(query)?;
                 execute(self.read_storage(), plan, params)
@@ -137,28 +153,50 @@ impl Graph {
 
                 Ok(result)
             }
+        };
+
+        if is_write {
+            match result {
+                Ok(result) => {
+                    self.write_storage()?.commit_statement()?;
+                    Ok(result)
+                }
+                Err(error) => {
+                    self.write_storage()?.rollback_statement()?;
+                    Err(error)
+                }
+            }
+        } else {
+            result
         }
     }
 
     fn read_storage(&self) -> &dyn StorageInterface {
-        self.neo4j_storage
-            .as_ref()
-            .map(|storage| storage as &dyn StorageInterface)
-            .unwrap_or(&self.storage)
+        self.backend.read()
+    }
+
+    fn write_storage(&mut self) -> Result<&mut dyn WritableStorage> {
+        self.backend.write()
     }
 
     fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
         let variable = create.node.variable.clone();
         let properties = create_properties(&create.node, params)?;
         let node_id = self
-            .storage
+            .write_storage()?
             .create_node(create.node.labels.clone(), properties)?;
         let returns = create_returns(&create.returns, variable.as_deref())?;
         let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
         let row = returns
             .iter()
             .map(|item| {
-                project_created_item(&self.storage, node_id, variable.as_deref(), item, params)
+                project_created_item(
+                    self.read_storage(),
+                    node_id,
+                    variable.as_deref(),
+                    item,
+                    params,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -180,11 +218,11 @@ impl Graph {
             create.matches.clone(),
             ReturnProjection::Items(element_id_return_items(&endpoint_variables)),
         )?;
-        let endpoint_result = execute(&self.storage, plan(endpoint_query)?, params)?;
+        let endpoint_result = execute(self.read_storage(), plan(endpoint_query)?, params)?;
         let mut created_relationships = Vec::new();
 
         for row in endpoint_result.rows {
-            let ids = entity_ids_from_row(&self.storage, &endpoint_result.columns, &row)?;
+            let ids = entity_ids_from_row(self.read_storage(), &endpoint_result.columns, &row)?;
             let mut created_row = CreatedRelationshipRow::default();
             let mut path_nodes = Vec::new();
             let mut path_relationships = Vec::new();
@@ -201,14 +239,17 @@ impl Graph {
                     relationship_write_endpoints(start, end, create_pattern.relationship.direction);
                 let relationship_type = relationship_create_type(&create_pattern.relationship)?;
                 let properties = relationship_properties_with_entities(
-                    &self.storage,
+                    self.read_storage(),
                     &ids,
                     &create_pattern.relationship,
                     params,
                 )?;
-                let relationship_id =
-                    self.storage
-                        .create_relationship(start, end, relationship_type, properties)?;
+                let relationship_id = self.write_storage()?.create_relationship(
+                    start,
+                    end,
+                    relationship_type,
+                    properties,
+                )?;
                 if let Some(variable) = &create_pattern.relationship.variable {
                     created_row
                         .relationships
@@ -244,7 +285,7 @@ impl Graph {
                     .iter()
                     .map(|item| {
                         project_created_relationships_item(
-                            &self.storage,
+                            self.read_storage(),
                             relationship_ids,
                             item,
                             params,
@@ -273,7 +314,7 @@ impl Graph {
             .collect::<Vec<_>>();
         let target_query =
             query_from_matches(set.matches.clone(), ReturnProjection::Items(target_items))?;
-        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
@@ -281,7 +322,8 @@ impl Graph {
             for (index, variable) in target_result.columns.iter().enumerate() {
                 match row.values.get(index) {
                     Some(Value::String(external_id)) => {
-                        let entity_id = entity_id_from_external_id(&self.storage, external_id)?;
+                        let entity_id =
+                            entity_id_from_external_id(self.read_storage(), external_id)?;
                         ids.insert(variable.clone(), entity_id);
                     }
                     Some(Value::Null) => {}
@@ -301,7 +343,7 @@ impl Graph {
                 let Some(entity_id) = ids.get(&set_item_variable(item)).copied() else {
                     continue;
                 };
-                apply_set_item(&mut self.storage, ids, entity_id, item, params)?;
+                apply_set_item(self.write_storage()?, ids, entity_id, item, params)?;
             }
         }
 
@@ -312,7 +354,7 @@ impl Graph {
             .map(|ids| {
                 returns
                     .iter()
-                    .map(|item| project_set_item(&self.storage, ids, item, params))
+                    .map(|item| project_set_item(self.read_storage(), ids, item, params))
                     .collect::<Result<Vec<_>>>()
                     .map(|values| Record { values })
             })
@@ -347,17 +389,17 @@ impl Graph {
             foreach.matches.clone(),
             ReturnProjection::Items(target_items),
         )?;
-        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
-            let ids = entity_ids_from_row(&self.storage, &target_result.columns, row)?;
+            let ids = entity_ids_from_row(self.read_storage(), &target_result.columns, row)?;
             matched_rows.push(ids);
         }
 
         for ids in &matched_rows {
             let list_value = evaluate_write_expression_with_entities(
-                &self.storage,
+                self.read_storage(),
                 ids,
                 &foreach.expression,
                 params,
@@ -374,7 +416,7 @@ impl Graph {
                         continue;
                     };
                     let item = substitute_set_item_value(item, &foreach.variable, &value);
-                    apply_set_item(&mut self.storage, ids, entity_id, &item, params)?;
+                    apply_set_item(self.write_storage()?, ids, entity_id, &item, params)?;
                 }
             }
         }
@@ -386,7 +428,7 @@ impl Graph {
             .map(|ids| {
                 returns
                     .iter()
-                    .map(|item| project_set_item(&self.storage, ids, item, params))
+                    .map(|item| project_set_item(self.read_storage(), ids, item, params))
                     .collect::<Result<Vec<_>>>()
                     .map(|values| Record { values })
             })
@@ -408,7 +450,7 @@ impl Graph {
             delete.matches.clone(),
             ReturnProjection::Items(target_items),
         )?;
-        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
         let mut relationship_ids = BTreeSet::new();
         let mut node_ids = BTreeSet::new();
 
@@ -417,7 +459,7 @@ impl Graph {
                 let Value::String(external_id) = value else {
                     continue;
                 };
-                match entity_id_from_external_id(&self.storage, external_id)? {
+                match entity_id_from_external_id(self.read_storage(), external_id)? {
                     EntityId::Relationship(relationship_id) => {
                         relationship_ids.insert(relationship_id);
                     }
@@ -429,13 +471,13 @@ impl Graph {
         }
 
         for relationship_id in relationship_ids {
-            self.storage.delete_relationship(relationship_id)?;
+            self.write_storage()?.delete_relationship(relationship_id)?;
         }
         for node_id in node_ids {
             if delete.detach {
-                self.storage.detach_delete_node(node_id)?;
+                self.write_storage()?.detach_delete_node(node_id)?;
             } else {
-                self.storage.delete_node(node_id)?;
+                self.write_storage()?.delete_node(node_id)?;
             }
         }
 
@@ -462,7 +504,7 @@ impl Graph {
             remove.matches.clone(),
             ReturnProjection::Items(target_items),
         )?;
-        let target_result = execute(&self.storage, plan(target_query)?, params)?;
+        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
@@ -470,7 +512,8 @@ impl Graph {
             for (index, variable) in target_result.columns.iter().enumerate() {
                 match row.values.get(index) {
                     Some(Value::String(external_id)) => {
-                        let entity_id = entity_id_from_external_id(&self.storage, external_id)?;
+                        let entity_id =
+                            entity_id_from_external_id(self.read_storage(), external_id)?;
                         ids.insert(variable.clone(), entity_id);
                     }
                     Some(Value::Null) => {}
@@ -490,7 +533,7 @@ impl Graph {
                 let Some(entity_id) = ids.get(&remove_item_variable(item)).copied() else {
                     continue;
                 };
-                apply_remove_item(&mut self.storage, entity_id, item)?;
+                apply_remove_item(self.write_storage()?, entity_id, item)?;
             }
         }
 
@@ -525,17 +568,17 @@ impl Graph {
     ) -> Result<QueryResult> {
         let variable = node.variable.clone();
         let properties = create_properties(&node, params)?;
-        let (node_id, created) = match find_merge_node(&self.storage, &node, &properties)? {
+        let (node_id, created) = match find_merge_node(self.read_storage(), &node, &properties)? {
             Some(node_id) => (node_id, false),
             None => (
-                self.storage
+                self.write_storage()?
                     .create_node(node.labels.clone(), properties.clone())?,
                 true,
             ),
         };
         if let Some(variable) = variable.as_deref() {
             apply_merge_actions(
-                &mut self.storage,
+                self.write_storage()?,
                 EntityId::Node(node_id),
                 variable,
                 created,
@@ -552,7 +595,13 @@ impl Graph {
         let row = returns
             .iter()
             .map(|item| {
-                project_created_item(&self.storage, node_id, variable.as_deref(), item, params)
+                project_created_item(
+                    self.read_storage(),
+                    node_id,
+                    variable.as_deref(),
+                    item,
+                    params,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -580,24 +629,24 @@ impl Graph {
             matches,
             ReturnProjection::Items(element_id_return_items(&endpoint_variables)),
         )?;
-        let endpoint_result = execute(&self.storage, plan(endpoint_query)?, params)?;
+        let endpoint_result = execute(self.read_storage(), plan(endpoint_query)?, params)?;
         let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
         let mut relationship_ids = Vec::new();
 
         for row in endpoint_result.rows {
-            let ids = entity_ids_from_row(&self.storage, &endpoint_result.columns, &row)?;
+            let ids = entity_ids_from_row(self.read_storage(), &endpoint_result.columns, &row)?;
             let start = node_id_from_entities(&ids, &start_variable, "start")?;
             let end = node_id_from_entities(&ids, &end_variable, "end")?;
             let direction = merge_pattern.relationship.direction;
             let (start, end) = relationship_write_endpoints(start, end, direction);
             let properties = relationship_properties_with_entities(
-                &self.storage,
+                self.read_storage(),
                 &ids,
                 &merge_pattern.relationship,
                 params,
             )?;
             let (relationship_id, created) = match find_merge_relationship(
-                &self.storage,
+                self.read_storage(),
                 start,
                 end,
                 direction,
@@ -606,7 +655,7 @@ impl Graph {
             )? {
                 Some(relationship_id) => (relationship_id, false),
                 None => (
-                    self.storage.create_relationship(
+                    self.write_storage()?.create_relationship(
                         start,
                         end,
                         relationship_type.clone(),
@@ -617,7 +666,7 @@ impl Graph {
             };
             if let Some(variable) = relationship_variable.as_deref() {
                 apply_merge_actions(
-                    &mut self.storage,
+                    self.write_storage()?,
                     EntityId::Relationship(relationship_id),
                     variable,
                     created,
@@ -642,7 +691,7 @@ impl Graph {
                     .iter()
                     .map(|item| {
                         project_created_relationship_item(
-                            &self.storage,
+                            self.read_storage(),
                             *relationship_id,
                             relationship_variable.as_deref(),
                             item,
@@ -708,7 +757,7 @@ fn create_properties(node: &NodePattern, params: &Params) -> Result<Properties> 
 }
 
 fn find_merge_node(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     pattern: &NodePattern,
     properties: &Properties,
 ) -> Result<Option<NodeId>> {
@@ -732,7 +781,7 @@ fn find_merge_node(
 }
 
 fn find_merge_relationship(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     start: NodeId,
     end: NodeId,
     direction: Direction,
@@ -1561,7 +1610,7 @@ fn remove_item_variable(item: &RemoveItem) -> String {
 }
 
 fn apply_set_item(
-    storage: &mut Storage,
+    storage: &mut dyn WritableStorage,
     ids: &BTreeMap<String, EntityId>,
     entity_id: EntityId,
     item: &SetItem,
@@ -1636,7 +1685,7 @@ fn apply_set_item(
 }
 
 fn evaluate_write_map_expression_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     expression: &Expression,
     params: &Params,
@@ -1659,7 +1708,11 @@ fn evaluate_write_map_expression_with_entities(
     }
 }
 
-fn apply_remove_item(storage: &mut Storage, entity_id: EntityId, item: &RemoveItem) -> Result<()> {
+fn apply_remove_item(
+    storage: &mut dyn WritableStorage,
+    entity_id: EntityId,
+    item: &RemoveItem,
+) -> Result<()> {
     match item {
         RemoveItem::Property { key, .. } => match entity_id {
             EntityId::Node(node_id) => storage.remove_node_property(node_id, key),
@@ -1706,7 +1759,7 @@ fn relationship_matches_merge_properties(
 }
 
 fn apply_merge_actions(
-    storage: &mut Storage,
+    storage: &mut dyn WritableStorage,
     entity_id: EntityId,
     variable: &str,
     created: bool,
@@ -1819,7 +1872,7 @@ fn relationship_create_type(relationship: &RelationshipPattern) -> Result<String
 }
 
 fn relationship_properties_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     relationship: &RelationshipPattern,
     params: &Params,
@@ -1834,7 +1887,10 @@ fn relationship_properties_with_entities(
         .collect()
 }
 
-fn entity_id_from_external_id(storage: &Storage, external_id: &str) -> Result<EntityId> {
+fn entity_id_from_external_id(
+    storage: &dyn StorageInterface,
+    external_id: &str,
+) -> Result<EntityId> {
     if let Some(node_id) = storage.node_by_external_id(external_id) {
         return Ok(EntityId::Node(node_id));
     }
@@ -1912,7 +1968,7 @@ fn element_id_return_items(variables: &[String]) -> Vec<ReturnItem> {
 }
 
 fn entity_ids_from_row(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     columns: &[String],
     row: &Record,
 ) -> Result<BTreeMap<String, EntityId>> {
@@ -2316,7 +2372,7 @@ fn evaluate_contextless_write_operand(operand: &Operand, params: &Params) -> Res
 }
 
 fn evaluate_write_expression_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     expression: &Expression,
     params: &Params,
@@ -2755,7 +2811,7 @@ fn evaluate_contextless_write_reduce(
 }
 
 fn evaluate_write_map_projection(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     variable: &str,
     items: &[crate::cypher::ast::MapProjectionItem],
@@ -2797,7 +2853,7 @@ fn evaluate_write_map_projection(
 }
 
 fn evaluate_write_list_comprehension_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     variable: &str,
     list: Value,
@@ -2837,7 +2893,7 @@ fn evaluate_write_list_comprehension_with_entities(
 }
 
 fn evaluate_write_pattern_comprehension(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     pattern: &Pattern,
     predicate: Option<&Predicate>,
@@ -2955,7 +3011,7 @@ fn evaluate_write_pattern_comprehension(
 }
 
 fn evaluate_write_list_predicate_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     mode: crate::cypher::ast::ListPredicateMode,
     variable: &str,
@@ -2990,7 +3046,7 @@ fn evaluate_write_list_predicate_with_entities(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_write_reduce_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     accumulator: &str,
     initial: Value,
@@ -3034,7 +3090,7 @@ fn write_list_predicate_result(
 }
 
 fn evaluate_write_predicate(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     predicate: &Predicate,
     params: &Params,
@@ -3098,7 +3154,7 @@ fn evaluate_write_predicate(
 }
 
 fn evaluate_write_pattern_predicate(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     pattern: &Pattern,
     params: &Params,
@@ -3183,7 +3239,7 @@ fn evaluate_write_pattern_predicate(
 }
 
 fn evaluate_write_exists_subquery(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     matches: &[MatchClause],
     params: &Params,
@@ -3247,7 +3303,7 @@ fn write_optional_node_binding(
 }
 
 fn write_node_matches(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     node: &crate::storage::Node,
     pattern: &NodePattern,
@@ -3265,7 +3321,7 @@ fn write_node_matches(
 }
 
 fn write_relationship_matches(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     relationship: &crate::storage::Relationship,
     pattern: &RelationshipPattern,
@@ -3290,7 +3346,7 @@ fn write_relationship_matches(
 }
 
 fn write_properties_match(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     properties: &Properties,
     predicates: &[crate::cypher::ast::PropertyPredicate],
@@ -3311,7 +3367,7 @@ fn write_properties_match(
 }
 
 fn evaluate_write_operand(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     operand: &Operand,
     params: &Params,
@@ -3359,7 +3415,7 @@ fn evaluate_write_operand(
 }
 
 fn entity_property_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     variable: &str,
     key: &str,
@@ -3388,7 +3444,7 @@ fn entity_property_value(
 }
 
 fn entity_properties(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     variable: &str,
 ) -> Result<Properties> {
@@ -4136,7 +4192,7 @@ fn evaluate_write_arithmetic_expression(
 }
 
 fn evaluate_write_arithmetic_expression_with_entities(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     left: &Expression,
     right: &Expression,
@@ -4347,7 +4403,7 @@ fn create_relationship_returns(
 }
 
 fn project_created_relationships_item(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     created: &CreatedRelationshipRow,
     item: &ReturnItem,
     params: &Params,
@@ -4438,7 +4494,7 @@ fn project_created_relationships_item(
     }
 }
 
-fn created_path_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
+fn created_path_value(storage: &dyn StorageInterface, path: &CreatedPath) -> Result<Value> {
     let Value::List(nodes) = created_path_nodes_value(storage, path)? else {
         unreachable!("created_path_nodes_value always returns Value::List")
     };
@@ -4470,7 +4526,7 @@ fn created_path_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
     }))
 }
 
-fn created_path_nodes_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
+fn created_path_nodes_value(storage: &dyn StorageInterface, path: &CreatedPath) -> Result<Value> {
     path.nodes
         .iter()
         .map(|node_id| {
@@ -4487,7 +4543,10 @@ fn created_path_nodes_value(storage: &Storage, path: &CreatedPath) -> Result<Val
         .map(|nodes| Value::List(nodes.into_iter().map(Value::Node).collect()))
 }
 
-fn created_path_relationships_value(storage: &Storage, path: &CreatedPath) -> Result<Value> {
+fn created_path_relationships_value(
+    storage: &dyn StorageInterface,
+    path: &CreatedPath,
+) -> Result<Value> {
     path.relationships
         .iter()
         .map(|relationship_id| relationship_value(storage, *relationship_id))
@@ -4498,7 +4557,7 @@ fn created_path_relationships_value(storage: &Storage, path: &CreatedPath) -> Re
 }
 
 fn project_created_item(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     node_id: NodeId,
     created_variable: Option<&str>,
     item: &ReturnItem,
@@ -4569,7 +4628,7 @@ fn project_created_item(
 }
 
 fn project_created_relationship_item(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     relationship_id: RelationshipId,
     created_variable: Option<&str>,
     item: &ReturnItem,
@@ -4652,7 +4711,7 @@ fn set_returns(
 }
 
 fn project_set_item(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
     item: &ReturnItem,
     params: &Params,
@@ -4787,7 +4846,7 @@ fn set_entity_id(ids: &BTreeMap<String, EntityId>, variable: &str) -> Result<Ent
 }
 
 fn relationship_value(
-    storage: &Storage,
+    storage: &dyn StorageInterface,
     relationship_id: RelationshipId,
 ) -> Result<crate::RelationshipValue> {
     let relationship = storage

@@ -29,5 +29,8 @@ NEO4J_REAL_FIXTURE=/tmp/neo4j-aligned/data/databases/neo4j \
   cargo test --test neo4j_storage_interop -- --ignored
 ```
 
+The generator drops Neo4j's default token lookup indexes because writable
+littlegraph access deliberately rejects every active schema rule.
+
 Use `standard` as both the output suffix and second generator argument to test
 the standard record format.

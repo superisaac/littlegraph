@@ -10,6 +10,20 @@ use super::Neo4jStoreFormat;
 const TOKEN_RECORD_SIZE: usize = 5;
 const PROPERTY_KEY_TOKEN_RECORD_SIZE: usize = 9;
 
+pub(super) fn encode_label_token(name_id: u32) -> [u8; TOKEN_RECORD_SIZE] {
+    let mut bytes = [0_u8; TOKEN_RECORD_SIZE];
+    bytes[0] = 1;
+    bytes[1..5].copy_from_slice(&name_id.to_be_bytes());
+    bytes
+}
+
+pub(super) fn encode_property_key_token(name_id: u32) -> [u8; PROPERTY_KEY_TOKEN_RECORD_SIZE] {
+    let mut bytes = [0_u8; PROPERTY_KEY_TOKEN_RECORD_SIZE];
+    bytes[0] = 1;
+    bytes[5..9].copy_from_slice(&name_id.to_be_bytes());
+    bytes
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct TokenCatalog {
     pub(super) labels: BTreeMap<u32, String>,
@@ -298,6 +312,19 @@ mod tests {
             assert_eq!(catalog.relationship_types.get(&0).unwrap(), "KNOWS");
             assert_eq!(catalog.property_keys.get(&0).unwrap(), "名字");
         }
+    }
+
+    #[test]
+    fn encodes_a_property_key_token_record() {
+        let bytes = encode_property_key_token(0x1234_5678);
+        assert_eq!(bytes[0], 1);
+        assert_eq!(&bytes[1..5], &[0; 4]);
+        assert_eq!(read_u32(&bytes[5..9]), 0x1234_5678);
+    }
+
+    #[test]
+    fn encodes_a_label_token_record() {
+        assert_eq!(encode_label_token(0x1234_5678), [1, 0x12, 0x34, 0x56, 0x78]);
     }
 
     #[test]
