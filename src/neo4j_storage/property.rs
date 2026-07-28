@@ -57,6 +57,10 @@ pub(super) struct PropertyCatalog {
 }
 
 impl PropertyCatalog {
+    pub(super) fn remove_record_for_reuse(&mut self, record_id: u64) {
+        self.records.remove(&record_id);
+    }
+
     fn insert_chain(&mut self, records: Vec<PropertyRecord>) -> Result<()> {
         for record in records {
             let record_id = record.neo4j_id;
@@ -130,6 +134,40 @@ impl PropertyCatalog {
             first_record_id: block.values[0] >> 28,
         })
     }
+
+    pub(super) fn prepare_chain_deletion(
+        &self,
+        first_record_id: Option<u64>,
+    ) -> std::result::Result<PropertyChainDeletion, String> {
+        let mut deletion = PropertyChainDeletion::default();
+        let mut current = first_record_id;
+        let mut seen = BTreeSet::new();
+        while let Some(record_id) = current {
+            if !seen.insert(record_id) {
+                return Err(format!("property chain cycle at record {record_id}"));
+            }
+            let record = self.records.get(&record_id).ok_or_else(|| {
+                format!("property record {record_id} disappeared from the catalog")
+            })?;
+            for block in &record.blocks {
+                match block.property_type {
+                    9 => deletion.dynamic_strings.push(block.values[0] >> 28),
+                    10 => deletion.dynamic_arrays.push(block.values[0] >> 28),
+                    _ => {}
+                }
+            }
+            deletion.property_records.push((record_id, [0_u8; 41]));
+            current = record.next;
+        }
+        Ok(deletion)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PropertyChainDeletion {
+    pub(super) property_records: Vec<(u64, [u8; 41])>,
+    pub(super) dynamic_strings: Vec<u64>,
+    pub(super) dynamic_arrays: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,16 +232,11 @@ pub(super) fn apply_fixed_size_update(
             .iter()
             .position(|candidate| candidate.key_id == key_id)
             .ok_or_else(|| format!("property key token ID {key_id} disappeared from the record"))?;
-        if matches!(source.blocks[block_index].property_type, 9 | 10) {
-            if source.blocks[block_index].values == block.values {
-                return Ok(PropertyMutation {
-                    records: vec![(source_id, encode_record(source)?)],
-                    new_head: None,
-                });
-            }
-            return Err(
-                "replacing a dynamic property requires dynamic record reclamation".to_owned(),
-            );
+        if source.blocks[block_index].values == block.values {
+            return Ok(PropertyMutation {
+                records: vec![(source_id, encode_record(source)?)],
+                new_head: None,
+            });
         }
         let used_blocks = source
             .blocks
@@ -1870,7 +1903,7 @@ mod tests {
         assert_eq!((first >> 24) & 0x0f, 9);
         assert_eq!(first >> 28, 19);
 
-        let error = apply_fixed_size_update(
+        let replacement = apply_fixed_size_update(
             &mut catalog,
             Some(4),
             7,
@@ -1879,8 +1912,9 @@ mod tests {
             Some(20),
             None,
         )
-        .unwrap_err();
-        assert!(error.contains("dynamic record reclamation"));
+        .expect("the writable layer handles old dynamic record reclamation");
+        let first = u64::from_be_bytes(replacement.records[0].1[9..17].try_into().unwrap());
+        assert_eq!(first >> 28, 20);
 
         apply_fixed_size_update(
             &mut catalog,
@@ -1891,7 +1925,7 @@ mod tests {
             Some(19),
             None,
         )
-        .expect("reusing the existing dynamic pointer is safe");
+        .expect("replacing a dynamic pointer is safe after reclamation is prepared");
     }
 
     #[test]

@@ -14,6 +14,8 @@ mod node;
 mod page;
 mod property;
 mod relationship;
+#[allow(dead_code)]
+mod relationship_group;
 mod schema;
 mod token;
 mod transaction;
@@ -21,7 +23,7 @@ mod writable;
 
 pub(crate) use writable::Neo4jWritableStorage;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
@@ -38,9 +40,12 @@ pub struct Neo4jStorage {
     tokens: token::TokenCatalog,
     nodes: node::NodeCatalog,
     relationships: relationship::RelationshipCatalog,
+    #[allow(dead_code)]
+    relationship_groups: Box<relationship_group::RelationshipGroupCatalog>,
     properties: property::PropertyCatalog,
     query_nodes: Vec<Node>,
     query_relationships: Vec<Relationship>,
+    deleted: Box<DeletedEntities>,
     outgoing: Vec<Vec<RelationshipId>>,
     incoming: Vec<Vec<RelationshipId>>,
     label_index: BTreeMap<String, Vec<NodeId>>,
@@ -53,6 +58,157 @@ pub(super) struct StagedPropertyUpdate {
 }
 
 type PropertyRecordPatches = Vec<(u64, [u8; 41])>;
+type RelationshipHeadPatch = Option<(u64, [u8; 34])>;
+
+#[derive(Clone, Debug, Default)]
+struct DeletedEntities {
+    nodes: BTreeSet<NodeId>,
+    relationships: BTreeSet<RelationshipId>,
+}
+
+pub(super) struct DeletedRelationship {
+    pub(super) neo4j_id: u64,
+    pub(super) start: NodeId,
+    pub(super) end: NodeId,
+    pub(super) type_id: u32,
+    pub(super) node_heads: Vec<(u64, Option<u64>)>,
+    pub(super) record_patches: BTreeMap<u64, [u8; 34]>,
+    pub(super) group_patches: BTreeMap<u64, [u8; 25]>,
+    pub(super) degree_deltas: Vec<(u64, u8, i64)>,
+    pub(super) freed_group_records: BTreeSet<u64>,
+}
+
+pub(super) struct DeletedNode {
+    pub(super) neo4j_id: u64,
+    pub(super) label_ids: Vec<u32>,
+}
+
+pub(super) struct DenseRelationshipHead {
+    pub(super) group_id: u64,
+    pub(super) previous: Option<u64>,
+    pub(super) next: Option<u64>,
+    pub(super) degree_delta: Option<i64>,
+    pub(super) group_patch: [u8; 25],
+    pub(super) relationship_patch: Option<(u64, [u8; 34])>,
+}
+
+pub(super) struct DenseRelationshipGroupCreation {
+    pub(super) group_patch: [u8; 25],
+    pub(super) previous_patch: Option<(u64, [u8; 25])>,
+    pub(super) node_head: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SparseDenseGroupPlan {
+    pub(super) type_id: u32,
+    pub(super) outgoing: Vec<u64>,
+    pub(super) incoming: Vec<u64>,
+    pub(super) loops: Vec<u64>,
+}
+
+fn relationship_record_mut(
+    records: &mut [relationship::RelationshipRecord],
+    neo4j_id: u64,
+) -> Result<&mut relationship::RelationshipRecord> {
+    records
+        .iter_mut()
+        .find(|record| record.neo4j_id == neo4j_id)
+        .ok_or_else(|| {
+            crate::Error::Validation(format!(
+                "relationship chain references unloaded record {neo4j_id}"
+            ))
+        })
+}
+
+fn chain_state(
+    record: &relationship::RelationshipRecord,
+    node_id: u64,
+) -> Result<(Option<u64>, Option<u64>, bool, u64)> {
+    let mut states = Vec::new();
+    if record.start == node_id {
+        states.push((
+            record.first_previous,
+            record.first_next,
+            record.first_in_start_chain,
+        ));
+    }
+    if record.end == node_id {
+        states.push((
+            record.second_previous,
+            record.second_next,
+            record.first_in_end_chain,
+        ));
+    }
+    let state = states.first().copied().ok_or_else(|| {
+        crate::Error::Validation(format!(
+            "relationship {} does not reference node {node_id}",
+            record.neo4j_id
+        ))
+    })?;
+    if states.iter().any(|candidate| *candidate != state) {
+        return Err(crate::Error::Validation(format!(
+            "loop relationship {} has inconsistent chain fields",
+            record.neo4j_id
+        )));
+    }
+    let degree = if state.2 {
+        state.0.ok_or_else(|| {
+            crate::Error::Validation("relationship chain head has no degree".to_owned())
+        })?
+    } else {
+        0
+    };
+    Ok((state.0, state.1, state.2, degree))
+}
+
+fn set_chain_previous(
+    record: &mut relationship::RelationshipRecord,
+    node_id: u64,
+    first: bool,
+    value: u64,
+) -> Result<()> {
+    let mut matched = false;
+    if record.start == node_id {
+        record.first_previous = Some(value);
+        record.first_in_start_chain = first;
+        matched = true;
+    }
+    if record.end == node_id {
+        record.second_previous = Some(value);
+        record.first_in_end_chain = first;
+        matched = true;
+    }
+    if !matched {
+        return Err(crate::Error::Validation(format!(
+            "relationship {} does not reference node {node_id}",
+            record.neo4j_id
+        )));
+    }
+    Ok(())
+}
+
+fn set_chain_next(
+    record: &mut relationship::RelationshipRecord,
+    node_id: u64,
+    next: Option<u64>,
+) -> Result<()> {
+    let mut matched = false;
+    if record.start == node_id {
+        record.first_next = next;
+        matched = true;
+    }
+    if record.end == node_id {
+        record.second_next = next;
+        matched = true;
+    }
+    if !matched {
+        return Err(crate::Error::Validation(format!(
+            "relationship {} does not reference node {node_id}",
+            record.neo4j_id
+        )));
+    }
+    Ok(())
+}
 
 impl Neo4jStorage {
     /// Open a Neo4j database directory without modifying any store file.
@@ -79,7 +235,7 @@ impl Neo4jStorage {
             nodes
                 .records
                 .iter()
-                .map(|node| (node.neo4j_id, node.next_relationship)),
+                .map(|node| (node.neo4j_id, node.next_relationship, node.dense)),
         )?;
         let relationship_properties = property::load_relationship_properties(
             database_directory,
@@ -87,6 +243,30 @@ impl Neo4jStorage {
             &tokens.property_keys,
             &mut relationships.records,
         )?;
+        let relationship_ids = relationships
+            .records
+            .iter()
+            .map(|relationship| relationship.neo4j_id)
+            .collect::<BTreeSet<_>>();
+        let relationship_group_path = database_directory.join("neostore.relationshipgroupstore.db");
+        let dense_node_heads = nodes
+            .records
+            .iter()
+            .filter(|node| node.dense)
+            .map(|node| (node.neo4j_id, node.next_relationship))
+            .collect::<BTreeMap<_, _>>();
+        let relationship_groups = if relationship_group_path.exists() {
+            relationship_group::load(
+                database_directory,
+                format,
+                &node_ids,
+                &dense_node_heads,
+                &relationship_ids,
+                &tokens.relationship_types.keys().copied().collect(),
+            )?
+        } else {
+            relationship_group::RelationshipGroupCatalog::default()
+        };
         properties.merge(relationship_properties)?;
         let (query_nodes, query_relationships, outgoing, incoming, label_index) =
             build_query_view(&nodes, &relationships, &tokens.relationship_types)?;
@@ -96,9 +276,11 @@ impl Neo4jStorage {
             tokens,
             nodes,
             relationships,
+            relationship_groups: Box::new(relationship_groups),
             properties,
             query_nodes,
             query_relationships,
+            deleted: Box::new(DeletedEntities::default()),
             outgoing,
             incoming,
             label_index,
@@ -196,6 +378,13 @@ impl Neo4jStorage {
         self.tokens.labels.values().any(|name| name == label)
     }
 
+    pub(super) fn has_relationship_type(&self, relationship_type: &str) -> bool {
+        self.tokens
+            .relationship_types
+            .values()
+            .any(|name| name == relationship_type)
+    }
+
     pub(super) fn insert_label_token(&mut self, id: u32, label: String) -> Result<()> {
         if self.tokens.labels.contains_key(&id) {
             return Err(crate::Error::Validation(format!(
@@ -223,6 +412,25 @@ impl Neo4jStorage {
             )));
         }
         self.tokens.property_keys.insert(id, key);
+        Ok(())
+    }
+
+    pub(super) fn insert_relationship_type_token(
+        &mut self,
+        id: u32,
+        relationship_type: String,
+    ) -> Result<()> {
+        if self.tokens.relationship_types.contains_key(&id) {
+            return Err(crate::Error::Validation(format!(
+                "Neo4j relationship type token ID {id} is already in use"
+            )));
+        }
+        if self.has_relationship_type(&relationship_type) {
+            return Err(crate::Error::Validation(format!(
+                "Neo4j relationship type token `{relationship_type}` already exists"
+            )));
+        }
+        self.tokens.relationship_types.insert(id, relationship_type);
         Ok(())
     }
 
@@ -255,37 +463,47 @@ impl Neo4jStorage {
         neo4j_id: u64,
         labels: Vec<(u32, String)>,
     ) -> Result<NodeId> {
-        if self
+        let existing_id = self
             .nodes
             .records
             .iter()
-            .any(|node| node.neo4j_id == neo4j_id)
-        {
+            .position(|node| node.neo4j_id == neo4j_id);
+        if existing_id.is_some_and(|id| !self.deleted.nodes.contains(&id)) {
             return Err(crate::Error::Validation(format!(
                 "Neo4j node record ID {neo4j_id} is already in use"
             )));
         }
-        let id = self.query_nodes.len();
+        let id = existing_id.unwrap_or(self.query_nodes.len());
         let label_names = labels
             .iter()
             .map(|(_, name)| name.clone())
             .collect::<Vec<_>>();
-        self.nodes.records.push(node::NodeRecord {
+        let record = node::NodeRecord {
             neo4j_id,
             next_property: None,
             next_relationship: None,
             dense: false,
             labels: label_names.clone(),
             properties: crate::value::Properties::new(),
-        });
-        self.query_nodes.push(Node {
+        };
+        let query_node = Node {
             id,
             external_id: neo4j_id.to_string(),
             labels: label_names,
             properties: crate::value::Properties::new(),
-        });
-        self.outgoing.push(Vec::new());
-        self.incoming.push(Vec::new());
+        };
+        if existing_id.is_some() {
+            self.nodes.records[id] = record;
+            self.query_nodes[id] = query_node;
+            self.outgoing[id].clear();
+            self.incoming[id].clear();
+            self.deleted.nodes.remove(&id);
+        } else {
+            self.nodes.records.push(record);
+            self.query_nodes.push(query_node);
+            self.outgoing.push(Vec::new());
+            self.incoming.push(Vec::new());
+        }
         for (_, label) in labels {
             self.nodes
                 .label_index
@@ -303,6 +521,944 @@ impl Neo4jStorage {
             .get(id)
             .map(|node| node.neo4j_id)
             .ok_or_else(|| crate::Error::Execution(format!("node id {id} does not exist")))
+    }
+
+    pub(super) fn relationship_type_id(&self, relationship_type: &str) -> Result<u32> {
+        self.tokens
+            .relationship_types
+            .iter()
+            .find_map(|(id, name)| (name == relationship_type).then_some(*id))
+            .ok_or_else(|| {
+                crate::Error::UnsupportedWriteQuery(format!(
+                    "Neo4j relationship type token `{relationship_type}` does not exist"
+                ))
+            })
+    }
+
+    pub(super) fn node_relationship_state(&self, id: NodeId) -> Result<(u64, Option<u64>, bool)> {
+        self.nodes
+            .records
+            .get(id)
+            .map(|node| (node.neo4j_id, node.next_relationship, node.dense))
+            .ok_or_else(|| crate::Error::Execution(format!("node id {id} does not exist")))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn sparse_relationship_chain(&self, id: NodeId) -> Result<Vec<u64>> {
+        let node = self
+            .nodes
+            .records
+            .get(id)
+            .ok_or_else(|| crate::Error::Execution(format!("node id {id} does not exist")))?;
+        if node.dense {
+            return Err(crate::Error::Validation(format!(
+                "Neo4j node {} is already dense",
+                node.neo4j_id
+            )));
+        }
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut current = node.next_relationship;
+        let mut expected_previous = None;
+        while let Some(record_id) = current {
+            if !seen.insert(record_id) {
+                return Err(crate::Error::Validation(format!(
+                    "sparse relationship chain for node {} contains a cycle",
+                    node.neo4j_id
+                )));
+            }
+            let record = self
+                .relationships
+                .records
+                .iter()
+                .find(|record| record.neo4j_id == record_id)
+                .ok_or_else(|| {
+                    crate::Error::Validation(format!(
+                        "sparse relationship chain references missing record {record_id}"
+                    ))
+                })?;
+            let (previous, next, first, _) = chain_state(record, node.neo4j_id)?;
+            if chain.is_empty() {
+                if !first {
+                    return Err(crate::Error::Validation(
+                        "sparse relationship chain head is not first".to_owned(),
+                    ));
+                }
+            } else if first || previous != expected_previous {
+                return Err(crate::Error::Validation(format!(
+                    "sparse relationship chain has an inconsistent previous link at {record_id}"
+                )));
+            }
+            chain.push(record_id);
+            expected_previous = Some(record_id);
+            current = next;
+        }
+        Ok(chain)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn sparse_dense_group_plan(&self, id: NodeId) -> Result<Vec<SparseDenseGroupPlan>> {
+        let node_id = self.node_neo4j_id(id)?;
+        let chain = self.sparse_relationship_chain(id)?;
+        let mut groups: BTreeMap<u32, SparseDenseGroupPlan> = BTreeMap::new();
+        for record_id in chain {
+            let record = self
+                .relationships
+                .records
+                .iter()
+                .find(|record| record.neo4j_id == record_id)
+                .ok_or_else(|| {
+                    crate::Error::Validation(format!(
+                        "sparse relationship chain references missing record {record_id}"
+                    ))
+                })?;
+            let group = groups
+                .entry(record.type_id)
+                .or_insert_with(|| SparseDenseGroupPlan {
+                    type_id: record.type_id,
+                    outgoing: Vec::new(),
+                    incoming: Vec::new(),
+                    loops: Vec::new(),
+                });
+            if record.start == node_id && record.end == node_id {
+                group.loops.push(record_id);
+            } else if record.start == node_id {
+                group.outgoing.push(record_id);
+            } else if record.end == node_id {
+                group.incoming.push(record_id);
+            } else {
+                return Err(crate::Error::Validation(format!(
+                    "relationship {record_id} does not reference node {node_id}"
+                )));
+            }
+        }
+        Ok(groups.into_values().collect())
+    }
+
+    pub(super) fn connect_sparse_relationship_head(
+        &mut self,
+        node_id: NodeId,
+        relationship_id: u64,
+    ) -> Result<(u64, RelationshipHeadPatch)> {
+        let node =
+            self.nodes.records.get(node_id).ok_or_else(|| {
+                crate::Error::Execution(format!("node id {node_id} does not exist"))
+            })?;
+        if node.dense {
+            return Err(crate::Error::UnsupportedWriteQuery(format!(
+                "creating a relationship on dense Neo4j node {} is not supported",
+                node.neo4j_id
+            )));
+        }
+        let neo4j_node_id = node.neo4j_id;
+        let old_head = node.next_relationship;
+        let patch = if let Some(old_head) = old_head {
+            let position = self
+                .relationships
+                .records
+                .iter()
+                .position(|record| record.neo4j_id == old_head)
+                .ok_or_else(|| {
+                    crate::Error::Validation(format!(
+                        "Neo4j node {neo4j_node_id} relationship head {old_head} is not loaded"
+                    ))
+                })?;
+            let record = &mut self.relationships.records[position];
+            let mut degree = None;
+            if record.start == neo4j_node_id {
+                if !record.first_in_start_chain {
+                    return Err(crate::Error::Validation(format!(
+                        "relationship {old_head} is not first in node {neo4j_node_id} start chain"
+                    )));
+                }
+                degree = record.first_previous;
+                record.first_previous = Some(relationship_id);
+                record.first_in_start_chain = false;
+            }
+            if record.end == neo4j_node_id {
+                if !record.first_in_end_chain {
+                    return Err(crate::Error::Validation(format!(
+                        "relationship {old_head} is not first in node {neo4j_node_id} end chain"
+                    )));
+                }
+                if degree.is_some() && degree != record.second_previous {
+                    return Err(crate::Error::Validation(format!(
+                        "loop relationship {old_head} has inconsistent chain degrees"
+                    )));
+                }
+                degree = record.second_previous;
+                record.second_previous = Some(relationship_id);
+                record.first_in_end_chain = false;
+            }
+            let degree = degree.ok_or_else(|| {
+                crate::Error::Validation(format!(
+                    "relationship {old_head} does not reference node {neo4j_node_id}"
+                ))
+            })?;
+            let bytes = relationship::encode_catalog_record(record)
+                .map_err(crate::Error::UnsupportedWriteQuery)?;
+            Some((old_head, bytes, degree))
+        } else {
+            None
+        };
+        self.nodes.records[node_id].next_relationship = Some(relationship_id);
+        let (old_patch, old_degree) = match patch {
+            Some((record_id, bytes, degree)) => (Some((record_id, bytes)), degree),
+            None => (None, 0),
+        };
+        let new_degree = old_degree.checked_add(1).ok_or_else(|| {
+            crate::Error::UnsupportedWriteQuery("relationship degree overflow".to_owned())
+        })?;
+        Ok((new_degree, old_patch))
+    }
+
+    pub(super) fn connect_dense_relationship_head(
+        &mut self,
+        node_id: NodeId,
+        type_id: u32,
+        direction: u8,
+        relationship_id: u64,
+    ) -> Result<DenseRelationshipHead> {
+        let node =
+            self.nodes.records.get(node_id).ok_or_else(|| {
+                crate::Error::Execution(format!("node id {node_id} does not exist"))
+            })?;
+        if !node.dense {
+            return Err(crate::Error::Validation(format!(
+                "Neo4j node {} is not dense",
+                node.neo4j_id
+            )));
+        }
+        if direction > 2 {
+            return Err(crate::Error::Validation(
+                "dense relationship direction must be 0, 1, or 2".to_owned(),
+            ));
+        }
+        let neo4j_node_id = node.neo4j_id;
+        let group_ids = self
+            .relationship_groups
+            .by_node
+            .get(&neo4j_node_id)
+            .ok_or_else(|| {
+                crate::Error::UnsupportedWriteQuery(format!(
+                    "dense Neo4j node {neo4j_node_id} has no relationship group for type {type_id}"
+                ))
+            })?;
+        let group_position = self
+            .relationship_groups
+            .records
+            .iter()
+            .position(|(id, group)| group_ids.contains(id) && group.type_id == type_id)
+            .ok_or_else(|| {
+                crate::Error::UnsupportedWriteQuery(format!(
+                    "creating a new relationship group on dense Neo4j node {neo4j_node_id} is not supported"
+                ))
+            })?;
+        let (group_id, group) = &self.relationship_groups.records[group_position];
+        let group_id = *group_id;
+        let (old_head, external_degree) = match direction {
+            0 => (group.first_out, group.external_degrees_out),
+            1 => (group.first_in, group.external_degrees_in),
+            2 => (group.first_loop, group.external_degrees_loop),
+            _ => unreachable!(),
+        };
+        let (previous, relationship_patch, degree_delta, switch_to_external) =
+            if let Some(old_head) = old_head {
+                let old = relationship_record_mut(&mut self.relationships.records, old_head)?;
+                let (previous, _, first, _) = chain_state(old, neo4j_node_id)?;
+                if !first {
+                    return Err(crate::Error::Validation(format!(
+                        "dense relationship group {group_id} head {old_head} is not first in chain"
+                    )));
+                }
+                set_chain_previous(old, neo4j_node_id, false, relationship_id)?;
+                let bytes = relationship::encode_catalog_record(old)
+                    .map_err(crate::Error::UnsupportedWriteQuery)?;
+                let (previous, degree_delta, switch_to_external) = if external_degree {
+                    (None, Some(1), false)
+                } else {
+                    let count = previous
+                        .ok_or_else(|| {
+                            crate::Error::Validation(format!(
+                                "dense relationship group {group_id} has no inline degree"
+                            ))
+                        })?
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            crate::Error::UnsupportedWriteQuery(
+                                "dense relationship degree overflow".to_owned(),
+                            )
+                        })?;
+                    if count > 10 {
+                        let delta = i64::try_from(count).map_err(|_| {
+                            crate::Error::UnsupportedWriteQuery(
+                                "dense relationship degree exceeds i64".to_owned(),
+                            )
+                        })?;
+                        (None, Some(delta), true)
+                    } else {
+                        (Some(count), None, false)
+                    }
+                };
+                (
+                    previous,
+                    Some((old_head, bytes)),
+                    degree_delta,
+                    switch_to_external,
+                )
+            } else {
+                (
+                    if external_degree { None } else { Some(1) },
+                    None,
+                    external_degree.then_some(1),
+                    false,
+                )
+            };
+        let (_, group) = &mut self.relationship_groups.records[group_position];
+        match direction {
+            0 => group.first_out = Some(relationship_id),
+            1 => group.first_in = Some(relationship_id),
+            2 => group.first_loop = Some(relationship_id),
+            _ => unreachable!(),
+        }
+        if switch_to_external {
+            match direction {
+                0 => group.external_degrees_out = true,
+                1 => group.external_degrees_in = true,
+                2 => group.external_degrees_loop = true,
+                _ => unreachable!(),
+            }
+        }
+        let group_patch = relationship_group::encode_record(group)
+            .map_err(crate::Error::UnsupportedWriteQuery)?;
+        Ok(DenseRelationshipHead {
+            group_id,
+            previous,
+            next: old_head,
+            degree_delta,
+            group_patch,
+            relationship_patch,
+        })
+    }
+
+    pub(super) fn has_dense_relationship_group(
+        &self,
+        node_id: NodeId,
+        type_id: u32,
+    ) -> Result<bool> {
+        let node =
+            self.nodes.records.get(node_id).ok_or_else(|| {
+                crate::Error::Execution(format!("node id {node_id} does not exist"))
+            })?;
+        Ok(self
+            .relationship_groups
+            .by_node
+            .get(&node.neo4j_id)
+            .into_iter()
+            .flatten()
+            .any(|group_id| {
+                self.relationship_groups
+                    .records
+                    .iter()
+                    .any(|(id, group)| id == group_id && group.type_id == type_id)
+            }))
+    }
+
+    pub(super) fn create_dense_relationship_group(
+        &mut self,
+        node_id: NodeId,
+        type_id: u32,
+        group_id: u64,
+    ) -> Result<DenseRelationshipGroupCreation> {
+        let (neo4j_node_id, node_head, dense) = self
+            .nodes
+            .records
+            .get(node_id)
+            .map(|node| (node.neo4j_id, node.next_relationship, node.dense))
+            .ok_or_else(|| crate::Error::Execution(format!("node id {node_id} does not exist")))?;
+        if !dense {
+            return Err(crate::Error::Validation(format!(
+                "Neo4j node {} is not dense",
+                neo4j_node_id
+            )));
+        }
+        if self.has_dense_relationship_group(node_id, type_id)? {
+            return Err(crate::Error::Validation(format!(
+                "dense relationship group type {type_id} already exists"
+            )));
+        }
+        let mut current = node_head;
+        let mut previous_position = None;
+        while let Some(current_id) = current {
+            let position = self
+                .relationship_groups
+                .records
+                .iter()
+                .position(|(id, _)| *id == current_id)
+                .ok_or_else(|| {
+                    crate::Error::Validation("dense group chain is inconsistent".to_owned())
+                })?;
+            let group_type = self.relationship_groups.records[position].1.type_id;
+            if group_type > type_id {
+                break;
+            }
+            previous_position = Some(position);
+            current = self.relationship_groups.records[position].1.next;
+        }
+        let new_group = relationship_group::RelationshipGroupRecord {
+            type_id,
+            next: current,
+            first_out: None,
+            first_in: None,
+            first_loop: None,
+            owning_node: neo4j_node_id,
+            external_degrees_out: false,
+            external_degrees_in: false,
+            external_degrees_loop: false,
+        };
+        let group_patch = relationship_group::encode_record(&new_group)
+            .map_err(crate::Error::UnsupportedWriteQuery)?;
+        let previous_patch = if let Some(position) = previous_position {
+            let (previous_id, previous) = &mut self.relationship_groups.records[position];
+            previous.next = Some(group_id);
+            Some((
+                *previous_id,
+                relationship_group::encode_record(previous)
+                    .map_err(crate::Error::UnsupportedWriteQuery)?,
+            ))
+        } else {
+            self.nodes.records[node_id].next_relationship = Some(group_id);
+            None
+        };
+        self.relationship_groups.records.push((group_id, new_group));
+        self.relationship_groups
+            .by_node
+            .entry(neo4j_node_id)
+            .or_default()
+            .push(group_id);
+        Ok(DenseRelationshipGroupCreation {
+            group_patch,
+            previous_patch,
+            node_head: previous_position.is_none().then_some(group_id),
+        })
+    }
+
+    pub(in crate::neo4j_storage) fn insert_relationship(
+        &mut self,
+        record: relationship::RelationshipRecord,
+        relationship_type: String,
+    ) -> Result<RelationshipId> {
+        let existing_id = self
+            .relationships
+            .records
+            .iter()
+            .position(|existing| existing.neo4j_id == record.neo4j_id);
+        if existing_id.is_some_and(|id| !self.deleted.relationships.contains(&id)) {
+            return Err(crate::Error::Validation(format!(
+                "Neo4j relationship record ID {} is already in use",
+                record.neo4j_id
+            )));
+        }
+        let start = self
+            .nodes
+            .records
+            .iter()
+            .position(|node| node.neo4j_id == record.start)
+            .ok_or_else(|| {
+                crate::Error::Execution("relationship start node does not exist".to_owned())
+            })?;
+        let end = self
+            .nodes
+            .records
+            .iter()
+            .position(|node| node.neo4j_id == record.end)
+            .ok_or_else(|| {
+                crate::Error::Execution("relationship end node does not exist".to_owned())
+            })?;
+        let id = existing_id.unwrap_or(self.query_relationships.len());
+        self.relationships
+            .outgoing
+            .entry(record.start)
+            .or_default()
+            .push(record.neo4j_id);
+        self.relationships
+            .incoming
+            .entry(record.end)
+            .or_default()
+            .push(record.neo4j_id);
+        self.outgoing[start].push(id);
+        self.incoming[end].push(id);
+        let query_relationship = Relationship {
+            id,
+            external_id: record.neo4j_id.to_string(),
+            start,
+            end,
+            r#type: relationship_type,
+            properties: crate::value::Properties::new(),
+        };
+        if existing_id.is_some() {
+            self.query_relationships[id] = query_relationship;
+            self.relationships.records[id] = record;
+            self.deleted.relationships.remove(&id);
+        } else {
+            self.query_relationships.push(query_relationship);
+            self.relationships.records.push(record);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn delete_sparse_relationship(
+        &mut self,
+        id: RelationshipId,
+    ) -> Result<DeletedRelationship> {
+        if self.deleted.relationships.contains(&id) {
+            return Err(crate::Error::Execution(format!(
+                "relationship id {id} does not exist"
+            )));
+        }
+        let query = self
+            .query_relationships
+            .get(id)
+            .ok_or_else(|| crate::Error::Execution(format!("relationship id {id} does not exist")))?
+            .clone();
+        let record_position = self
+            .relationships
+            .records
+            .iter()
+            .position(|record| record.neo4j_id.to_string() == query.external_id)
+            .ok_or_else(|| {
+                crate::Error::Validation("relationship catalog is inconsistent".to_owned())
+            })?;
+        let record = self.relationships.records[record_position].clone();
+        if record.start_node_dense || record.end_node_dense {
+            return self.delete_dense_relationship(id, query, record);
+        }
+
+        let mut record_patches = BTreeMap::new();
+        let endpoints = if record.start == record.end {
+            vec![record.start]
+        } else {
+            vec![record.start, record.end]
+        };
+        let mut node_heads = Vec::new();
+        for node_id in endpoints {
+            let (previous, next, first, degree) = chain_state(&record, node_id)?;
+            if first {
+                let node_position = self
+                    .nodes
+                    .records
+                    .iter()
+                    .position(|node| node.neo4j_id == node_id)
+                    .ok_or_else(|| {
+                        crate::Error::Validation("relationship endpoint is missing".to_owned())
+                    })?;
+                if self.nodes.records[node_position].next_relationship != Some(record.neo4j_id) {
+                    return Err(crate::Error::Validation(format!(
+                        "relationship {} is first in node {node_id} chain but is not its head",
+                        record.neo4j_id
+                    )));
+                }
+                self.nodes.records[node_position].next_relationship = next;
+                node_heads.push((node_id, next));
+                if let Some(next_id) = next {
+                    let next_record =
+                        relationship_record_mut(&mut self.relationships.records, next_id)?;
+                    set_chain_previous(
+                        next_record,
+                        node_id,
+                        true,
+                        degree.checked_sub(1).ok_or_else(|| {
+                            crate::Error::Validation(
+                                "relationship chain degree underflow".to_owned(),
+                            )
+                        })?,
+                    )?;
+                    record_patches.insert(
+                        next_id,
+                        relationship::encode_catalog_record(next_record)
+                            .map_err(crate::Error::UnsupportedWriteQuery)?,
+                    );
+                } else if degree != 1 {
+                    return Err(crate::Error::Validation(format!(
+                        "last relationship in node {node_id} chain has degree {degree}"
+                    )));
+                }
+            } else {
+                let previous_id = previous.ok_or_else(|| {
+                    crate::Error::Validation(
+                        "non-head relationship has no previous link".to_owned(),
+                    )
+                })?;
+                let previous_record =
+                    relationship_record_mut(&mut self.relationships.records, previous_id)?;
+                set_chain_next(previous_record, node_id, next)?;
+                record_patches.insert(
+                    previous_id,
+                    relationship::encode_catalog_record(previous_record)
+                        .map_err(crate::Error::UnsupportedWriteQuery)?,
+                );
+                if let Some(next_id) = next {
+                    let next_record =
+                        relationship_record_mut(&mut self.relationships.records, next_id)?;
+                    set_chain_previous(next_record, node_id, false, previous_id)?;
+                    record_patches.insert(
+                        next_id,
+                        relationship::encode_catalog_record(next_record)
+                            .map_err(crate::Error::UnsupportedWriteQuery)?,
+                    );
+                }
+            }
+        }
+
+        self.deleted.relationships.insert(id);
+        self.outgoing[query.start].retain(|relationship_id| *relationship_id != id);
+        self.incoming[query.end].retain(|relationship_id| *relationship_id != id);
+        if let Some(ids) = self.relationships.outgoing.get_mut(&record.start) {
+            ids.retain(|relationship_id| *relationship_id != record.neo4j_id);
+        }
+        if let Some(ids) = self.relationships.incoming.get_mut(&record.end) {
+            ids.retain(|relationship_id| *relationship_id != record.neo4j_id);
+        }
+        let mut unused_record = relationship::encode_catalog_record(&record)
+            .map_err(crate::Error::UnsupportedWriteQuery)?;
+        unused_record[0] &= !1;
+        record_patches.insert(record.neo4j_id, unused_record);
+        Ok(DeletedRelationship {
+            neo4j_id: record.neo4j_id,
+            start: query.start,
+            end: query.end,
+            type_id: record.type_id,
+            node_heads,
+            record_patches,
+            group_patches: BTreeMap::new(),
+            degree_deltas: Vec::new(),
+            freed_group_records: BTreeSet::new(),
+        })
+    }
+
+    fn delete_dense_relationship(
+        &mut self,
+        id: RelationshipId,
+        query: Relationship,
+        record: relationship::RelationshipRecord,
+    ) -> Result<DeletedRelationship> {
+        let mut record_patches = BTreeMap::new();
+        let mut group_patches = BTreeMap::new();
+        let mut degree_deltas = Vec::new();
+        let mut node_heads = Vec::new();
+        let mut touched_groups = BTreeSet::new();
+        let endpoints = if record.start == record.end {
+            vec![(record.start, 2)]
+        } else {
+            let mut endpoints = Vec::new();
+            if record.start_node_dense {
+                endpoints.push((record.start, 0));
+            } else {
+                endpoints.push((record.start, 3));
+            }
+            if record.end_node_dense {
+                endpoints.push((record.end, 1));
+            } else {
+                endpoints.push((record.end, 3));
+            }
+            endpoints
+        };
+        for (node_id, direction) in endpoints {
+            if direction == 3 {
+                let (previous, next, first, degree) = chain_state(&record, node_id)?;
+                if first {
+                    let node_position = self
+                        .nodes
+                        .records
+                        .iter()
+                        .position(|node| node.neo4j_id == node_id)
+                        .ok_or_else(|| {
+                            crate::Error::Validation("relationship endpoint is missing".to_owned())
+                        })?;
+                    if self.nodes.records[node_position].next_relationship != Some(record.neo4j_id)
+                    {
+                        return Err(crate::Error::Validation(
+                            "sparse relationship head is inconsistent".to_owned(),
+                        ));
+                    }
+                    self.nodes.records[node_position].next_relationship = next;
+                    node_heads.push((node_id, next));
+                    if let Some(next_id) = next {
+                        let next_record =
+                            relationship_record_mut(&mut self.relationships.records, next_id)?;
+                        set_chain_previous(
+                            next_record,
+                            node_id,
+                            true,
+                            degree.checked_sub(1).ok_or_else(|| {
+                                crate::Error::Validation(
+                                    "sparse relationship degree underflow".to_owned(),
+                                )
+                            })?,
+                        )?;
+                        record_patches.insert(
+                            next_id,
+                            relationship::encode_catalog_record(next_record)
+                                .map_err(crate::Error::UnsupportedWriteQuery)?,
+                        );
+                    }
+                } else {
+                    let previous_id = previous.ok_or_else(|| {
+                        crate::Error::Validation(
+                            "sparse relationship has no previous link".to_owned(),
+                        )
+                    })?;
+                    let previous_record =
+                        relationship_record_mut(&mut self.relationships.records, previous_id)?;
+                    set_chain_next(previous_record, node_id, next)?;
+                    record_patches.insert(
+                        previous_id,
+                        relationship::encode_catalog_record(previous_record)
+                            .map_err(crate::Error::UnsupportedWriteQuery)?,
+                    );
+                    if let Some(next_id) = next {
+                        let next_record =
+                            relationship_record_mut(&mut self.relationships.records, next_id)?;
+                        set_chain_previous(next_record, node_id, false, previous_id)?;
+                        record_patches.insert(
+                            next_id,
+                            relationship::encode_catalog_record(next_record)
+                                .map_err(crate::Error::UnsupportedWriteQuery)?,
+                        );
+                    }
+                }
+                continue;
+            }
+            let group_position = self
+                .relationship_groups
+                .records
+                .iter()
+                .position(|(_, group)| {
+                    group.owning_node == node_id && group.type_id == record.type_id
+                })
+                .ok_or_else(|| {
+                    crate::Error::Validation("dense relationship group is missing".to_owned())
+                })?;
+            let (group_id, group) = &mut self.relationship_groups.records[group_position];
+            touched_groups.insert(*group_id);
+            let (head, external) = match direction {
+                0 => (group.first_out, group.external_degrees_out),
+                1 => (group.first_in, group.external_degrees_in),
+                _ => (group.first_loop, group.external_degrees_loop),
+            };
+            let (previous, next, first) = if record.start == node_id {
+                (
+                    record.first_previous,
+                    record.first_next,
+                    record.first_in_start_chain,
+                )
+            } else if record.end == node_id {
+                (
+                    record.second_previous,
+                    record.second_next,
+                    record.first_in_end_chain,
+                )
+            } else {
+                return Err(crate::Error::Validation(
+                    "dense relationship endpoint is inconsistent".to_owned(),
+                ));
+            };
+            let degree = previous.unwrap_or(0);
+            if !first {
+                let previous_id = previous.ok_or_else(|| {
+                    crate::Error::Validation("dense relationship has no previous link".to_owned())
+                })?;
+                let previous_record =
+                    relationship_record_mut(&mut self.relationships.records, previous_id)?;
+                set_chain_next(previous_record, node_id, next)?;
+                record_patches.insert(
+                    previous_id,
+                    relationship::encode_catalog_record(previous_record)
+                        .map_err(crate::Error::UnsupportedWriteQuery)?,
+                );
+                if let Some(next_id) = next {
+                    let next_record =
+                        relationship_record_mut(&mut self.relationships.records, next_id)?;
+                    set_chain_previous(next_record, node_id, false, previous_id)?;
+                    record_patches.insert(
+                        next_id,
+                        relationship::encode_catalog_record(next_record)
+                            .map_err(crate::Error::UnsupportedWriteQuery)?,
+                    );
+                }
+                if external {
+                    degree_deltas.push((*group_id, direction, -1));
+                }
+                continue;
+            }
+            if external {
+                degree_deltas.push((*group_id, direction, -1));
+            }
+            if head != Some(record.neo4j_id) {
+                return Err(crate::Error::Validation(
+                    "dense relationship chain head does not match group".to_owned(),
+                ));
+            }
+            let next = if direction == 0 {
+                record.first_next
+            } else if direction == 1 {
+                record.second_next
+            } else {
+                record.first_next
+            };
+            match direction {
+                0 => group.first_out = next,
+                1 => group.first_in = next,
+                _ => group.first_loop = next,
+            }
+            group_patches.insert(
+                *group_id,
+                relationship_group::encode_record(group)
+                    .map_err(crate::Error::UnsupportedWriteQuery)?,
+            );
+            if let Some(next_id) = next {
+                let next_record =
+                    relationship_record_mut(&mut self.relationships.records, next_id)?;
+                set_chain_previous(
+                    next_record,
+                    node_id,
+                    true,
+                    if external {
+                        0
+                    } else {
+                        degree.checked_sub(1).ok_or_else(|| {
+                            crate::Error::Validation(
+                                "dense relationship degree underflow".to_owned(),
+                            )
+                        })?
+                    },
+                )?;
+                record_patches.insert(
+                    next_id,
+                    relationship::encode_catalog_record(next_record)
+                        .map_err(crate::Error::UnsupportedWriteQuery)?,
+                );
+            }
+        }
+        let mut freed_group_records = BTreeSet::new();
+        for group_id in touched_groups {
+            let Some(position) = self
+                .relationship_groups
+                .records
+                .iter()
+                .position(|(id, _)| *id == group_id)
+            else {
+                continue;
+            };
+            let (owner, next, empty) = {
+                let group = &self.relationship_groups.records[position].1;
+                (
+                    group.owning_node,
+                    group.next,
+                    group.first_out.is_none()
+                        && group.first_in.is_none()
+                        && group.first_loop.is_none(),
+                )
+            };
+            if !empty {
+                continue;
+            }
+            let node_position = self
+                .nodes
+                .records
+                .iter()
+                .position(|node| node.neo4j_id == owner)
+                .ok_or_else(|| {
+                    crate::Error::Validation("dense group owner is missing".to_owned())
+                })?;
+            if self.nodes.records[node_position].next_relationship == Some(group_id) {
+                self.nodes.records[node_position].next_relationship = next;
+                node_heads.push((owner, next));
+            } else {
+                let predecessor = self
+                    .relationship_groups
+                    .records
+                    .iter_mut()
+                    .find(|(_, group)| group.owning_node == owner && group.next == Some(group_id))
+                    .ok_or_else(|| {
+                        crate::Error::Validation("dense group predecessor is missing".to_owned())
+                    })?;
+                predecessor.1.next = next;
+                group_patches.insert(
+                    predecessor.0,
+                    relationship_group::encode_record(&predecessor.1)
+                        .map_err(crate::Error::UnsupportedWriteQuery)?,
+                );
+            }
+            let mut unused =
+                relationship_group::encode_record(&self.relationship_groups.records[position].1)
+                    .map_err(crate::Error::UnsupportedWriteQuery)?;
+            unused[0] &= !1;
+            group_patches.insert(group_id, unused);
+            freed_group_records.insert(group_id);
+            if let Some(groups) = self.relationship_groups.by_node.get_mut(&owner) {
+                groups.retain(|id| *id != group_id);
+            }
+        }
+        self.deleted.relationships.insert(id);
+        self.outgoing[query.start].retain(|relationship_id| *relationship_id != id);
+        self.incoming[query.end].retain(|relationship_id| *relationship_id != id);
+        if let Some(ids) = self.relationships.outgoing.get_mut(&record.start) {
+            ids.retain(|relationship_id| *relationship_id != record.neo4j_id);
+        }
+        if let Some(ids) = self.relationships.incoming.get_mut(&record.end) {
+            ids.retain(|relationship_id| *relationship_id != record.neo4j_id);
+        }
+        let mut unused = relationship::encode_catalog_record(&record)
+            .map_err(crate::Error::UnsupportedWriteQuery)?;
+        unused[0] &= !1;
+        record_patches.insert(record.neo4j_id, unused);
+        Ok(DeletedRelationship {
+            neo4j_id: record.neo4j_id,
+            start: query.start,
+            end: query.end,
+            type_id: record.type_id,
+            node_heads,
+            record_patches,
+            group_patches,
+            degree_deltas,
+            freed_group_records,
+        })
+    }
+
+    pub(super) fn delete_isolated_node(&mut self, id: NodeId) -> Result<DeletedNode> {
+        if self.deleted.nodes.contains(&id) {
+            return Err(crate::Error::Execution(format!(
+                "node id {id} does not exist"
+            )));
+        }
+        if !self.outgoing_relationships(id).is_empty()
+            || !self.incoming_relationships(id).is_empty()
+        {
+            return Err(crate::Error::Validation(
+                "DELETE node requires no attached relationships".to_owned(),
+            ));
+        }
+        let node = self
+            .nodes
+            .records
+            .get(id)
+            .ok_or_else(|| crate::Error::Execution(format!("node id {id} does not exist")))?
+            .clone();
+        let label_ids = self.node_label_ids(id)?;
+        self.deleted.nodes.insert(id);
+        for label in &node.labels {
+            if let Some(ids) = self.nodes.label_index.get_mut(label) {
+                ids.retain(|node_id| *node_id != node.neo4j_id);
+            }
+            if let Some(ids) = self.label_index.get_mut(label) {
+                ids.retain(|node_id| *node_id != id);
+            }
+        }
+        Ok(DeletedNode {
+            neo4j_id: node.neo4j_id,
+            label_ids,
+        })
     }
 
     pub(super) fn node_label_ids(&self, id: NodeId) -> Result<Vec<u32>> {
@@ -558,7 +1714,9 @@ impl Neo4jStorage {
     }
 
     pub fn node_ids(&self) -> Vec<NodeId> {
-        (0..self.query_nodes.len()).collect()
+        (0..self.query_nodes.len())
+            .filter(|id| !self.deleted.nodes.contains(id))
+            .collect()
     }
 
     pub fn relationships(&self) -> &[Relationship] {
@@ -566,28 +1724,37 @@ impl Neo4jStorage {
     }
 
     pub fn relationship_ids(&self) -> Vec<RelationshipId> {
-        (0..self.query_relationships.len()).collect()
+        (0..self.query_relationships.len())
+            .filter(|id| !self.deleted.relationships.contains(id))
+            .collect()
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.query_nodes.get(id)
+        (!self.deleted.nodes.contains(&id))
+            .then(|| self.query_nodes.get(id))
+            .flatten()
     }
 
     pub fn relationship(&self, id: RelationshipId) -> Option<&Relationship> {
-        self.query_relationships.get(id)
+        (!self.deleted.relationships.contains(&id))
+            .then(|| self.query_relationships.get(id))
+            .flatten()
     }
 
     pub fn node_by_external_id(&self, external_id: &str) -> Option<NodeId> {
         self.query_nodes
             .iter()
-            .find(|node| node.external_id == external_id)
+            .find(|node| node.external_id == external_id && !self.deleted.nodes.contains(&node.id))
             .map(|node| node.id)
     }
 
     pub fn relationship_by_external_id(&self, external_id: &str) -> Option<RelationshipId> {
         self.query_relationships
             .iter()
-            .find(|relationship| relationship.external_id == external_id)
+            .find(|relationship| {
+                relationship.external_id == external_id
+                    && !self.deleted.relationships.contains(&relationship.id)
+            })
             .map(|relationship| relationship.id)
     }
 
@@ -700,15 +1867,15 @@ fn build_query_view(
 
 impl StorageInterface for Neo4jStorage {
     fn node_ids(&self) -> Vec<NodeId> {
-        (0..self.query_nodes.len()).collect()
+        Neo4jStorage::node_ids(self)
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
-        self.query_nodes.get(id)
+        Neo4jStorage::node(self, id)
     }
 
     fn relationship(&self, id: RelationshipId) -> Option<&Relationship> {
-        self.query_relationships.get(id)
+        Neo4jStorage::relationship(self, id)
     }
 
     fn outgoing_relationships(&self, id: NodeId) -> &[RelationshipId] {
@@ -785,6 +1952,14 @@ mod tests {
                 end: 4,
                 type_id: 3,
                 next_property: None,
+                first_previous: None,
+                first_next: None,
+                second_previous: None,
+                second_next: None,
+                first_in_start_chain: true,
+                first_in_end_chain: true,
+                start_node_dense: false,
+                end_node_dense: false,
                 properties: Properties::new(),
             }],
             outgoing: BTreeMap::new(),

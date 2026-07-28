@@ -97,6 +97,46 @@ pub(super) fn encode_chain_for_ids(
         .collect()
 }
 
+pub(super) fn prepare_chain_deletion(
+    path: &Path,
+    format: Neo4jStoreFormat,
+    record_type: &str,
+    first_id: u64,
+    context: &str,
+) -> Result<Vec<(u64, Vec<u8>)>> {
+    let mut store = DynamicStore::open(path, format, record_type)?;
+    let (_, record_ids) = store.read_chain_with_ids(first_id, context)?;
+    record_ids
+        .into_iter()
+        .map(|record_id| {
+            let mut bytes = store.reader.read(record_id)?.to_vec();
+            bytes[0] &= !0x10;
+            Ok((record_id, bytes))
+        })
+        .collect()
+}
+
+pub(super) fn prepare_record_deletions(
+    path: &Path,
+    format: Neo4jStoreFormat,
+    record_type: &str,
+    record_ids: &[u64],
+    context: &str,
+) -> Result<Vec<(u64, Vec<u8>)>> {
+    let mut store = DynamicStore::open(path, format, record_type)?;
+    record_ids
+        .iter()
+        .map(|record_id| {
+            let mut bytes = store.reader.read(*record_id)?.to_vec();
+            if bytes[0] & 0x10 == 0 {
+                return Err(store.invalid(*record_id, context, "dynamic record is not in use"));
+            }
+            bytes[0] &= !0x10;
+            Ok((*record_id, bytes))
+        })
+        .collect()
+}
+
 pub(super) struct DynamicStore {
     reader: RecordReader,
     record_type: String,
@@ -293,6 +333,40 @@ mod tests {
             let mut store = DynamicStore::open(&path, format, "test string").unwrap();
             assert_eq!(store.read_chain(1, "test").unwrap(), value);
         }
+    }
+
+    #[test]
+    fn prepares_every_record_in_a_dynamic_chain_for_deletion() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dynamic.db");
+        let record_size = 16;
+        let layout = DynamicStoreLayout {
+            record_size,
+            payload_size: record_size - HEADER_SIZE,
+            record_capacity: 8,
+        };
+        let mut bytes = vec![0_u8; PAGE_SIZE];
+        bytes[..4].copy_from_slice(&(record_size as u32).to_be_bytes());
+        for (id, record) in encode_append_only_chain(b"delete-this-chain", 1, layout).unwrap() {
+            let offset = id as usize * record_size;
+            bytes[offset..offset + record_size].copy_from_slice(&record);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let records = prepare_chain_deletion(
+            &path,
+            Neo4jStoreFormat::StandardV5_0,
+            "dynamic test",
+            1,
+            "delete test",
+        )
+        .unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(records.iter().all(|(_, bytes)| bytes[0] & 0x10 == 0));
     }
 
     #[test]

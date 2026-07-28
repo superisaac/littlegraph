@@ -28,15 +28,25 @@ const LABEL_TOKEN_STORE: &str = "neostore.labeltokenstore.db";
 const LABEL_TOKEN_ID_STORE: &str = "neostore.labeltokenstore.db.id";
 const LABEL_NAME_STORE: &str = "neostore.labeltokenstore.db.names";
 const LABEL_NAME_ID_STORE: &str = "neostore.labeltokenstore.db.names.id";
+const RELATIONSHIP_TYPE_TOKEN_STORE: &str = "neostore.relationshiptypestore.db";
+const RELATIONSHIP_TYPE_TOKEN_ID_STORE: &str = "neostore.relationshiptypestore.db.id";
+const RELATIONSHIP_TYPE_NAME_STORE: &str = "neostore.relationshiptypestore.db.names";
+const RELATIONSHIP_TYPE_NAME_ID_STORE: &str = "neostore.relationshiptypestore.db.names.id";
 const COUNTS_STORE: &str = "neostore.counts.db";
 const RELATIONSHIP_STORE: &str = "neostore.relationshipstore.db";
+const RELATIONSHIP_ID_STORE: &str = "neostore.relationshipstore.db.id";
+const RELATIONSHIP_GROUP_ID_STORE: &str = "neostore.relationshipgroupstore.db.id";
+const RELATIONSHIP_GROUP_STORE: &str = "neostore.relationshipgroupstore.db";
+const RELATIONSHIP_GROUP_DEGREE_STORE: &str = "neostore.relationshipgroupstore.degrees.db";
 const PROPERTY_RECORD_SIZE: usize = 41;
 const NODE_RECORD_SIZE: usize = 15;
 const RELATIONSHIP_RECORD_SIZE: usize = 34;
+const RELATIONSHIP_GROUP_RECORD_SIZE: usize = 25;
 const PROPERTY_KEY_TOKEN_RECORD_SIZE: usize = 9;
 const LABEL_TOKEN_RECORD_SIZE: usize = 5;
 const DYNAMIC_LABEL_FLAG: u64 = 0x80_0000_0000;
 const MAX_DYNAMIC_LABEL_REFERENCE: u64 = 0x0f_ffff_ffff;
+const NEO4J_DENSE_NODE_THRESHOLD: u64 = 50;
 
 #[derive(Debug)]
 struct PendingStatement {
@@ -45,26 +55,52 @@ struct PendingStatement {
     node_records: BTreeMap<u64, [u8; NODE_RECORD_SIZE]>,
     node_label_records: BTreeMap<u64, Vec<u8>>,
     relationship_records: BTreeMap<u64, [u8; RELATIONSHIP_RECORD_SIZE]>,
+    relationship_group_records: BTreeMap<u64, [u8; RELATIONSHIP_GROUP_RECORD_SIZE]>,
     string_records: BTreeMap<u64, Vec<u8>>,
     array_records: BTreeMap<u64, Vec<u8>>,
     property_key_token_records: BTreeMap<u64, [u8; PROPERTY_KEY_TOKEN_RECORD_SIZE]>,
     property_key_name_records: BTreeMap<u64, Vec<u8>>,
     label_token_records: BTreeMap<u64, [u8; LABEL_TOKEN_RECORD_SIZE]>,
     label_name_records: BTreeMap<u64, Vec<u8>>,
+    relationship_type_token_records: BTreeMap<u64, [u8; LABEL_TOKEN_RECORD_SIZE]>,
+    relationship_type_name_records: BTreeMap<u64, Vec<u8>>,
     string_chain_ids: BTreeMap<u64, Vec<u64>>,
     array_chain_ids: BTreeMap<u64, Vec<u64>>,
     node_label_chain_ids: BTreeMap<u64, Vec<u64>>,
     allocated_property_records: u64,
+    reused_property_records: Vec<u64>,
+    freed_property_records: BTreeSet<u64>,
     allocated_string_records: u64,
+    reused_string_records: Vec<u64>,
+    freed_string_records: BTreeSet<u64>,
     allocated_array_records: u64,
+    reused_array_records: Vec<u64>,
+    freed_array_records: BTreeSet<u64>,
     allocated_property_key_tokens: u64,
+    reused_property_key_tokens: Vec<u64>,
     allocated_property_key_name_records: u64,
     allocated_label_tokens: u64,
+    reused_label_tokens: Vec<u64>,
     allocated_label_name_records: u64,
+    allocated_relationship_type_tokens: u64,
+    reused_relationship_type_tokens: Vec<u64>,
+    allocated_relationship_type_name_records: u64,
     allocated_node_records: u64,
+    reused_node_records: Vec<u64>,
+    freed_node_records: BTreeSet<u64>,
     allocated_node_label_records: u64,
+    reused_node_label_records: Vec<u64>,
+    freed_node_label_records: BTreeSet<u64>,
+    allocated_relationship_records: u64,
+    reused_relationship_records: Vec<u64>,
+    freed_relationship_records: BTreeSet<u64>,
+    allocated_relationship_group_records: u64,
+    reused_relationship_group_records: Vec<u64>,
+    freed_relationship_group_records: BTreeSet<u64>,
     node_label_count_deltas: BTreeMap<u32, i64>,
     allowed_missing_node_label_count_keys: BTreeSet<u32>,
+    relationship_count_deltas: BTreeMap<super::counts::RelationshipCountKey, i64>,
+    relationship_group_degree_deltas: BTreeMap<super::counts::RelationshipGroupDegreeKey, i64>,
 }
 
 #[derive(Debug)]
@@ -86,10 +122,18 @@ pub(crate) struct Neo4jWritableStorage {
     label_token_capacity: u64,
     label_name_id_header: super::id_generator::IdGeneratorHeader,
     label_name_layout: super::dynamic::DynamicStoreLayout,
+    relationship_type_token_id_header: super::id_generator::IdGeneratorHeader,
+    relationship_type_token_capacity: u64,
+    relationship_type_name_id_header: super::id_generator::IdGeneratorHeader,
+    relationship_type_name_layout: super::dynamic::DynamicStoreLayout,
     node_id_header: super::id_generator::IdGeneratorHeader,
     node_record_capacity: u64,
     node_label_id_header: super::id_generator::IdGeneratorHeader,
     node_label_layout: super::dynamic::DynamicStoreLayout,
+    relationship_id_header: super::id_generator::IdGeneratorHeader,
+    relationship_record_capacity: u64,
+    relationship_group_id_header: super::id_generator::IdGeneratorHeader,
+    relationship_group_record_capacity: u64,
 }
 
 impl Neo4jWritableStorage {
@@ -178,6 +222,33 @@ impl Neo4jWritableStorage {
             LABEL_NAME_STORE,
             label_name_layout.record_capacity,
         )?;
+        let relationship_type_token_path = database_directory.join(RELATIONSHIP_TYPE_TOKEN_STORE);
+        let relationship_type_token_layout = PageLayout::new(
+            &relationship_type_token_path,
+            storage.format(),
+            LABEL_TOKEN_RECORD_SIZE,
+        )?;
+        let relationship_type_token_file_size = std::fs::metadata(&relationship_type_token_path)
+            .map_err(|source| crate::Neo4jStoreError::Read {
+                path: relationship_type_token_path,
+                source,
+            })?
+            .len();
+        let relationship_type_token_capacity =
+            relationship_type_token_layout.record_count(relationship_type_token_file_size);
+        let relationship_type_token_id_header = super::id_generator::validate_writable(
+            database_directory,
+            RELATIONSHIP_TYPE_TOKEN_STORE,
+            relationship_type_token_capacity,
+        )?;
+        let relationship_type_name_path = database_directory.join(RELATIONSHIP_TYPE_NAME_STORE);
+        let relationship_type_name_layout =
+            super::dynamic::store_layout(&relationship_type_name_path, storage.format())?;
+        let relationship_type_name_id_header = super::id_generator::validate_writable(
+            database_directory,
+            RELATIONSHIP_TYPE_NAME_STORE,
+            relationship_type_name_layout.record_capacity,
+        )?;
         let node_path = database_directory.join(NODE_STORE);
         let node_layout = PageLayout::new(&node_path, storage.format(), NODE_RECORD_SIZE)?;
         let node_file_size = std::fs::metadata(&node_path)
@@ -199,6 +270,46 @@ impl Neo4jWritableStorage {
             NODE_LABEL_STORE,
             node_label_layout.record_capacity,
         )?;
+        let relationship_path = database_directory.join(RELATIONSHIP_STORE);
+        let relationship_layout = PageLayout::new(
+            &relationship_path,
+            storage.format(),
+            RELATIONSHIP_RECORD_SIZE,
+        )?;
+        let relationship_file_size = std::fs::metadata(&relationship_path)
+            .map_err(|source| crate::Neo4jStoreError::Read {
+                path: relationship_path,
+                source,
+            })?
+            .len();
+        let relationship_record_capacity = relationship_layout.record_count(relationship_file_size);
+        let relationship_id_header = super::id_generator::validate_writable(
+            database_directory,
+            RELATIONSHIP_STORE,
+            relationship_record_capacity,
+        )?;
+        let relationship_group_path = database_directory.join(RELATIONSHIP_GROUP_STORE);
+        let relationship_group_layout = PageLayout::new(
+            &relationship_group_path,
+            storage.format(),
+            RELATIONSHIP_GROUP_RECORD_SIZE,
+        )?;
+        let relationship_group_file_size = std::fs::metadata(&relationship_group_path)
+            .map_err(|source| crate::Neo4jStoreError::Read {
+                path: relationship_group_path,
+                source,
+            })?
+            .len();
+        let relationship_group_record_capacity =
+            relationship_group_layout.record_count(relationship_group_file_size);
+        let relationship_group_id_header = super::id_generator::validate_writable(
+            database_directory,
+            RELATIONSHIP_GROUP_STORE,
+            relationship_group_record_capacity,
+        )?;
+        super::counts::validate_relationship_group_degrees(
+            &database_directory.join(RELATIONSHIP_GROUP_DEGREE_STORE),
+        )?;
         Ok(Self {
             storage,
             _lock: database_lock,
@@ -217,10 +328,18 @@ impl Neo4jWritableStorage {
             label_token_capacity,
             label_name_id_header,
             label_name_layout,
+            relationship_type_token_id_header,
+            relationship_type_token_capacity,
+            relationship_type_name_id_header,
+            relationship_type_name_layout,
             node_id_header,
             node_record_capacity,
             node_label_id_header,
             node_label_layout,
+            relationship_id_header,
+            relationship_record_capacity,
+            relationship_group_id_header,
+            relationship_group_record_capacity,
         })
     }
 
@@ -230,18 +349,584 @@ impl Neo4jWritableStorage {
             .ok_or_else(|| Error::Execution("no Neo4j statement transaction is active".to_owned()))
     }
 
-    fn unsupported(operation: &str) -> Error {
-        Error::UnsupportedWriteQuery(format!(
-            "writable Neo4j storage does not yet support {operation}"
-        ))
+    fn relationship_count_keys(
+        &mut self,
+        start: NodeId,
+        end: NodeId,
+        type_id: u32,
+    ) -> Result<Vec<super::counts::RelationshipCountKey>> {
+        let convert_label_ids = |labels: Vec<u32>| {
+            labels
+                .into_iter()
+                .map(|label_id| {
+                    i32::try_from(label_id).map_err(|_| {
+                        Error::UnsupportedWriteQuery(format!(
+                            "label token ID {label_id} exceeds relationship counts key range"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let type_id = i32::try_from(type_id).map_err(|_| {
+            Error::UnsupportedWriteQuery(
+                "relationship type token ID exceeds counts key range".to_owned(),
+            )
+        })?;
+        let start_labels = convert_label_ids(self.storage.node_label_ids(start)?)?;
+        let end_labels = convert_label_ids(self.storage.node_label_ids(end)?)?;
+        let mut keys = vec![
+            super::counts::RelationshipCountKey {
+                start_label_id: -1,
+                type_id: -1,
+                end_label_id: -1,
+            },
+            super::counts::RelationshipCountKey {
+                start_label_id: -1,
+                type_id,
+                end_label_id: -1,
+            },
+        ];
+        keys.extend(start_labels.into_iter().flat_map(|label_id| {
+            [
+                super::counts::RelationshipCountKey {
+                    start_label_id: label_id,
+                    type_id: -1,
+                    end_label_id: -1,
+                },
+                super::counts::RelationshipCountKey {
+                    start_label_id: label_id,
+                    type_id,
+                    end_label_id: -1,
+                },
+            ]
+        }));
+        keys.extend(end_labels.into_iter().flat_map(|label_id| {
+            [
+                super::counts::RelationshipCountKey {
+                    start_label_id: -1,
+                    type_id: -1,
+                    end_label_id: label_id,
+                },
+                super::counts::RelationshipCountKey {
+                    start_label_id: -1,
+                    type_id,
+                    end_label_id: label_id,
+                },
+            ]
+        }));
+        Ok(keys)
     }
 
-    fn property_allocation_candidate(&self) -> Option<u64> {
-        let allocated = self.pending.as_ref()?.allocated_property_records;
-        self.property_id_header
+    fn apply_relationship_counts_for_label_change(
+        &mut self,
+        node: NodeId,
+        label_id: u32,
+        delta: i64,
+    ) -> Result<()> {
+        let label_id = i32::try_from(label_id).map_err(|_| {
+            Error::UnsupportedWriteQuery("label token ID exceeds counts key range".to_owned())
+        })?;
+        let neo4j_node_id = self.storage.node_neo4j_id(node)?;
+        let mut changes = Vec::new();
+        for relationship in &self.storage.relationships.records {
+            let type_id = i32::try_from(relationship.type_id).map_err(|_| {
+                Error::UnsupportedWriteQuery(
+                    "relationship type token ID exceeds counts key range".to_owned(),
+                )
+            })?;
+            if relationship.start == neo4j_node_id {
+                changes.push(super::counts::RelationshipCountKey {
+                    start_label_id: label_id,
+                    type_id: -1,
+                    end_label_id: -1,
+                });
+                changes.push(super::counts::RelationshipCountKey {
+                    start_label_id: label_id,
+                    type_id,
+                    end_label_id: -1,
+                });
+            }
+            if relationship.end == neo4j_node_id {
+                changes.push(super::counts::RelationshipCountKey {
+                    start_label_id: -1,
+                    type_id: -1,
+                    end_label_id: label_id,
+                });
+                changes.push(super::counts::RelationshipCountKey {
+                    start_label_id: -1,
+                    type_id,
+                    end_label_id: label_id,
+                });
+            }
+        }
+        let pending = self.pending_mut()?;
+        for key in changes {
+            let entry = pending.relationship_count_deltas.entry(key).or_default();
+            *entry = entry.checked_add(delta).ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship count delta overflow".to_owned())
+            })?;
+            if *entry == 0 {
+                pending.relationship_count_deltas.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_property_chain_deletion(
+        &self,
+        first_property: Option<u64>,
+        context: &str,
+    ) -> Result<EntityPropertyDeletion> {
+        let deletion = self
+            .storage
+            .properties
+            .prepare_chain_deletion(first_property)
+            .map_err(Error::UnsupportedWriteQuery)?;
+        if deletion
+            .property_records
+            .iter()
+            .any(|(record_id, _)| *record_id >= self.property_id_header.high_id)
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "deleting a property chain allocated in the same statement is not supported"
+                    .to_owned(),
+            ));
+        }
+        let mut strings = Vec::new();
+        for first_id in deletion.dynamic_strings {
+            strings.extend(super::dynamic::prepare_chain_deletion(
+                &self.storage.database_directory().join(STRING_STORE),
+                self.storage.format(),
+                "dynamic string property",
+                first_id,
+                context,
+            )?);
+        }
+        let mut arrays = Vec::new();
+        for first_id in deletion.dynamic_arrays {
+            arrays.extend(super::dynamic::prepare_chain_deletion(
+                &self.storage.database_directory().join(ARRAY_STORE),
+                self.storage.format(),
+                "dynamic array property",
+                first_id,
+                context,
+            )?);
+        }
+        if strings
+            .iter()
+            .any(|(record_id, _)| *record_id >= self.string_id_header.high_id)
+            || arrays
+                .iter()
+                .any(|(record_id, _)| *record_id >= self.array_id_header.high_id)
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "deleting a dynamic property chain allocated in the same statement is not supported"
+                    .to_owned(),
+            ));
+        }
+        Ok(EntityPropertyDeletion {
+            property_records: deletion.property_records,
+            strings,
+            arrays,
+        })
+    }
+
+    fn collect_property_chain_deletion(&mut self, deletion: EntityPropertyDeletion) -> Result<()> {
+        let pending = self.pending_mut()?;
+        for (record_id, bytes) in deletion.property_records {
+            pending.property_records.insert(record_id, bytes);
+            pending.freed_property_records.insert(record_id);
+        }
+        for (record_id, bytes) in deletion.strings {
+            pending.string_records.insert(record_id, bytes);
+            pending.freed_string_records.insert(record_id);
+        }
+        for (record_id, bytes) in deletion.arrays {
+            pending.array_records.insert(record_id, bytes);
+            pending.freed_array_records.insert(record_id);
+        }
+        Ok(())
+    }
+
+    fn prepare_dynamic_property_deletion(
+        &self,
+        existing: Option<super::property::DynamicPropertyReference>,
+        retained_record_id: Option<u64>,
+    ) -> Result<Option<DynamicPropertyDeletion>> {
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        if retained_record_id == Some(existing.first_record_id) {
+            return Ok(None);
+        }
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::Execution("no Neo4j statement transaction is active".to_owned())
+        })?;
+        let (store_name, record_type, high_id, pending_ids) = match existing.kind {
+            super::property::DynamicPropertyKind::String => (
+                STRING_STORE,
+                "dynamic string property",
+                self.string_id_header.high_id,
+                pending.string_chain_ids.get(&existing.first_record_id),
+            ),
+            super::property::DynamicPropertyKind::Array => (
+                ARRAY_STORE,
+                "dynamic array property",
+                self.array_id_header.high_id,
+                pending.array_chain_ids.get(&existing.first_record_id),
+            ),
+        };
+        if pending_ids.is_some_and(|ids| ids.iter().any(|record_id| *record_id >= high_id)) {
+            return Err(Error::UnsupportedWriteQuery(
+                "replacing a dynamic property chain allocated or expanded in the same statement is not supported"
+                    .to_owned(),
+            ));
+        }
+        let records = super::dynamic::prepare_chain_deletion(
+            &self.storage.database_directory().join(store_name),
+            self.storage.format(),
+            record_type,
+            existing.first_record_id,
+            "dynamic property replacement",
+        )?;
+        Ok(Some(DynamicPropertyDeletion {
+            kind: existing.kind,
+            records,
+        }))
+    }
+
+    fn collect_dynamic_property_deletion(
+        &mut self,
+        deletion: Option<DynamicPropertyDeletion>,
+    ) -> Result<()> {
+        let Some(deletion) = deletion else {
+            return Ok(());
+        };
+        let pending = self.pending_mut()?;
+        for (record_id, bytes) in deletion.records {
+            match deletion.kind {
+                super::property::DynamicPropertyKind::String => {
+                    pending.string_records.insert(record_id, bytes);
+                    pending.freed_string_records.insert(record_id);
+                }
+                super::property::DynamicPropertyKind::Array => {
+                    pending.array_records.insert(record_id, bytes);
+                    pending.freed_array_records.insert(record_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn property_allocation_candidate(&mut self) -> Result<Option<u64>> {
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::Execution("no Neo4j statement transaction is active".to_owned())
+        })?;
+        if pending.freed_property_records.is_empty() {
+            let reuse_count = pending
+                .reused_property_records
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("property reuse count overflow".to_owned())
+                })?;
+            if self.property_id_header.num_unused_ids >= reuse_count as u64 {
+                let path = self.storage.database_directory().join(PROPERTY_ID_STORE);
+                if let Some(update) =
+                    super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                {
+                    if update.ids.len() == reuse_count {
+                        let record_id = update.ids[reuse_count - 1];
+                        self.storage.properties.remove_record_for_reuse(record_id);
+                        self.pending_mut()?.reused_property_records.push(record_id);
+                        return Ok(Some(record_id));
+                    }
+                }
+            }
+        }
+        let allocated = pending.allocated_property_records;
+        Ok(self
+            .property_id_header
             .high_id
             .checked_add(allocated)
-            .filter(|id| *id < self.property_record_capacity)
+            .filter(|id| *id < self.property_record_capacity))
+    }
+
+    fn string_allocation_ids(&mut self, count: usize) -> Result<(Vec<u64>, u64)> {
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::Execution("no Neo4j statement transaction is active".to_owned())
+        })?;
+        if pending.freed_string_records.is_empty() {
+            let total = pending
+                .reused_string_records
+                .len()
+                .checked_add(count)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("string reuse count overflow".to_owned())
+                })?;
+            if self.string_id_header.num_unused_ids >= total as u64 {
+                let path = self.storage.database_directory().join(STRING_ID_STORE);
+                if let Some(update) = super::id_generator::prepare_take_free_ids(&path, total)? {
+                    if update.ids.len() == total
+                        && update.ids[..pending.reused_string_records.len()]
+                            == pending.reused_string_records
+                    {
+                        let ids = update.ids[pending.reused_string_records.len()..].to_vec();
+                        return Ok((ids, 0));
+                    }
+                }
+            }
+        }
+        let first_id = self
+            .string_id_header
+            .high_id
+            .checked_add(pending.allocated_string_records)
+            .ok_or_else(|| Error::UnsupportedWriteQuery("dynamic string ID overflow".to_owned()))?;
+        let ids = (0..count)
+            .map(|offset| first_id + offset as u64)
+            .collect::<Vec<_>>();
+        Ok((ids, count as u64))
+    }
+
+    fn array_allocation_ids(&mut self, count: usize) -> Result<(Vec<u64>, u64)> {
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::Execution("no Neo4j statement transaction is active".to_owned())
+        })?;
+        if pending.freed_array_records.is_empty() {
+            let total = pending
+                .reused_array_records
+                .len()
+                .checked_add(count)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("array reuse count overflow".to_owned())
+                })?;
+            if self.array_id_header.num_unused_ids >= total as u64 {
+                let path = self.storage.database_directory().join(ARRAY_ID_STORE);
+                if let Some(update) = super::id_generator::prepare_take_free_ids(&path, total)? {
+                    if update.ids.len() == total
+                        && update.ids[..pending.reused_array_records.len()]
+                            == pending.reused_array_records
+                    {
+                        let ids = update.ids[pending.reused_array_records.len()..].to_vec();
+                        return Ok((ids, 0));
+                    }
+                }
+            }
+        }
+        let first_id = self
+            .array_id_header
+            .high_id
+            .checked_add(pending.allocated_array_records)
+            .ok_or_else(|| Error::UnsupportedWriteQuery("dynamic array ID overflow".to_owned()))?;
+        let ids = (0..count)
+            .map(|offset| first_id + offset as u64)
+            .collect::<Vec<_>>();
+        Ok((ids, count as u64))
+    }
+
+    fn node_label_allocation_ids(&mut self, count: usize) -> Result<(Vec<u64>, u64)> {
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::Execution("no Neo4j statement transaction is active".to_owned())
+        })?;
+        if pending.freed_node_label_records.is_empty() {
+            let total = pending
+                .reused_node_label_records
+                .len()
+                .checked_add(count)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("node-label reuse count overflow".to_owned())
+                })?;
+            if self.node_label_id_header.num_unused_ids >= total as u64 {
+                let path = self.storage.database_directory().join(NODE_LABEL_ID_STORE);
+                if let Some(update) = super::id_generator::prepare_take_free_ids(&path, total)? {
+                    if update.ids.len() == total
+                        && update.ids[..pending.reused_node_label_records.len()]
+                            == pending.reused_node_label_records
+                    {
+                        let ids = update.ids[pending.reused_node_label_records.len()..].to_vec();
+                        return Ok((ids, 0));
+                    }
+                }
+            }
+        }
+        let first_id = self
+            .node_label_id_header
+            .high_id
+            .checked_add(pending.allocated_node_label_records)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("dynamic node-label ID overflow".to_owned())
+            })?;
+        let ids = (0..count)
+            .map(|offset| first_id + offset as u64)
+            .collect::<Vec<_>>();
+        if ids.iter().any(|id| *id > MAX_DYNAMIC_LABEL_REFERENCE) {
+            return Err(Error::UnsupportedWriteQuery(
+                "dynamic node-label record ID exceeds the node record field".to_owned(),
+            ));
+        }
+        Ok((ids, count as u64))
+    }
+
+    fn node_allocation_candidate(&mut self) -> Result<(u64, bool)> {
+        let reuse_count = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Error::Execution("no Neo4j statement transaction is active".to_owned()))?
+            .reused_node_records
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| Error::UnsupportedWriteQuery("node reuse count overflow".to_owned()))?;
+        if self.node_id_header.num_unused_ids >= reuse_count as u64 {
+            let path = self.storage.database_directory().join(NODE_ID_STORE);
+            if let Some(update) = super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                .filter(|update| update.ids.len() == reuse_count)
+            {
+                if update.ids.len() == reuse_count {
+                    let record_id = update.ids[reuse_count - 1];
+                    self.pending_mut()?.reused_node_records.push(record_id);
+                    return Ok((record_id, true));
+                }
+            }
+        }
+        let pending = self.pending.as_ref().expect("checked active statement");
+        let record_id = self
+            .node_id_header
+            .high_id
+            .checked_add(pending.allocated_node_records)
+            .filter(|id| *id < self.node_record_capacity)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery(
+                    "node store has no preallocated record capacity".to_owned(),
+                )
+            })?;
+        Ok((record_id, false))
+    }
+
+    fn relationship_allocation_candidate(&mut self) -> Result<(u64, bool)> {
+        let reuse_count = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Error::Execution("no Neo4j statement transaction is active".to_owned()))?
+            .reused_relationship_records
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship reuse count overflow".to_owned())
+            })?;
+        if self.relationship_id_header.num_unused_ids >= reuse_count as u64 {
+            let path = self
+                .storage
+                .database_directory()
+                .join(RELATIONSHIP_ID_STORE);
+            if let Some(update) = super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                .filter(|update| update.ids.len() == reuse_count)
+            {
+                if update.ids.len() == reuse_count {
+                    let record_id = update.ids[reuse_count - 1];
+                    self.pending_mut()?
+                        .reused_relationship_records
+                        .push(record_id);
+                    return Ok((record_id, true));
+                }
+            }
+        }
+        let pending = self.pending.as_ref().expect("checked active statement");
+        let record_id = self
+            .relationship_id_header
+            .high_id
+            .checked_add(pending.allocated_relationship_records)
+            .filter(|id| *id < self.relationship_record_capacity)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery(
+                    "relationship store has no preallocated record capacity".to_owned(),
+                )
+            })?;
+        Ok((record_id, false))
+    }
+
+    fn relationship_group_allocation_candidate(&mut self) -> Result<(u64, bool)> {
+        let reuse_count = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Error::Execution("no Neo4j statement transaction is active".to_owned()))?
+            .reused_relationship_group_records
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship group reuse count overflow".to_owned())
+            })?;
+        if self.relationship_group_id_header.num_unused_ids >= reuse_count as u64 {
+            let path = self
+                .storage
+                .database_directory()
+                .join(RELATIONSHIP_GROUP_ID_STORE);
+            if let Some(update) = super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                .filter(|update| update.ids.len() == reuse_count)
+            {
+                if update.ids.len() == reuse_count {
+                    let record_id = update.ids[reuse_count - 1];
+                    self.pending_mut()?
+                        .reused_relationship_group_records
+                        .push(record_id);
+                    return Ok((record_id, true));
+                }
+            }
+        }
+        let pending_allocations = self
+            .pending
+            .as_ref()
+            .expect("checked active statement")
+            .allocated_relationship_group_records;
+        let record_id = self
+            .relationship_group_id_header
+            .high_id
+            .checked_add(pending_allocations)
+            .filter(|id| *id < self.relationship_group_record_capacity)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery(
+                    "relationship group store has no preallocated record capacity".to_owned(),
+                )
+            })?;
+        Ok((record_id, false))
+    }
+
+    fn ensure_dense_relationship_group(&mut self, node_id: NodeId, type_id: u32) -> Result<()> {
+        if self
+            .storage
+            .has_dense_relationship_group(node_id, type_id)?
+        {
+            return Ok(());
+        }
+        let pending_allocations = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| Error::Execution("no Neo4j statement transaction is active".to_owned()))?
+            .allocated_relationship_group_records;
+        let (group_id, reused_record) = self.relationship_group_allocation_candidate()?;
+        let creation = self
+            .storage
+            .create_dense_relationship_group(node_id, type_id, group_id)?;
+        self.pending_mut()?
+            .relationship_group_records
+            .insert(group_id, creation.group_patch);
+        if let Some((record_id, bytes)) = creation.previous_patch {
+            self.pending_mut()?
+                .relationship_group_records
+                .insert(record_id, bytes);
+        }
+        if let Some(node_head) = creation.node_head {
+            let node_neo4j_id = self.storage.node_neo4j_id(node_id)?;
+            self.stage_node_relationship_head(node_neo4j_id, node_head)?;
+        }
+        if !reused_record {
+            self.pending_mut()?.allocated_relationship_group_records =
+                pending_allocations.checked_add(1).ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "relationship group allocation overflow".to_owned(),
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     fn stage_node_head(&mut self, record_id: u64, new_head: u64) -> Result<()> {
@@ -258,6 +943,82 @@ impl Neo4jWritableStorage {
                 new_head,
             )?;
             pending.node_records.insert(record_id, bytes);
+        }
+        Ok(())
+    }
+
+    fn stage_node_relationship_head(&mut self, record_id: u64, new_head: u64) -> Result<()> {
+        let database_directory = self.storage.database_directory().to_path_buf();
+        let format = self.storage.format();
+        let pending = self.pending_mut()?;
+        if let Some(bytes) = pending.node_records.get_mut(&record_id) {
+            super::node::set_next_relationship(bytes, new_head);
+        } else {
+            let bytes = super::node::read_with_next_relationship(
+                &database_directory,
+                format,
+                record_id,
+                new_head,
+            )?;
+            pending.node_records.insert(record_id, bytes);
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn stage_node_dense_relationship_head(
+        &mut self,
+        record_id: u64,
+        relationship_group_id: u64,
+    ) -> Result<()> {
+        let database_directory = self.storage.database_directory().to_path_buf();
+        let format = self.storage.format();
+        let pending = self.pending_mut()?;
+        if let Some(bytes) = pending.node_records.get_mut(&record_id) {
+            super::node::set_dense_relationship_head(bytes, relationship_group_id)
+                .map_err(Error::UnsupportedWriteQuery)?;
+        } else {
+            let mut bytes = super::node::read_with_next_relationship(
+                &database_directory,
+                format,
+                record_id,
+                relationship_group_id,
+            )?;
+            super::node::set_dense_relationship_head(&mut bytes, relationship_group_id)
+                .map_err(Error::UnsupportedWriteQuery)?;
+            pending.node_records.insert(record_id, bytes);
+        }
+        Ok(())
+    }
+
+    fn stage_relationship_group_degree_delta(
+        &mut self,
+        group_id: u64,
+        direction: u8,
+        delta: i64,
+    ) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        if direction > 2 {
+            return Err(Error::UnsupportedWriteQuery(
+                "relationship group degree direction must be 0, 1, or 2".to_owned(),
+            ));
+        }
+        let pending = self.pending_mut()?;
+        let key = super::counts::RelationshipGroupDegreeKey {
+            group_id,
+            direction,
+        };
+        let entry = pending
+            .relationship_group_degree_deltas
+            .entry(key)
+            .or_default();
+        *entry = entry.checked_add(delta).ok_or_else(|| {
+            Error::UnsupportedWriteQuery("relationship group degree delta overflow".to_owned())
+        })?;
+        if *entry == 0 {
+            pending.relationship_group_degree_deltas.remove(&key);
         }
         Ok(())
     }
@@ -287,13 +1048,18 @@ impl Neo4jWritableStorage {
             pending.property_records.insert(record_id, bytes);
         }
         if allocated {
-            pending.allocated_property_records += 1;
+            pending.allocated_property_records = pending
+                .allocated_property_records
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("property allocation overflow".to_owned())
+                })?;
         }
         Ok(())
     }
 
     fn prepare_dynamic_string(
-        &self,
+        &mut self,
         value: &Value,
         existing: Option<super::property::DynamicPropertyReference>,
     ) -> Result<Option<DynamicStringUpdate>> {
@@ -330,43 +1096,68 @@ impl Neo4jWritableStorage {
                     .1
             };
             let required_records = value.len().div_ceil(self.string_layout.payload_size);
-            let allocated_records = extend_dynamic_chain_ids(
-                &mut ids,
-                required_records,
-                self.string_id_header.high_id,
-                pending.allocated_string_records,
-                self.string_layout.record_capacity,
-                "string",
-            )?;
+            let freed_records = if required_records < ids.len() {
+                let freed_ids = ids.split_off(required_records);
+                if freed_ids
+                    .iter()
+                    .any(|record_id| *record_id >= self.string_id_header.high_id)
+                {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "shrinking a dynamic string expanded in the same statement is not supported"
+                            .to_owned(),
+                    ));
+                }
+                super::dynamic::prepare_record_deletions(
+                    &self.storage.database_directory().join(STRING_STORE),
+                    self.storage.format(),
+                    "dynamic string property",
+                    &freed_ids,
+                    "dynamic string shrink",
+                )?
+            } else {
+                Vec::new()
+            };
+            let allocated_records = if required_records > ids.len() {
+                extend_dynamic_chain_ids(
+                    &mut ids,
+                    required_records,
+                    self.string_id_header.high_id,
+                    pending.allocated_string_records,
+                    self.string_layout.record_capacity,
+                    "string",
+                )?
+            } else {
+                0
+            };
             let records =
                 super::dynamic::encode_chain_for_ids(value.as_bytes(), &ids, self.string_layout)
                     .map_err(Error::UnsupportedWriteQuery)?;
             return Ok(Some(DynamicStringUpdate {
                 first_id: existing.first_record_id,
                 allocated_records: allocated_records as u64,
+                reused_records: Vec::new(),
                 record_ids: ids,
                 records,
+                freed_records,
             }));
         }
-        let pending = self.pending.as_ref().ok_or_else(|| {
-            Error::Execution("no Neo4j statement transaction is active".to_owned())
-        })?;
-        let first_id = self
-            .string_id_header
-            .high_id
-            .checked_add(pending.allocated_string_records)
-            .ok_or_else(|| Error::UnsupportedWriteQuery("dynamic string ID overflow".to_owned()))?;
-        let records = super::dynamic::encode_append_only_chain(
-            value.as_bytes(),
-            first_id,
-            self.string_layout,
-        )
-        .map_err(Error::UnsupportedWriteQuery)?;
+        let required_records = value.len().div_ceil(self.string_layout.payload_size);
+        let (record_ids, allocated_records) = self.string_allocation_ids(required_records)?;
+        let first_id = record_ids[0];
+        let records =
+            super::dynamic::encode_chain_for_ids(value.as_bytes(), &record_ids, self.string_layout)
+                .map_err(Error::UnsupportedWriteQuery)?;
         Ok(Some(DynamicStringUpdate {
             first_id,
-            allocated_records: records.len() as u64,
-            record_ids: records.iter().map(|record| record.0).collect(),
+            allocated_records,
+            reused_records: if allocated_records == 0 {
+                record_ids.clone()
+            } else {
+                Vec::new()
+            },
+            record_ids,
             records,
+            freed_records: Vec::new(),
         }))
     }
 
@@ -375,18 +1166,28 @@ impl Neo4jWritableStorage {
             return Ok(());
         };
         let pending = self.pending_mut()?;
-        pending.allocated_string_records += update.allocated_records;
+        pending.allocated_string_records = pending
+            .allocated_string_records
+            .checked_add(update.allocated_records)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("dynamic string allocation overflow".to_owned())
+            })?;
+        pending.reused_string_records.extend(update.reused_records);
         pending
             .string_chain_ids
             .insert(update.first_id, update.record_ids);
         for (record_id, bytes) in update.records {
             pending.string_records.insert(record_id, bytes);
         }
+        for (record_id, bytes) in update.freed_records {
+            pending.string_records.insert(record_id, bytes);
+            pending.freed_string_records.insert(record_id);
+        }
         Ok(())
     }
 
     fn prepare_dynamic_array(
-        &self,
+        &mut self,
         value: &Value,
         existing: Option<super::property::DynamicPropertyReference>,
     ) -> Result<Option<DynamicArrayUpdate>> {
@@ -422,39 +1223,67 @@ impl Neo4jWritableStorage {
                     .1
             };
             let required_records = payload.len().div_ceil(self.array_layout.payload_size);
-            let allocated_records = extend_dynamic_chain_ids(
-                &mut ids,
-                required_records,
-                self.array_id_header.high_id,
-                pending.allocated_array_records,
-                self.array_layout.record_capacity,
-                "array",
-            )?;
+            let freed_records = if required_records < ids.len() {
+                let freed_ids = ids.split_off(required_records);
+                if freed_ids
+                    .iter()
+                    .any(|record_id| *record_id >= self.array_id_header.high_id)
+                {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "shrinking a dynamic array expanded in the same statement is not supported"
+                            .to_owned(),
+                    ));
+                }
+                super::dynamic::prepare_record_deletions(
+                    &self.storage.database_directory().join(ARRAY_STORE),
+                    self.storage.format(),
+                    "dynamic array property",
+                    &freed_ids,
+                    "dynamic array shrink",
+                )?
+            } else {
+                Vec::new()
+            };
+            let allocated_records = if required_records > ids.len() {
+                extend_dynamic_chain_ids(
+                    &mut ids,
+                    required_records,
+                    self.array_id_header.high_id,
+                    pending.allocated_array_records,
+                    self.array_layout.record_capacity,
+                    "array",
+                )?
+            } else {
+                0
+            };
             let records = super::dynamic::encode_chain_for_ids(&payload, &ids, self.array_layout)
                 .map_err(Error::UnsupportedWriteQuery)?;
             return Ok(Some(DynamicArrayUpdate {
                 first_id: existing.first_record_id,
                 allocated_records: allocated_records as u64,
+                reused_records: Vec::new(),
                 record_ids: ids,
                 records,
+                freed_records,
             }));
         }
-        let pending = self.pending.as_ref().ok_or_else(|| {
-            Error::Execution("no Neo4j statement transaction is active".to_owned())
-        })?;
-        let first_id = self
-            .array_id_header
-            .high_id
-            .checked_add(pending.allocated_array_records)
-            .ok_or_else(|| Error::UnsupportedWriteQuery("dynamic array ID overflow".to_owned()))?;
+        let required_records = payload.len().div_ceil(self.array_layout.payload_size);
+        let (record_ids, allocated_records) = self.array_allocation_ids(required_records)?;
+        let first_id = record_ids[0];
         let records =
-            super::dynamic::encode_append_only_chain(&payload, first_id, self.array_layout)
+            super::dynamic::encode_chain_for_ids(&payload, &record_ids, self.array_layout)
                 .map_err(Error::UnsupportedWriteQuery)?;
         Ok(Some(DynamicArrayUpdate {
             first_id,
-            allocated_records: records.len() as u64,
-            record_ids: records.iter().map(|record| record.0).collect(),
+            allocated_records,
+            reused_records: if allocated_records == 0 {
+                record_ids.clone()
+            } else {
+                Vec::new()
+            },
+            record_ids,
             records,
+            freed_records: Vec::new(),
         }))
     }
 
@@ -463,18 +1292,28 @@ impl Neo4jWritableStorage {
             return Ok(());
         };
         let pending = self.pending_mut()?;
-        pending.allocated_array_records += update.allocated_records;
+        pending.allocated_array_records = pending
+            .allocated_array_records
+            .checked_add(update.allocated_records)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("dynamic array allocation overflow".to_owned())
+            })?;
+        pending.reused_array_records.extend(update.reused_records);
         pending
             .array_chain_ids
             .insert(update.first_id, update.record_ids);
         for (record_id, bytes) in update.records {
             pending.array_records.insert(record_id, bytes);
         }
+        for (record_id, bytes) in update.freed_records {
+            pending.array_records.insert(record_id, bytes);
+            pending.freed_array_records.insert(record_id);
+        }
         Ok(())
     }
 
     fn prepare_node_label_update(
-        &self,
+        &mut self,
         record_id: u64,
         label_ids: &[u32],
     ) -> Result<NodeLabelUpdate> {
@@ -492,11 +1331,6 @@ impl Neo4jWritableStorage {
         };
         let current_field = super::node::label_field(&node_record);
         if current_field & DYNAMIC_LABEL_FLAG != 0 {
-            if label_ids.is_empty() {
-                return Err(Self::unsupported(
-                    "removing a dynamic node-label chain requires record reclamation",
-                ));
-            }
             let first_id = current_field & MAX_DYNAMIC_LABEL_REFERENCE;
             let mut record_ids = if let Some(ids) = pending.node_label_chain_ids.get(&first_id) {
                 ids.clone()
@@ -514,17 +1348,60 @@ impl Neo4jWritableStorage {
                     )?
                     .1
             };
-            let payload = super::node::encode_dynamic_label_payload(record_id, label_ids)
-                .map_err(Error::UnsupportedWriteQuery)?;
+            let inline_label_field = super::node::encode_inline_label_field(label_ids).ok();
+            let payload = if inline_label_field.is_some() {
+                Vec::new()
+            } else {
+                super::node::encode_dynamic_label_payload(record_id, label_ids)
+                    .map_err(Error::UnsupportedWriteQuery)?
+            };
             let required_records = payload.len().div_ceil(self.node_label_layout.payload_size);
-            let allocated_records = extend_dynamic_chain_ids(
-                &mut record_ids,
-                required_records,
-                self.node_label_id_header.high_id,
-                pending.allocated_node_label_records,
-                self.node_label_layout.record_capacity,
-                "node label",
-            )?;
+            let freed_records = if required_records < record_ids.len() {
+                let freed_ids = record_ids.split_off(required_records);
+                if freed_ids
+                    .iter()
+                    .any(|record_id| *record_id >= self.node_label_id_header.high_id)
+                {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "shrinking a dynamic node-label chain expanded in the same statement is not supported"
+                            .to_owned(),
+                    ));
+                }
+                super::dynamic::prepare_record_deletions(
+                    &self.storage.database_directory().join(NODE_LABEL_STORE),
+                    self.storage.format(),
+                    "dynamic node label",
+                    &freed_ids,
+                    "dynamic node-label shrink",
+                )?
+            } else {
+                Vec::new()
+            };
+            if let Some(label_field) = inline_label_field {
+                super::node::set_label_field(&mut node_record, label_field);
+                return Ok(NodeLabelUpdate {
+                    node_record,
+                    first_id: None,
+                    record_ids: Vec::new(),
+                    records: Vec::new(),
+                    freed_records,
+                    allocated_records: 0,
+                    reused_records: Vec::new(),
+                });
+            }
+            let mut reused_records = Vec::new();
+            let allocated_records = if required_records > record_ids.len() {
+                let additional_records = required_records - record_ids.len();
+                let (additional_ids, allocated) =
+                    self.node_label_allocation_ids(additional_records)?;
+                if allocated == 0 {
+                    reused_records = additional_ids.clone();
+                }
+                record_ids.extend(additional_ids);
+                allocated
+            } else {
+                0
+            };
             let records =
                 super::dynamic::encode_chain_for_ids(&payload, &record_ids, self.node_label_layout)
                     .map_err(Error::UnsupportedWriteQuery)?;
@@ -533,7 +1410,9 @@ impl Neo4jWritableStorage {
                 first_id: Some(first_id),
                 record_ids,
                 records,
+                freed_records,
                 allocated_records: allocated_records as u64,
+                reused_records,
             });
         }
 
@@ -544,35 +1423,33 @@ impl Neo4jWritableStorage {
                 first_id: None,
                 record_ids: Vec::new(),
                 records: Vec::new(),
+                freed_records: Vec::new(),
                 allocated_records: 0,
+                reused_records: Vec::new(),
             });
         }
 
         let payload = super::node::encode_dynamic_label_payload(record_id, label_ids)
             .map_err(Error::UnsupportedWriteQuery)?;
-        let first_id = self
-            .node_label_id_header
-            .high_id
-            .checked_add(pending.allocated_node_label_records)
-            .ok_or_else(|| {
-                Error::UnsupportedWriteQuery("dynamic node-label record ID overflow".to_owned())
-            })?;
-        if first_id > MAX_DYNAMIC_LABEL_REFERENCE {
-            return Err(Error::UnsupportedWriteQuery(format!(
-                "dynamic node-label record ID {first_id} exceeds the node record field"
-            )));
-        }
+        let required_records = payload.len().div_ceil(self.node_label_layout.payload_size);
+        let (record_ids, allocated_records) = self.node_label_allocation_ids(required_records)?;
+        let first_id = record_ids[0];
         let records =
-            super::dynamic::encode_append_only_chain(&payload, first_id, self.node_label_layout)
+            super::dynamic::encode_chain_for_ids(&payload, &record_ids, self.node_label_layout)
                 .map_err(Error::UnsupportedWriteQuery)?;
-        let record_ids = records.iter().map(|(record_id, _)| *record_id).collect();
         super::node::set_label_field(&mut node_record, DYNAMIC_LABEL_FLAG | first_id);
         Ok(NodeLabelUpdate {
             node_record,
             first_id: Some(first_id),
             record_ids,
-            allocated_records: records.len() as u64,
+            allocated_records,
+            reused_records: if allocated_records == 0 {
+                records.iter().map(|(record_id, _)| *record_id).collect()
+            } else {
+                Vec::new()
+            },
             records,
+            freed_records: Vec::new(),
         })
     }
 
@@ -585,12 +1462,19 @@ impl Neo4jWritableStorage {
             .ok_or_else(|| {
                 Error::UnsupportedWriteQuery("dynamic node-label allocation overflow".to_owned())
             })?;
+        pending
+            .reused_node_label_records
+            .extend(update.reused_records);
         if let Some(first_id) = update.first_id {
             pending
                 .node_label_chain_ids
                 .insert(first_id, update.record_ids);
         }
         pending.node_label_records.extend(update.records);
+        for (record_id, bytes) in update.freed_records {
+            pending.node_label_records.insert(record_id, bytes);
+            pending.freed_node_label_records.insert(record_id);
+        }
         Ok(())
     }
 
@@ -606,16 +1490,37 @@ impl Neo4jWritableStorage {
         let pending = self.pending.as_ref().ok_or_else(|| {
             Error::Execution("no Neo4j statement transaction is active".to_owned())
         })?;
-        let token_id = self
+        let reuse_count = pending
+            .reused_label_tokens
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("label token reuse count overflow".to_owned())
+            })?;
+        let high_token_id = self
             .label_token_id_header
             .high_id
             .checked_add(pending.allocated_label_tokens)
-            .filter(|id| *id < self.label_token_capacity)
-            .ok_or_else(|| {
-                Error::UnsupportedWriteQuery(
-                    "label token store has no preallocated record capacity".to_owned(),
-                )
-            })?;
+            .ok_or_else(|| Error::UnsupportedWriteQuery("label token ID overflow".to_owned()))?;
+        let (token_id, reused_token) = if self.label_token_id_header.num_unused_ids
+            >= reuse_count as u64
+        {
+            let path = self.storage.database_directory().join(LABEL_TOKEN_ID_STORE);
+            if let Some(update) = super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                .filter(|update| update.ids.len() == reuse_count)
+            {
+                (update.ids[reuse_count - 1], true)
+            } else {
+                (high_token_id, false)
+            }
+        } else {
+            (high_token_id, false)
+        };
+        if token_id >= self.label_token_capacity {
+            return Err(Error::UnsupportedWriteQuery(
+                "label token store has no preallocated record capacity".to_owned(),
+            ));
+        }
         let token_id = u32::try_from(token_id).map_err(|_| {
             Error::UnsupportedWriteQuery("label token ID exceeds 32 bits".to_owned())
         })?;
@@ -640,8 +1545,22 @@ impl Neo4jWritableStorage {
         self.storage
             .insert_label_token(token_id, label.to_owned())?;
         let pending = self.pending_mut()?;
-        pending.allocated_label_tokens += 1;
-        pending.allocated_label_name_records += name_records.len() as u64;
+        if reused_token {
+            pending.reused_label_tokens.push(token_id as u64);
+        } else {
+            pending.allocated_label_tokens = pending
+                .allocated_label_tokens
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("label token allocation overflow".to_owned())
+                })?;
+        }
+        pending.allocated_label_name_records = pending
+            .allocated_label_name_records
+            .checked_add(name_records.len() as u64)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("label name allocation overflow".to_owned())
+            })?;
         pending
             .label_token_records
             .insert(token_id as u64, token_record);
@@ -666,16 +1585,42 @@ impl Neo4jWritableStorage {
         let pending = self.pending.as_ref().ok_or_else(|| {
             Error::Execution("no Neo4j statement transaction is active".to_owned())
         })?;
-        let token_id = self
+        let reuse_count = pending
+            .reused_property_key_tokens
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("property key token reuse count overflow".to_owned())
+            })?;
+        let high_token_id = self
             .property_key_token_id_header
             .high_id
             .checked_add(pending.allocated_property_key_tokens)
-            .filter(|id| *id < self.property_key_token_capacity)
             .ok_or_else(|| {
-                Error::UnsupportedWriteQuery(
-                    "property key token store has no preallocated record capacity".to_owned(),
-                )
+                Error::UnsupportedWriteQuery("property key token ID overflow".to_owned())
             })?;
+        let (token_id, reused_token) = if self.property_key_token_id_header.num_unused_ids
+            >= reuse_count as u64
+        {
+            let path = self
+                .storage
+                .database_directory()
+                .join(PROPERTY_KEY_TOKEN_ID_STORE);
+            if let Some(update) = super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                .filter(|update| update.ids.len() == reuse_count)
+            {
+                (update.ids[reuse_count - 1], true)
+            } else {
+                (high_token_id, false)
+            }
+        } else {
+            (high_token_id, false)
+        };
+        if token_id >= self.property_key_token_capacity {
+            return Err(Error::UnsupportedWriteQuery(
+                "property key token store has no preallocated record capacity".to_owned(),
+            ));
+        }
         if token_id > 0x00ff_ffff {
             return Err(Error::UnsupportedWriteQuery(format!(
                 "property key token ID {token_id} exceeds 24 bits"
@@ -702,13 +1647,138 @@ impl Neo4jWritableStorage {
         self.storage
             .insert_property_key_token(token_id, key.to_owned())?;
         let pending = self.pending_mut()?;
-        pending.allocated_property_key_tokens += 1;
-        pending.allocated_property_key_name_records += name_records.len() as u64;
+        if reused_token {
+            pending.reused_property_key_tokens.push(token_id as u64);
+        } else {
+            pending.allocated_property_key_tokens = pending
+                .allocated_property_key_tokens
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "property key token allocation overflow".to_owned(),
+                    )
+                })?;
+        }
+        pending.allocated_property_key_name_records = pending
+            .allocated_property_key_name_records
+            .checked_add(name_records.len() as u64)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("property key name allocation overflow".to_owned())
+            })?;
         pending
             .property_key_token_records
             .insert(token_id as u64, token_record);
         for (record_id, bytes) in name_records {
             pending.property_key_name_records.insert(record_id, bytes);
+        }
+        Ok(())
+    }
+
+    fn ensure_relationship_type_token(&mut self, relationship_type: &str) -> Result<()> {
+        if self.storage.has_relationship_type(relationship_type) {
+            return Ok(());
+        }
+        if relationship_type.is_empty() {
+            return Err(Error::UnsupportedWriteQuery(
+                "Neo4j relationship type token names cannot be empty".to_owned(),
+            ));
+        }
+        let pending = self.pending.as_ref().ok_or_else(|| {
+            Error::Execution("no Neo4j statement transaction is active".to_owned())
+        })?;
+        let reuse_count = pending
+            .reused_relationship_type_tokens
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery(
+                    "relationship type token reuse count overflow".to_owned(),
+                )
+            })?;
+        let high_token_id = self
+            .relationship_type_token_id_header
+            .high_id
+            .checked_add(pending.allocated_relationship_type_tokens)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship type token ID overflow".to_owned())
+            })?;
+        let (token_id, reused_token) = if self.relationship_type_token_id_header.num_unused_ids
+            >= reuse_count as u64
+        {
+            let path = self
+                .storage
+                .database_directory()
+                .join(RELATIONSHIP_TYPE_TOKEN_ID_STORE);
+            if let Some(update) = super::id_generator::prepare_take_free_ids(&path, reuse_count)?
+                .filter(|update| update.ids.len() == reuse_count)
+            {
+                (update.ids[reuse_count - 1], true)
+            } else {
+                (high_token_id, false)
+            }
+        } else {
+            (high_token_id, false)
+        };
+        if token_id >= self.relationship_type_token_capacity {
+            return Err(Error::UnsupportedWriteQuery(
+                "relationship type token store has no preallocated record capacity".to_owned(),
+            ));
+        }
+        if token_id > u16::MAX as u64 {
+            return Err(Error::UnsupportedWriteQuery(format!(
+                "relationship type token ID {token_id} exceeds 16 bits"
+            )));
+        }
+        let name_id = self
+            .relationship_type_name_id_header
+            .high_id
+            .checked_add(pending.allocated_relationship_type_name_records)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship type name ID overflow".to_owned())
+            })?;
+        let name_records = super::dynamic::encode_append_only_chain(
+            relationship_type.as_bytes(),
+            name_id,
+            self.relationship_type_name_layout,
+        )
+        .map_err(Error::UnsupportedWriteQuery)?;
+        let name_id = u32::try_from(name_id).map_err(|_| {
+            Error::UnsupportedWriteQuery("relationship type name ID exceeds 32 bits".to_owned())
+        })?;
+        let token_id = token_id as u32;
+        let token_record = super::token::encode_label_token(name_id);
+        self.storage
+            .insert_relationship_type_token(token_id, relationship_type.to_owned())?;
+        let pending = self.pending_mut()?;
+        if reused_token {
+            pending
+                .reused_relationship_type_tokens
+                .push(token_id as u64);
+        } else {
+            pending.allocated_relationship_type_tokens = pending
+                .allocated_relationship_type_tokens
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "relationship type token allocation overflow".to_owned(),
+                    )
+                })?;
+        }
+        pending.allocated_relationship_type_name_records = pending
+            .allocated_relationship_type_name_records
+            .checked_add(name_records.len() as u64)
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery(
+                    "relationship type name allocation overflow".to_owned(),
+                )
+            })?;
+        pending
+            .relationship_type_token_records
+            .insert(token_id as u64, token_record);
+        for (record_id, bytes) in name_records {
+            pending
+                .relationship_type_name_records
+                .insert(record_id, bytes);
         }
         Ok(())
     }
@@ -752,15 +1822,19 @@ fn extend_dynamic_chain_ids(
 struct DynamicStringUpdate {
     first_id: u64,
     allocated_records: u64,
+    reused_records: Vec<u64>,
     record_ids: Vec<u64>,
     records: Vec<(u64, Vec<u8>)>,
+    freed_records: Vec<(u64, Vec<u8>)>,
 }
 
 struct DynamicArrayUpdate {
     first_id: u64,
     allocated_records: u64,
+    reused_records: Vec<u64>,
     record_ids: Vec<u64>,
     records: Vec<(u64, Vec<u8>)>,
+    freed_records: Vec<(u64, Vec<u8>)>,
 }
 
 struct NodeLabelUpdate {
@@ -768,7 +1842,20 @@ struct NodeLabelUpdate {
     first_id: Option<u64>,
     record_ids: Vec<u64>,
     records: Vec<(u64, Vec<u8>)>,
+    freed_records: Vec<(u64, Vec<u8>)>,
     allocated_records: u64,
+    reused_records: Vec<u64>,
+}
+
+struct EntityPropertyDeletion {
+    property_records: Vec<(u64, [u8; PROPERTY_RECORD_SIZE])>,
+    strings: Vec<(u64, Vec<u8>)>,
+    arrays: Vec<(u64, Vec<u8>)>,
+}
+
+struct DynamicPropertyDeletion {
+    kind: super::property::DynamicPropertyKind,
+    records: Vec<(u64, Vec<u8>)>,
 }
 
 impl StorageInterface for Neo4jWritableStorage {
@@ -818,26 +1905,52 @@ impl WritableStorage for Neo4jWritableStorage {
             node_records: BTreeMap::new(),
             node_label_records: BTreeMap::new(),
             relationship_records: BTreeMap::new(),
+            relationship_group_records: BTreeMap::new(),
             string_records: BTreeMap::new(),
             array_records: BTreeMap::new(),
             property_key_token_records: BTreeMap::new(),
             property_key_name_records: BTreeMap::new(),
             label_token_records: BTreeMap::new(),
             label_name_records: BTreeMap::new(),
+            relationship_type_token_records: BTreeMap::new(),
+            relationship_type_name_records: BTreeMap::new(),
             string_chain_ids: BTreeMap::new(),
             array_chain_ids: BTreeMap::new(),
             node_label_chain_ids: BTreeMap::new(),
             allocated_property_records: 0,
+            reused_property_records: Vec::new(),
+            freed_property_records: BTreeSet::new(),
             allocated_string_records: 0,
+            reused_string_records: Vec::new(),
+            freed_string_records: BTreeSet::new(),
             allocated_array_records: 0,
+            reused_array_records: Vec::new(),
+            freed_array_records: BTreeSet::new(),
             allocated_property_key_tokens: 0,
+            reused_property_key_tokens: Vec::new(),
             allocated_property_key_name_records: 0,
             allocated_label_tokens: 0,
+            reused_label_tokens: Vec::new(),
             allocated_label_name_records: 0,
+            allocated_relationship_type_tokens: 0,
+            reused_relationship_type_tokens: Vec::new(),
+            allocated_relationship_type_name_records: 0,
             allocated_node_records: 0,
+            reused_node_records: Vec::new(),
+            freed_node_records: BTreeSet::new(),
             allocated_node_label_records: 0,
+            reused_node_label_records: Vec::new(),
+            freed_node_label_records: BTreeSet::new(),
+            allocated_relationship_records: 0,
+            reused_relationship_records: Vec::new(),
+            freed_relationship_records: BTreeSet::new(),
+            allocated_relationship_group_records: 0,
+            reused_relationship_group_records: Vec::new(),
+            freed_relationship_group_records: BTreeSet::new(),
             node_label_count_deltas: BTreeMap::new(),
             allowed_missing_node_label_count_keys: BTreeSet::new(),
+            relationship_count_deltas: BTreeMap::new(),
+            relationship_group_degree_deltas: BTreeMap::new(),
         });
         Ok(())
     }
@@ -850,17 +1963,45 @@ impl WritableStorage for Neo4jWritableStorage {
             && pending.node_records.is_empty()
             && pending.node_label_records.is_empty()
             && pending.relationship_records.is_empty()
+            && pending.relationship_group_records.is_empty()
+            && pending.relationship_group_degree_deltas.is_empty()
+            && pending.freed_relationship_group_records.is_empty()
+            && pending.reused_relationship_group_records.is_empty()
             && pending.string_records.is_empty()
             && pending.array_records.is_empty()
             && pending.property_key_token_records.is_empty()
             && pending.property_key_name_records.is_empty()
             && pending.label_token_records.is_empty()
             && pending.label_name_records.is_empty()
+            && pending.relationship_type_token_records.is_empty()
+            && pending.relationship_type_name_records.is_empty()
+            && pending.freed_node_records.is_empty()
+            && pending.reused_node_label_records.is_empty()
+            && pending.freed_node_label_records.is_empty()
+            && pending.freed_relationship_records.is_empty()
         {
             return Ok(());
         }
         let database_directory = self.storage.database_directory().to_path_buf();
         let commit_result = (|| {
+            if (!pending.reused_node_records.is_empty() && !pending.freed_node_records.is_empty())
+                || (!pending.reused_relationship_records.is_empty()
+                    && !pending.freed_relationship_records.is_empty())
+                || (!pending.reused_property_records.is_empty()
+                    && !pending.freed_property_records.is_empty())
+                || (!pending.reused_string_records.is_empty()
+                    && !pending.freed_string_records.is_empty())
+                || (!pending.reused_array_records.is_empty()
+                    && !pending.freed_array_records.is_empty())
+                || (!pending.reused_node_label_records.is_empty()
+                    && !pending.freed_node_label_records.is_empty())
+                || (!pending.reused_relationship_group_records.is_empty()
+                    && !pending.freed_relationship_group_records.is_empty())
+            {
+                return Err(Error::UnsupportedWriteQuery(
+                    "reusing and freeing IDs in the same statement is not supported".to_owned(),
+                ));
+            }
             let property_path = database_directory.join(PROPERTY_STORE);
             let layout =
                 PageLayout::new(&property_path, self.storage.format(), PROPERTY_RECORD_SIZE)?;
@@ -894,6 +2035,17 @@ impl WritableStorage for Neo4jWritableStorage {
             for (record_id, bytes) in pending.relationship_records {
                 let offset = relationship_layout.offset(record_id, &relationship_path)?;
                 change_set.overwrite(RELATIONSHIP_STORE, offset, bytes.to_vec())?;
+            }
+            let relationship_group_path = database_directory.join(RELATIONSHIP_GROUP_STORE);
+            let relationship_group_layout = PageLayout::new(
+                &relationship_group_path,
+                self.storage.format(),
+                RELATIONSHIP_GROUP_RECORD_SIZE,
+            )?;
+            for (record_id, bytes) in pending.relationship_group_records {
+                let offset =
+                    relationship_group_layout.offset(record_id, &relationship_group_path)?;
+                change_set.overwrite(RELATIONSHIP_GROUP_STORE, offset, bytes.to_vec())?;
             }
             let string_path = database_directory.join(STRING_STORE);
             let string_layout = PageLayout::new(
@@ -956,6 +2108,29 @@ impl WritableStorage for Neo4jWritableStorage {
                 let offset = label_name_layout.offset(record_id, &label_name_path)?;
                 change_set.overwrite(LABEL_NAME_STORE, offset, bytes)?;
             }
+            let relationship_type_token_path =
+                database_directory.join(RELATIONSHIP_TYPE_TOKEN_STORE);
+            let relationship_type_token_layout = PageLayout::new(
+                &relationship_type_token_path,
+                self.storage.format(),
+                LABEL_TOKEN_RECORD_SIZE,
+            )?;
+            for (record_id, bytes) in pending.relationship_type_token_records {
+                let offset = relationship_type_token_layout
+                    .offset(record_id, &relationship_type_token_path)?;
+                change_set.overwrite(RELATIONSHIP_TYPE_TOKEN_STORE, offset, bytes.to_vec())?;
+            }
+            let relationship_type_name_path = database_directory.join(RELATIONSHIP_TYPE_NAME_STORE);
+            let relationship_type_name_layout = PageLayout::new(
+                &relationship_type_name_path,
+                self.storage.format(),
+                self.relationship_type_name_layout.record_size,
+            )?;
+            for (record_id, bytes) in pending.relationship_type_name_records {
+                let offset = relationship_type_name_layout
+                    .offset(record_id, &relationship_type_name_path)?;
+                change_set.overwrite(RELATIONSHIP_TYPE_NAME_STORE, offset, bytes)?;
+            }
             if pending.allocated_property_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.property_id_header,
@@ -963,6 +2138,30 @@ impl WritableStorage for Neo4jWritableStorage {
                 )
                 .map_err(Error::UnsupportedWriteQuery)?;
                 for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(PROPERTY_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.reused_property_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(PROPERTY_ID_STORE),
+                    pending.reused_property_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable property IDs are no longer available".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_property_records {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable property ID selection changed before commit".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    PROPERTY_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
                     change_set.overwrite(PROPERTY_ID_STORE, offset, bytes)?;
                 }
             }
@@ -976,6 +2175,27 @@ impl WritableStorage for Neo4jWritableStorage {
                     change_set.overwrite(STRING_ID_STORE, offset, bytes)?;
                 }
             }
+            if !pending.reused_string_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(STRING_ID_STORE),
+                    pending.reused_string_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable string IDs are no longer available".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_string_records {
+                    return Err(Error::UnsupportedWriteQuery(format!(
+                        "reusable string ID selection changed before commit: expected {:?}, got {:?}",
+                        pending.reused_string_records, update.ids
+                    )));
+                }
+                change_set.overwrite(STRING_ID_STORE, update.root_page_offset, update.root_page)?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(STRING_ID_STORE, offset, bytes)?;
+                }
+            }
             if pending.allocated_array_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.array_id_header,
@@ -986,6 +2206,43 @@ impl WritableStorage for Neo4jWritableStorage {
                     change_set.overwrite(ARRAY_ID_STORE, offset, bytes)?;
                 }
             }
+            if !pending.reused_array_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(ARRAY_ID_STORE),
+                    pending.reused_array_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable array IDs are no longer available".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_array_records {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable array ID selection changed before commit".to_owned(),
+                    ));
+                }
+                change_set.overwrite(ARRAY_ID_STORE, update.root_page_offset, update.root_page)?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(ARRAY_ID_STORE, offset, bytes)?;
+                }
+            }
+            for (store, ids) in [
+                (PROPERTY_ID_STORE, &pending.freed_property_records),
+                (STRING_ID_STORE, &pending.freed_string_records),
+                (ARRAY_ID_STORE, &pending.freed_array_records),
+            ] {
+                if ids.is_empty() {
+                    continue;
+                }
+                let update = super::id_generator::prepare_mark_deleted_and_free(
+                    &database_directory.join(store),
+                    &ids.iter().copied().collect::<Vec<_>>(),
+                )?;
+                change_set.overwrite(store, update.root_page_offset, update.root_page)?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(store, offset, bytes)?;
+                }
+            }
             if pending.allocated_property_key_tokens > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.property_key_token_id_header,
@@ -993,6 +2250,30 @@ impl WritableStorage for Neo4jWritableStorage {
                 )
                 .map_err(Error::UnsupportedWriteQuery)?;
                 for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(PROPERTY_KEY_TOKEN_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.reused_property_key_tokens.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(PROPERTY_KEY_TOKEN_ID_STORE),
+                    pending.reused_property_key_tokens.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "reusable property key token IDs unavailable".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_property_key_tokens {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable property key token selection changed".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    PROPERTY_KEY_TOKEN_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
                     change_set.overwrite(PROPERTY_KEY_TOKEN_ID_STORE, offset, bytes)?;
                 }
             }
@@ -1016,6 +2297,28 @@ impl WritableStorage for Neo4jWritableStorage {
                     change_set.overwrite(LABEL_TOKEN_ID_STORE, offset, bytes)?;
                 }
             }
+            if !pending.reused_label_tokens.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(LABEL_TOKEN_ID_STORE),
+                    pending.reused_label_tokens.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("reusable label token IDs unavailable".to_owned())
+                })?;
+                if update.ids != pending.reused_label_tokens {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable label token selection changed".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    LABEL_TOKEN_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(LABEL_TOKEN_ID_STORE, offset, bytes)?;
+                }
+            }
             if pending.allocated_label_name_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.label_name_id_header,
@@ -1024,6 +2327,50 @@ impl WritableStorage for Neo4jWritableStorage {
                 .map_err(Error::UnsupportedWriteQuery)?;
                 for (offset, bytes) in allocation.header_patches {
                     change_set.overwrite(LABEL_NAME_ID_STORE, offset, bytes)?;
+                }
+            }
+            if pending.allocated_relationship_type_tokens > 0 {
+                let allocation = super::id_generator::allocate_high_ids(
+                    self.relationship_type_token_id_header,
+                    pending.allocated_relationship_type_tokens,
+                )
+                .map_err(Error::UnsupportedWriteQuery)?;
+                for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(RELATIONSHIP_TYPE_TOKEN_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.reused_relationship_type_tokens.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(RELATIONSHIP_TYPE_TOKEN_ID_STORE),
+                    pending.reused_relationship_type_tokens.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "reusable relationship type token IDs unavailable".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_relationship_type_tokens {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable relationship type token selection changed".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    RELATIONSHIP_TYPE_TOKEN_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(RELATIONSHIP_TYPE_TOKEN_ID_STORE, offset, bytes)?;
+                }
+            }
+            if pending.allocated_relationship_type_name_records > 0 {
+                let allocation = super::id_generator::allocate_high_ids(
+                    self.relationship_type_name_id_header,
+                    pending.allocated_relationship_type_name_records,
+                )
+                .map_err(Error::UnsupportedWriteQuery)?;
+                for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(RELATIONSHIP_TYPE_NAME_ID_STORE, offset, bytes)?;
                 }
             }
             if pending.allocated_node_records > 0 {
@@ -1036,16 +2383,172 @@ impl WritableStorage for Neo4jWritableStorage {
                     change_set.overwrite(NODE_ID_STORE, offset, bytes)?;
                 }
             }
-            if pending.allocated_node_records > 0 || !pending.node_label_count_deltas.is_empty() {
+            if !pending.reused_node_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(NODE_ID_STORE),
+                    pending.reused_node_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable node IDs are no longer available".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_node_records {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable node ID selection changed before commit".to_owned(),
+                    ));
+                }
+                change_set.overwrite(NODE_ID_STORE, update.root_page_offset, update.root_page)?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(NODE_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.freed_node_records.is_empty() {
+                let ids = pending
+                    .freed_node_records
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>();
+                let update = super::id_generator::prepare_mark_deleted_and_free(
+                    &database_directory.join(NODE_ID_STORE),
+                    &ids,
+                )?;
+                change_set.overwrite(NODE_ID_STORE, update.root_page_offset, update.root_page)?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(NODE_ID_STORE, offset, bytes)?;
+                }
+            }
+            if pending.allocated_relationship_records > 0 {
+                let allocation = super::id_generator::allocate_high_ids(
+                    self.relationship_id_header,
+                    pending.allocated_relationship_records,
+                )
+                .map_err(Error::UnsupportedWriteQuery)?;
+                for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(RELATIONSHIP_ID_STORE, offset, bytes)?;
+                }
+            }
+            if pending.allocated_relationship_group_records > 0 {
+                let allocation = super::id_generator::allocate_high_ids(
+                    self.relationship_group_id_header,
+                    pending.allocated_relationship_group_records,
+                )
+                .map_err(Error::UnsupportedWriteQuery)?;
+                for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(RELATIONSHIP_GROUP_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.reused_relationship_group_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(RELATIONSHIP_GROUP_ID_STORE),
+                    pending.reused_relationship_group_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable relationship-group IDs are no longer available"
+                            .to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_relationship_group_records {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable relationship-group ID selection changed before commit".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    RELATIONSHIP_GROUP_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(RELATIONSHIP_GROUP_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.freed_relationship_group_records.is_empty() {
+                let ids = pending
+                    .freed_relationship_group_records
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>();
+                let update = super::id_generator::prepare_mark_deleted_and_free(
+                    &database_directory.join(RELATIONSHIP_GROUP_ID_STORE),
+                    &ids,
+                )?;
+                change_set.overwrite(
+                    RELATIONSHIP_GROUP_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(RELATIONSHIP_GROUP_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.freed_relationship_records.is_empty() {
+                let ids = pending
+                    .freed_relationship_records
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>();
+                let update = super::id_generator::prepare_mark_deleted_and_free(
+                    &database_directory.join(RELATIONSHIP_ID_STORE),
+                    &ids,
+                )?;
+                change_set.overwrite(
+                    RELATIONSHIP_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(RELATIONSHIP_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.reused_relationship_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(RELATIONSHIP_ID_STORE),
+                    pending.reused_relationship_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable relationship IDs are no longer available".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_relationship_records {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable relationship ID selection changed before commit".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    RELATIONSHIP_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(RELATIONSHIP_ID_STORE, offset, bytes)?;
+                }
+            }
+            if pending.allocated_node_records > 0
+                || !pending.reused_node_records.is_empty()
+                || !pending.freed_node_records.is_empty()
+                || !pending.node_label_count_deltas.is_empty()
+                || !pending.relationship_count_deltas.is_empty()
+            {
                 let mut count_increments = Vec::new();
-                if pending.allocated_node_records > 0 {
-                    let increment =
-                        i64::try_from(pending.allocated_node_records).map_err(|_| {
-                            Error::UnsupportedWriteQuery(
-                                "node count increment exceeds i64".to_owned(),
-                            )
-                        })?;
-                    count_increments.push((-1, increment));
+                let created_node_records = pending
+                    .allocated_node_records
+                    .checked_add(pending.reused_node_records.len() as u64)
+                    .ok_or_else(|| {
+                        Error::UnsupportedWriteQuery("node count increment overflow".to_owned())
+                    })?;
+                let allocated = i64::try_from(created_node_records).map_err(|_| {
+                    Error::UnsupportedWriteQuery("node count increment exceeds i64".to_owned())
+                })?;
+                let freed = i64::try_from(pending.freed_node_records.len()).map_err(|_| {
+                    Error::UnsupportedWriteQuery("node count decrement exceeds i64".to_owned())
+                })?;
+                let global_delta = allocated.checked_sub(freed).ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("node count delta overflow".to_owned())
+                })?;
+                if global_delta != 0 {
+                    count_increments.push((-1, global_delta));
                 }
                 for (label_id, increment) in &pending.node_label_count_deltas {
                     let label_id = i32::try_from(*label_id).map_err(|_| {
@@ -1065,13 +2568,41 @@ impl WritableStorage for Neo4jWritableStorage {
                             "new label token ID exceeds counts key range".to_owned(),
                         )
                     })?;
-                let counts = super::counts::prepare_node_count_changes(
-                    &database_directory.join(COUNTS_STORE),
-                    &count_increments,
-                    &new_keys,
+                let relationship_count_deltas = pending
+                    .relationship_count_deltas
+                    .iter()
+                    .map(|(key, delta)| (*key, *delta))
+                    .collect::<Vec<_>>();
+                if !count_increments.is_empty() || !relationship_count_deltas.is_empty() {
+                    let counts = super::counts::prepare_counts_changes(
+                        &database_directory.join(COUNTS_STORE),
+                        &count_increments,
+                        &new_keys,
+                        &relationship_count_deltas,
+                        &[],
+                    )?;
+                    change_set.overwrite(
+                        COUNTS_STORE,
+                        counts.root_page_offset,
+                        counts.root_page,
+                    )?;
+                }
+            }
+            if !pending.relationship_group_degree_deltas.is_empty() {
+                let deltas = pending
+                    .relationship_group_degree_deltas
+                    .iter()
+                    .map(|(key, delta)| (*key, *delta))
+                    .collect::<Vec<_>>();
+                let update = super::counts::prepare_relationship_group_degree_changes(
+                    &database_directory.join(RELATIONSHIP_GROUP_DEGREE_STORE),
+                    &deltas,
                 )?;
-                change_set.append(COUNTS_STORE, counts.appended_page)?;
-                change_set.overwrite(COUNTS_STORE, counts.state_page_offset, counts.state_page)?;
+                change_set.overwrite(
+                    RELATIONSHIP_GROUP_DEGREE_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
             }
             if pending.allocated_node_label_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
@@ -1080,6 +2611,49 @@ impl WritableStorage for Neo4jWritableStorage {
                 )
                 .map_err(Error::UnsupportedWriteQuery)?;
                 for (offset, bytes) in allocation.header_patches {
+                    change_set.overwrite(NODE_LABEL_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.reused_node_label_records.is_empty() {
+                let update = super::id_generator::prepare_take_free_ids(
+                    &database_directory.join(NODE_LABEL_ID_STORE),
+                    pending.reused_node_label_records.len(),
+                )?
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "selected reusable node-label IDs are no longer available".to_owned(),
+                    )
+                })?;
+                if update.ids != pending.reused_node_label_records {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "reusable node-label ID selection changed before commit".to_owned(),
+                    ));
+                }
+                change_set.overwrite(
+                    NODE_LABEL_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
+                    change_set.overwrite(NODE_LABEL_ID_STORE, offset, bytes)?;
+                }
+            }
+            if !pending.freed_node_label_records.is_empty() {
+                let ids = pending
+                    .freed_node_label_records
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>();
+                let update = super::id_generator::prepare_mark_deleted_and_free(
+                    &database_directory.join(NODE_LABEL_ID_STORE),
+                    &ids,
+                )?;
+                change_set.overwrite(
+                    NODE_LABEL_ID_STORE,
+                    update.root_page_offset,
+                    update.root_page,
+                )?;
+                for (offset, bytes) in update.header_patches {
                     change_set.overwrite(NODE_LABEL_ID_STORE, offset, bytes)?;
                 }
             }
@@ -1124,6 +2698,16 @@ impl WritableStorage for Neo4jWritableStorage {
                 LABEL_NAME_STORE,
                 self.label_name_layout.record_capacity,
             )?;
+            self.relationship_type_token_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_TYPE_TOKEN_STORE,
+                self.relationship_type_token_capacity,
+            )?;
+            self.relationship_type_name_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_TYPE_NAME_STORE,
+                self.relationship_type_name_layout.record_capacity,
+            )?;
             self.node_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 NODE_STORE,
@@ -1134,30 +2718,51 @@ impl WritableStorage for Neo4jWritableStorage {
                 NODE_LABEL_STORE,
                 self.node_label_layout.record_capacity,
             )?;
+            self.relationship_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_STORE,
+                self.relationship_record_capacity,
+            )?;
+            self.relationship_group_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_GROUP_STORE,
+                self.relationship_group_record_capacity,
+            )?;
             return Err(error);
         }
-        if pending.allocated_property_records > 0 {
+        if pending.allocated_property_records > 0
+            || !pending.reused_property_records.is_empty()
+            || !pending.freed_property_records.is_empty()
+        {
             self.property_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 PROPERTY_STORE,
                 self.property_record_capacity,
             )?;
         }
-        if pending.allocated_string_records > 0 {
+        if pending.allocated_string_records > 0
+            || !pending.reused_string_records.is_empty()
+            || !pending.freed_string_records.is_empty()
+        {
             self.string_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 STRING_STORE,
                 self.string_layout.record_capacity,
             )?;
         }
-        if pending.allocated_array_records > 0 {
+        if pending.allocated_array_records > 0
+            || !pending.reused_array_records.is_empty()
+            || !pending.freed_array_records.is_empty()
+        {
             self.array_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 ARRAY_STORE,
                 self.array_layout.record_capacity,
             )?;
         }
-        if pending.allocated_property_key_tokens > 0 {
+        if pending.allocated_property_key_tokens > 0
+            || !pending.reused_property_key_tokens.is_empty()
+        {
             self.property_key_token_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 PROPERTY_KEY_TOKEN_STORE,
@@ -1171,7 +2776,7 @@ impl WritableStorage for Neo4jWritableStorage {
                 self.property_key_name_layout.record_capacity,
             )?;
         }
-        if pending.allocated_label_tokens > 0 {
+        if pending.allocated_label_tokens > 0 || !pending.reused_label_tokens.is_empty() {
             self.label_token_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 LABEL_TOKEN_STORE,
@@ -1185,18 +2790,60 @@ impl WritableStorage for Neo4jWritableStorage {
                 self.label_name_layout.record_capacity,
             )?;
         }
-        if pending.allocated_node_records > 0 {
+        if pending.allocated_relationship_type_tokens > 0
+            || !pending.reused_relationship_type_tokens.is_empty()
+        {
+            self.relationship_type_token_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_TYPE_TOKEN_STORE,
+                self.relationship_type_token_capacity,
+            )?;
+        }
+        if pending.allocated_relationship_type_name_records > 0 {
+            self.relationship_type_name_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_TYPE_NAME_STORE,
+                self.relationship_type_name_layout.record_capacity,
+            )?;
+        }
+        if pending.allocated_node_records > 0
+            || !pending.reused_node_records.is_empty()
+            || !pending.freed_node_records.is_empty()
+        {
             self.node_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 NODE_STORE,
                 self.node_record_capacity,
             )?;
         }
-        if pending.allocated_node_label_records > 0 {
+        if pending.allocated_node_label_records > 0
+            || !pending.reused_node_label_records.is_empty()
+            || !pending.freed_node_label_records.is_empty()
+        {
             self.node_label_id_header = super::id_generator::validate_writable(
                 &database_directory,
                 NODE_LABEL_STORE,
                 self.node_label_layout.record_capacity,
+            )?;
+        }
+        if pending.allocated_relationship_records > 0
+            || !pending.reused_relationship_records.is_empty()
+            || !pending.freed_relationship_records.is_empty()
+        {
+            self.relationship_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_STORE,
+                self.relationship_record_capacity,
+            )?;
+        }
+        if pending.allocated_relationship_group_records > 0
+            || !pending.reused_relationship_group_records.is_empty()
+            || !pending.freed_relationship_group_records.is_empty()
+        {
+            self.relationship_group_id_header = super::id_generator::validate_writable(
+                &database_directory,
+                RELATIONSHIP_GROUP_STORE,
+                self.relationship_group_record_capacity,
             )?;
         }
         Ok(())
@@ -1226,72 +2873,68 @@ impl WritableStorage for Neo4jWritableStorage {
             })
             .collect::<Vec<_>>();
         let label_ids = labels.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let pending = self.pending.as_ref().ok_or_else(|| {
-            Error::Execution("no Neo4j statement transaction is active".to_owned())
-        })?;
-        let record_id = self
-            .node_id_header
-            .high_id
-            .checked_add(pending.allocated_node_records)
-            .filter(|id| *id < self.node_record_capacity)
-            .ok_or_else(|| {
-                Error::UnsupportedWriteQuery(
-                    "node store has no preallocated record capacity".to_owned(),
-                )
-            })?;
+        let (record_id, reused_record) = self.node_allocation_candidate()?;
         let dynamic_label_records = match super::node::encode_inline_label_field(&label_ids) {
-            Ok(label_field) => (label_field, Vec::new()),
+            Ok(label_field) => (label_field, Vec::new(), Vec::new(), 0),
             Err(_) => {
                 let payload = super::node::encode_dynamic_label_payload(record_id, &label_ids)
                     .map_err(Error::UnsupportedWriteQuery)?;
-                let first_id = self
-                    .node_label_id_header
-                    .high_id
-                    .checked_add(pending.allocated_node_label_records)
-                    .ok_or_else(|| {
-                        Error::UnsupportedWriteQuery(
-                            "dynamic node-label record ID overflow".to_owned(),
-                        )
-                    })?;
-                if first_id > MAX_DYNAMIC_LABEL_REFERENCE {
-                    return Err(Error::UnsupportedWriteQuery(format!(
-                        "dynamic node-label record ID {first_id} exceeds the node record field"
-                    )));
-                }
-                let records = super::dynamic::encode_append_only_chain(
+                let required_records = payload.len().div_ceil(self.node_label_layout.payload_size);
+                let (record_ids, allocated_records) =
+                    self.node_label_allocation_ids(required_records)?;
+                let first_id = record_ids[0];
+                let encoded = super::dynamic::encode_chain_for_ids(
                     &payload,
-                    first_id,
+                    &record_ids,
                     self.node_label_layout,
                 )
                 .map_err(Error::UnsupportedWriteQuery)?;
-                (DYNAMIC_LABEL_FLAG | first_id, records)
+                (
+                    DYNAMIC_LABEL_FLAG | first_id,
+                    record_ids,
+                    encoded,
+                    allocated_records,
+                )
             }
         };
-        let (label_field, dynamic_label_records) = dynamic_label_records;
+        let (label_field, dynamic_label_record_ids, dynamic_label_records, allocated_label_records) =
+            dynamic_label_records;
         let bytes = super::node::encode_record(None, None, false, label_field)
             .map_err(Error::UnsupportedWriteQuery)?;
         let id = self.storage.insert_node(record_id, labels)?;
         let pending = self.pending_mut()?;
         pending.node_records.insert(record_id, bytes);
-        pending.allocated_node_records += 1;
+        if !reused_record {
+            pending.allocated_node_records = pending
+                .allocated_node_records
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery("node allocation overflow".to_owned())
+                })?;
+        }
         pending.allocated_node_label_records = pending
             .allocated_node_label_records
-            .checked_add(dynamic_label_records.len() as u64)
+            .checked_add(allocated_label_records)
             .ok_or_else(|| {
                 Error::UnsupportedWriteQuery("dynamic node-label allocation overflow".to_owned())
             })?;
+        if allocated_label_records == 0 {
+            pending
+                .reused_node_label_records
+                .extend(&dynamic_label_record_ids);
+        }
         if label_field & DYNAMIC_LABEL_FLAG != 0 {
             pending.node_label_chain_ids.insert(
                 label_field & MAX_DYNAMIC_LABEL_REFERENCE,
-                dynamic_label_records
-                    .iter()
-                    .map(|(record_id, _)| *record_id)
-                    .collect(),
+                dynamic_label_record_ids,
             );
         }
         pending.node_label_records.extend(dynamic_label_records);
         for label_id in label_ids {
-            *pending.node_label_count_deltas.entry(label_id).or_default() += 1;
+            let delta = pending.node_label_count_deltas.entry(label_id).or_default();
+            *delta = delta.checked_add(1).ok_or_else(|| {
+                Error::UnsupportedWriteQuery("label count delta overflow".to_owned())
+            })?;
         }
         pending
             .allowed_missing_node_label_count_keys
@@ -1304,12 +2947,167 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn create_relationship(
         &mut self,
-        _start: NodeId,
-        _end: NodeId,
-        _type: String,
-        _properties: Properties,
+        start: NodeId,
+        end: NodeId,
+        relationship_type: String,
+        properties: Properties,
     ) -> Result<RelationshipId> {
-        Err(Self::unsupported("CREATE relationship"))
+        self.pending_mut()?;
+        let (start_neo4j_id, start_head, start_dense) =
+            self.storage.node_relationship_state(start)?;
+        let (end_neo4j_id, end_head, end_dense) = self.storage.node_relationship_state(end)?;
+        self.ensure_relationship_type_token(&relationship_type)?;
+        let type_id = self.storage.relationship_type_id(&relationship_type)?;
+        let (record_id, reused_record) = self.relationship_allocation_candidate()?;
+        if start_dense {
+            self.ensure_dense_relationship_group(start, type_id)?;
+        }
+        if end_dense && start != end {
+            self.ensure_dense_relationship_group(end, type_id)?;
+        }
+        let start_dense_head = if start_dense {
+            Some(self.storage.connect_dense_relationship_head(
+                start,
+                type_id,
+                if start == end { 2 } else { 0 },
+                record_id,
+            )?)
+        } else {
+            None
+        };
+        let end_dense_head = if end_dense && start != end {
+            Some(
+                self.storage
+                    .connect_dense_relationship_head(end, type_id, 1, record_id)?,
+            )
+        } else {
+            None
+        };
+        let (start_degree, start_patch) = if let Some(head) = &start_dense_head {
+            (head.previous.unwrap_or(0), head.relationship_patch)
+        } else {
+            self.storage
+                .connect_sparse_relationship_head(start, record_id)?
+        };
+        let (end_degree, end_patch) = if start == end {
+            (start_degree, None)
+        } else if let Some(head) = &end_dense_head {
+            (head.previous.unwrap_or(0), head.relationship_patch)
+        } else {
+            self.storage
+                .connect_sparse_relationship_head(end, record_id)?
+        };
+        if (!start_dense && start_degree > NEO4J_DENSE_NODE_THRESHOLD)
+            || (!end_dense && end_degree > NEO4J_DENSE_NODE_THRESHOLD)
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "sparse relationship creation reached Neo4j dense-node threshold; automatic sparse-to-dense conversion is not supported".to_owned(),
+            ));
+        }
+        let record = super::relationship::RelationshipRecord {
+            neo4j_id: record_id,
+            start: start_neo4j_id,
+            end: end_neo4j_id,
+            type_id,
+            next_property: None,
+            first_previous: start_dense_head
+                .as_ref()
+                .map(|head| head.previous)
+                .unwrap_or(Some(start_degree)),
+            first_next: start_dense_head
+                .as_ref()
+                .map(|head| head.next)
+                .unwrap_or(start_head),
+            second_previous: if start == end {
+                start_dense_head
+                    .as_ref()
+                    .map(|head| head.previous)
+                    .unwrap_or(Some(end_degree))
+            } else {
+                end_dense_head
+                    .as_ref()
+                    .map(|head| head.previous)
+                    .unwrap_or(Some(end_degree))
+            },
+            second_next: if start == end {
+                start_dense_head
+                    .as_ref()
+                    .map(|head| head.next)
+                    .unwrap_or(end_head)
+            } else {
+                end_dense_head
+                    .as_ref()
+                    .map(|head| head.next)
+                    .unwrap_or(end_head)
+            },
+            first_in_start_chain: true,
+            first_in_end_chain: true,
+            start_node_dense: start_dense,
+            end_node_dense: end_dense,
+            properties: Properties::new(),
+        };
+        let bytes = super::relationship::encode_catalog_record(&record)
+            .map_err(Error::UnsupportedWriteQuery)?;
+        let id = self
+            .storage
+            .insert_relationship(record, relationship_type)?;
+        if !start_dense {
+            self.stage_node_relationship_head(start_neo4j_id, record_id)?;
+        }
+        if end != start && !end_dense {
+            self.stage_node_relationship_head(end_neo4j_id, record_id)?;
+        }
+        if let Some(head) = start_dense_head {
+            self.pending_mut()?
+                .relationship_group_records
+                .insert(head.group_id, head.group_patch);
+            if let Some(delta) = head.degree_delta {
+                self.stage_relationship_group_degree_delta(
+                    head.group_id,
+                    if start == end { 2 } else { 0 },
+                    delta,
+                )?;
+            }
+        }
+        if let Some(head) = end_dense_head {
+            self.pending_mut()?
+                .relationship_group_records
+                .insert(head.group_id, head.group_patch);
+            if let Some(delta) = head.degree_delta {
+                self.stage_relationship_group_degree_delta(head.group_id, 1, delta)?;
+            }
+        }
+        let pending = self.pending_mut()?;
+        if let Some((old_id, bytes)) = start_patch {
+            pending.relationship_records.insert(old_id, bytes);
+        }
+        if let Some((old_id, bytes)) = end_patch {
+            pending.relationship_records.insert(old_id, bytes);
+        }
+        pending.relationship_records.insert(record_id, bytes);
+        if !reused_record {
+            pending.allocated_relationship_records = pending
+                .allocated_relationship_records
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "relationship record allocation overflow".to_owned(),
+                    )
+                })?;
+        }
+
+        let count_keys = self.relationship_count_keys(start, end, type_id)?;
+        let pending = self.pending_mut()?;
+        for key in count_keys {
+            let delta = pending.relationship_count_deltas.entry(key).or_default();
+            *delta = delta.checked_add(1).ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship count delta overflow".to_owned())
+            })?;
+        }
+        for (key, value) in properties {
+            self.set_relationship_property(id, key, value)?;
+        }
+        Ok(id)
     }
 
     fn set_node_property(&mut self, id: NodeId, key: String, value: Value) -> Result<()> {
@@ -1323,11 +3121,23 @@ impl WritableStorage for Neo4jWritableStorage {
         }
         let existing_dynamic = self.storage.node_dynamic_property(id, &key)?;
         self.ensure_property_key_token(&key)?;
-        let allocation_id = self.property_allocation_candidate();
-        let dynamic_string = self.prepare_dynamic_string(&value, existing_dynamic)?;
+        let allocation_id = self.property_allocation_candidate()?;
+        let dynamic_string = self.prepare_dynamic_string(
+            &value,
+            existing_dynamic
+                .filter(|reference| reference.kind == super::property::DynamicPropertyKind::String),
+        )?;
         let dynamic_string_id = dynamic_string.as_ref().map(|update| update.first_id);
-        let dynamic_array = self.prepare_dynamic_array(&value, existing_dynamic)?;
+        let dynamic_array = self.prepare_dynamic_array(
+            &value,
+            existing_dynamic
+                .filter(|reference| reference.kind == super::property::DynamicPropertyKind::Array),
+        )?;
         let dynamic_array_id = dynamic_array.as_ref().map(|update| update.first_id);
+        let dynamic_deletion = self.prepare_dynamic_property_deletion(
+            existing_dynamic,
+            dynamic_string_id.or(dynamic_array_id),
+        )?;
         let update = self.storage.stage_node_property_update(
             id,
             key,
@@ -1342,6 +3152,7 @@ impl WritableStorage for Neo4jWritableStorage {
         self.collect_property_update(update)?;
         self.collect_dynamic_string(dynamic_string)?;
         self.collect_dynamic_array(dynamic_array)?;
+        self.collect_dynamic_property_deletion(dynamic_deletion)?;
         Ok(())
     }
 
@@ -1405,6 +3216,7 @@ impl WritableStorage for Neo4jWritableStorage {
             .ok_or_else(|| Error::UnsupportedWriteQuery("label count overflow".to_owned()))?;
         self.collect_node_label_update(neo4j_id, update)?;
         self.storage.insert_node_label(id, label)?;
+        self.apply_relationship_counts_for_label_change(id, label_id, 1)?;
         let pending = self.pending_mut()?;
         if allow_missing_count {
             pending
@@ -1446,6 +3258,7 @@ impl WritableStorage for Neo4jWritableStorage {
             .ok_or_else(|| Error::UnsupportedWriteQuery("label count delta overflow".to_owned()))?;
         self.collect_node_label_update(neo4j_id, update)?;
         self.storage.remove_node_label(id, label)?;
+        self.apply_relationship_counts_for_label_change(id, label_id, -1)?;
         let pending = self.pending_mut()?;
         if next_delta == 0 {
             pending.node_label_count_deltas.remove(&label_id);
@@ -1471,11 +3284,23 @@ impl WritableStorage for Neo4jWritableStorage {
         }
         let existing_dynamic = self.storage.relationship_dynamic_property(id, &key)?;
         self.ensure_property_key_token(&key)?;
-        let allocation_id = self.property_allocation_candidate();
-        let dynamic_string = self.prepare_dynamic_string(&value, existing_dynamic)?;
+        let allocation_id = self.property_allocation_candidate()?;
+        let dynamic_string = self.prepare_dynamic_string(
+            &value,
+            existing_dynamic
+                .filter(|reference| reference.kind == super::property::DynamicPropertyKind::String),
+        )?;
         let dynamic_string_id = dynamic_string.as_ref().map(|update| update.first_id);
-        let dynamic_array = self.prepare_dynamic_array(&value, existing_dynamic)?;
+        let dynamic_array = self.prepare_dynamic_array(
+            &value,
+            existing_dynamic
+                .filter(|reference| reference.kind == super::property::DynamicPropertyKind::Array),
+        )?;
         let dynamic_array_id = dynamic_array.as_ref().map(|update| update.first_id);
+        let dynamic_deletion = self.prepare_dynamic_property_deletion(
+            existing_dynamic,
+            dynamic_string_id.or(dynamic_array_id),
+        )?;
         let update = self.storage.stage_relationship_property_update(
             id,
             key,
@@ -1490,6 +3315,7 @@ impl WritableStorage for Neo4jWritableStorage {
         self.collect_property_update(update)?;
         self.collect_dynamic_string(dynamic_string)?;
         self.collect_dynamic_array(dynamic_array)?;
+        self.collect_dynamic_property_deletion(dynamic_deletion)?;
         Ok(())
     }
 
@@ -1530,16 +3356,190 @@ impl WritableStorage for Neo4jWritableStorage {
         Ok(())
     }
 
-    fn delete_relationship(&mut self, _id: RelationshipId) -> Result<()> {
-        Err(Self::unsupported("DELETE relationship"))
+    fn delete_relationship(&mut self, id: RelationshipId) -> Result<()> {
+        self.pending_mut()?;
+        let relationship = self
+            .storage
+            .relationship(id)
+            .ok_or_else(|| Error::Execution(format!("relationship id {id} does not exist")))?
+            .clone();
+        let neo4j_id = relationship.external_id.parse::<u64>().map_err(|_| {
+            Error::Validation(format!(
+                "relationship {id} has a non-numeric Neo4j record ID"
+            ))
+        })?;
+        if neo4j_id >= self.relationship_id_header.high_id {
+            return Err(Error::UnsupportedWriteQuery(
+                "deleting a relationship created in the same statement is not supported".to_owned(),
+            ));
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.reused_relationship_records.contains(&neo4j_id))
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "deleting a relationship created from a reused ID in the same statement is not supported"
+                    .to_owned(),
+            ));
+        }
+        let (type_id, first_property) = self
+            .storage
+            .relationships
+            .records
+            .iter()
+            .find(|record| record.neo4j_id == neo4j_id)
+            .map(|record| (record.type_id, record.next_property))
+            .ok_or_else(|| Error::Validation("relationship catalog is inconsistent".to_owned()))?;
+        let count_keys =
+            self.relationship_count_keys(relationship.start, relationship.end, type_id)?;
+        let property_deletion = self.prepare_property_chain_deletion(
+            first_property,
+            &format!("relationship {neo4j_id} property deletion"),
+        )?;
+        let deleted = self.storage.delete_sparse_relationship(id)?;
+        for (node_id, head) in &deleted.node_heads {
+            self.stage_node_relationship_head(*node_id, head.unwrap_or(u32::MAX as u64))?;
+        }
+        self.collect_property_chain_deletion(property_deletion)?;
+        self.pending_mut()?
+            .relationship_records
+            .extend(deleted.record_patches);
+        self.pending_mut()?
+            .relationship_group_records
+            .extend(deleted.group_patches);
+        self.pending_mut()?
+            .freed_relationship_group_records
+            .extend(deleted.freed_group_records);
+        for (group_id, direction, delta) in deleted.degree_deltas {
+            self.stage_relationship_group_degree_delta(group_id, direction, delta)?;
+        }
+        self.pending_mut()?
+            .freed_relationship_records
+            .insert(deleted.neo4j_id);
+        for key in count_keys {
+            let pending = self.pending_mut()?;
+            let delta = pending.relationship_count_deltas.entry(key).or_default();
+            *delta = delta.checked_sub(1).ok_or_else(|| {
+                Error::UnsupportedWriteQuery("relationship count delta overflow".to_owned())
+            })?;
+            if *delta == 0 {
+                pending.relationship_count_deltas.remove(&key);
+            }
+        }
+        debug_assert_eq!(deleted.start, relationship.start);
+        debug_assert_eq!(deleted.end, relationship.end);
+        debug_assert_eq!(deleted.type_id, type_id);
+        Ok(())
     }
 
-    fn delete_node(&mut self, _id: NodeId) -> Result<()> {
-        Err(Self::unsupported("DELETE node"))
+    fn delete_node(&mut self, id: NodeId) -> Result<()> {
+        self.pending_mut()?;
+        let neo4j_id = self.storage.node_neo4j_id(id)?;
+        let first_property = self
+            .storage
+            .nodes
+            .records
+            .get(id)
+            .and_then(|node| node.next_property);
+        if neo4j_id >= self.node_id_header.high_id {
+            return Err(Error::UnsupportedWriteQuery(
+                "deleting a node created in the same statement is not supported".to_owned(),
+            ));
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.reused_node_records.contains(&neo4j_id))
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "deleting a node created from a reused ID in the same statement is not supported"
+                    .to_owned(),
+            ));
+        }
+        let mut bytes = if let Some(bytes) = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.node_records.get(&neo4j_id))
+        {
+            *bytes
+        } else {
+            super::node::read_record(
+                self.storage.database_directory(),
+                self.storage.format(),
+                neo4j_id,
+            )?
+        };
+        let dynamic_label_records = if super::node::label_field(&bytes) & DYNAMIC_LABEL_FLAG != 0 {
+            let first_id = super::node::label_field(&bytes) & MAX_DYNAMIC_LABEL_REFERENCE;
+            let records = super::dynamic::prepare_chain_deletion(
+                &self.storage.database_directory().join(NODE_LABEL_STORE),
+                self.storage.format(),
+                "dynamic node label",
+                first_id,
+                &format!("node {neo4j_id} dynamic label deletion"),
+            )?;
+            let ids = records
+                .iter()
+                .map(|(record_id, _)| *record_id)
+                .collect::<Vec<_>>();
+            if ids
+                .iter()
+                .any(|record_id| *record_id >= self.node_label_id_header.high_id)
+            {
+                return Err(Error::UnsupportedWriteQuery(
+                    "deleting a node with a dynamic label chain allocated in the same statement is not supported"
+                        .to_owned(),
+                ));
+            }
+            Some(records)
+        } else {
+            None
+        };
+        let property_deletion = self.prepare_property_chain_deletion(
+            first_property,
+            &format!("node {neo4j_id} property deletion"),
+        )?;
+        let deleted = self.storage.delete_isolated_node(id)?;
+        bytes[0] &= !1;
+        self.collect_property_chain_deletion(property_deletion)?;
+        let pending = self.pending_mut()?;
+        pending.node_records.insert(deleted.neo4j_id, bytes);
+        pending.freed_node_records.insert(deleted.neo4j_id);
+        if let Some(records) = dynamic_label_records {
+            for (record_id, bytes) in records {
+                pending.node_label_records.insert(record_id, bytes);
+                pending.freed_node_label_records.insert(record_id);
+            }
+        }
+        for label_id in deleted.label_ids {
+            let delta = pending.node_label_count_deltas.entry(label_id).or_default();
+            *delta = delta.checked_sub(1).ok_or_else(|| {
+                Error::UnsupportedWriteQuery("node label count delta overflow".to_owned())
+            })?;
+            if *delta == 0 {
+                pending.node_label_count_deltas.remove(&label_id);
+            }
+        }
+        Ok(())
     }
 
-    fn detach_delete_node(&mut self, _id: NodeId) -> Result<()> {
-        Err(Self::unsupported("DETACH DELETE"))
+    fn detach_delete_node(&mut self, id: NodeId) -> Result<()> {
+        self.pending_mut()?;
+        self.storage
+            .node(id)
+            .ok_or_else(|| Error::Execution(format!("node id {id} does not exist")))?;
+        let relationship_ids = self
+            .storage
+            .outgoing_relationships(id)
+            .iter()
+            .chain(self.storage.incoming_relationships(id))
+            .copied()
+            .collect::<BTreeSet<_>>();
+        for relationship_id in relationship_ids {
+            self.delete_relationship(relationship_id)?;
+        }
+        self.delete_node(id)
     }
 }
 
@@ -1612,6 +3612,34 @@ mod tests {
         copy_directory(&source_transactions, &transactions);
 
         let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+        writable.begin_statement().unwrap();
+        writable
+            .ensure_relationship_type_token("ROLLED_BACK_TYPE")
+            .unwrap();
+        writable.rollback_statement().unwrap();
+        assert!(!writable.storage.has_relationship_type("ROLLED_BACK_TYPE"));
+
+        let new_relationship_type = format!("FRESH_{}", "TYPE".repeat(20));
+        writable.begin_statement().unwrap();
+        writable
+            .ensure_relationship_type_token(&new_relationship_type)
+            .unwrap();
+        writable
+            .ensure_relationship_type_token(&new_relationship_type)
+            .unwrap();
+        assert_eq!(
+            writable
+                .pending
+                .as_ref()
+                .unwrap()
+                .allocated_relationship_type_tokens,
+            1
+        );
+        writable.commit_statement().unwrap();
+        assert!(writable
+            .storage
+            .has_relationship_type(&new_relationship_type));
+
         let alice_id = writable
             .storage
             .query_nodes
@@ -1624,6 +3652,41 @@ mod tests {
             .iter()
             .position(|relationship| relationship.properties.contains_key("since"))
             .unwrap();
+        let target_ids = writable
+            .storage
+            .query_nodes
+            .iter()
+            .filter(|node| node.labels.iter().any(|label| label == "Target"))
+            .take(2)
+            .map(|node| node.id)
+            .collect::<Vec<_>>();
+        assert_eq!(target_ids.len(), 2);
+        writable.begin_statement().unwrap();
+        let created_relationship = writable
+            .create_relationship(
+                target_ids[0],
+                target_ids[1],
+                new_relationship_type.clone(),
+                Properties::from([("since".to_owned(), Value::Integer(2026))]),
+            )
+            .unwrap();
+        let created_loop = writable
+            .create_relationship(
+                target_ids[1],
+                target_ids[1],
+                new_relationship_type.clone(),
+                Properties::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            writable.relationship(created_relationship).unwrap().start,
+            target_ids[0]
+        );
+        assert_eq!(
+            writable.relationship(created_loop).unwrap().end,
+            target_ids[1]
+        );
+        writable.commit_statement().unwrap();
         writable.begin_statement().unwrap();
         writable
             .set_node_property(alice_id, "age".into(), Value::Integer(43))
@@ -1669,6 +3732,18 @@ mod tests {
         drop(writable);
 
         let reopened = Neo4jStorage::open(&database).unwrap();
+        assert!(reopened.has_relationship_type(&new_relationship_type));
+        assert_eq!(
+            reopened
+                .query_relationships
+                .iter()
+                .filter(|relationship| relationship.r#type == new_relationship_type)
+                .count(),
+            2
+        );
+        assert!(reopened.query_relationships.iter().any(|relationship| {
+            relationship.r#type == new_relationship_type && relationship.start == relationship.end
+        }));
         let alice = reopened
             .query_nodes
             .iter()

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use cypher_rs::{
     BinOp as CypherBinOp, Clause, CreateClause as CypherCreateClause,
-    DeleteClause as CypherDeleteClause, Direction as CypherDirection, Expr, Literal,
-    MatchClause as CypherMatchClause, MergeAction as CypherMergeAction,
+    DeleteClause as CypherDeleteClause, Direction as CypherDirection, Expr, FunctionArguments,
+    Literal, MatchClause as CypherMatchClause, MergeAction as CypherMergeAction,
     MergeActionKind as CypherMergeActionKind, MergeClause as CypherMergeClause,
     NodePattern as CypherNodePattern, Pattern as CypherPattern, RelPattern as CypherRelPattern,
     ReturnClause, SetClause as CypherSetClause, SetItem as CypherSetItem, UnOp as CypherUnOp,
@@ -288,7 +288,12 @@ fn parse_remove_statement(input: &str) -> Result<RemoveStatement> {
     let remove_index = find_top_level_keyword(input, "REMOVE")
         .ok_or_else(|| Error::Parse("REMOVE clause is missing".to_string()))?;
     let prefix = input[..remove_index].trim();
-    let item_text = input[remove_index + "REMOVE".len()..].trim();
+    let remove_tail = input[remove_index + "REMOVE".len()..].trim();
+    let return_index = find_top_level_keyword(remove_tail, "RETURN");
+    let (item_text, return_text) = match return_index {
+        Some(index) => (remove_tail[..index].trim(), Some(&remove_tail[index..])),
+        None => (remove_tail, None),
+    };
     if prefix.is_empty() {
         return Err(Error::UnsupportedWriteQuery(
             "REMOVE without MATCH".to_string(),
@@ -309,7 +314,19 @@ fn parse_remove_statement(input: &str) -> Result<RemoveStatement> {
         .into_iter()
         .map(convert_remove_item)
         .collect::<Result<Vec<_>>>()?;
-    Ok(RemoveStatement { matches, items })
+    let returns = match return_text {
+        Some(return_text) => {
+            let query =
+                cypher_rs::parse(return_text).map_err(|error| Error::Parse(error.to_string()))?;
+            convert_write_return(query.clauses)?
+        }
+        None => ReturnProjection::Items(Vec::new()),
+    };
+    Ok(RemoveStatement {
+        matches,
+        items,
+        returns,
+    })
 }
 
 fn convert_remove_item(item: &str) -> Result<RemoveItem> {
@@ -827,6 +844,18 @@ fn convert_projection(clause: ReturnClause) -> Result<ReturnProjection> {
 fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<ReturnItem> {
     let expression = match expression {
         Expr::Variable(variable) => ReturnExpression::Variable(variable),
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } if name.eq_ignore_ascii_case("elementId") => {
+            let [Expr::Variable(variable)] = arguments.as_slice() else {
+                return Err(Error::Validation(
+                    "elementId() requires one node or relationship variable".to_owned(),
+                ));
+            };
+            ReturnExpression::ElementId(variable.clone())
+        }
         Expr::Property { base, key } => match *base {
             Expr::Variable(variable) => ReturnExpression::Property { variable, key },
             base => ReturnExpression::Scalar(convert_expression(Expr::Property {
@@ -854,6 +883,21 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             .map(Expression::Map),
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } if name.eq_ignore_ascii_case("elementId") => {
+            let [Expr::Variable(variable)] = arguments.as_slice() else {
+                return Err(Error::Validation(
+                    "elementId() requires one node or relationship variable".to_owned(),
+                ));
+            };
+            Ok(Expression::Operand(Operand::Property {
+                variable: variable.clone(),
+                key: "__littlegraph_element_id".to_owned(),
+            }))
+        }
         Expr::Property { base, key } => match *base {
             Expr::Variable(variable) => {
                 Ok(Expression::Operand(Operand::Property { variable, key }))
@@ -1030,8 +1074,10 @@ fn empty_match_clause() -> MatchClause {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_query;
-    use crate::cypher::ast::{Expression, Operand, Predicate, ReturnExpression, ReturnProjection};
+    use super::{parse_query, parse_statement};
+    use crate::cypher::ast::{
+        Expression, Operand, Predicate, ReturnExpression, ReturnProjection, Statement,
+    };
 
     fn return_items(query: &crate::cypher::ast::Query) -> &[crate::cypher::ast::ReturnItem] {
         match &query.returns {
@@ -1084,5 +1130,17 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_remove_with_return_projection() {
+        let Statement::Remove(remove) =
+            parse_statement("MATCH (n:User) REMOVE n.active RETURN n.active")
+                .expect("parse REMOVE RETURN")
+        else {
+            panic!("expected REMOVE statement");
+        };
+        assert_eq!(remove.items.len(), 1);
+        assert!(matches!(remove.returns, ReturnProjection::Items(ref items) if items.len() == 1));
     }
 }

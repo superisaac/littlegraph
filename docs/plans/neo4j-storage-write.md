@@ -30,23 +30,23 @@ Rust 写入能力。
   写入，不能静默留下不一致数据。
 - 每个功能阶段都必须通过真实 Neo4j 重启读取和 consistency checker 验证。
 
-### 2.1 实现进度（2026-07-27）
+### 2.1 实现进度（2026-07-28）
 
 当前实现已经越过第一轮建议范围，完成了从 Cypher 写语句、storage backend、record codec、
 ID 分配、counts 更新到 journal 提交的主要纵向链路。阶段状态如下：
 
 | 阶段 | 状态 | 当前结果 |
 | --- | --- | --- |
-| 阶段 0 | 部分完成 | 已有真实 fixture 的 littlegraph 写入/重开测试，但当前 fixture 含旧 schema record，writable open 会按设计拒绝；尚未完成 vendored Neo4j 重开和 consistency checker 验收。 |
+| 阶段 0 | 部分完成 | fresh Neo4j 2026.06 aligned fixture 已通过 littlegraph 写入/重开、Neo4j 重启查询和完整 consistency checker；standard fixture 仍含 active schema record，按安全边界拒绝 writable open。 |
 | 阶段 1 | 已完成 | 已引入 `StorageBackend`、`StorageInterface`、`WritableStorage` 和显式 `Graph::open_neo4j_writable`；只读入口保持拒绝写入。 |
-| 阶段 2 | 部分完成 | 已实现 standard/aligned page 定位与写入，以及 node、relationship、property、dynamic 和 token codec；relationship group writer 尚未实现。 |
+| 阶段 2 | 基本完成 | 已实现 standard/aligned page 定位与写入，以及 node、relationship、relationship-group、property、dynamic 和 token codec；loader 已保留 sparse relationship chain 的 prev/next、degree/first-chain 和 dense flags，并加载、校验 relationship-group catalog；group writer、group high-ID/free-ID 提交已接入。 |
 | 阶段 3 | 基本完成 | 已实现独占 `database_lock`、shutdown checkpoint/log-tail 校验、before-image journal、append/overwrite 原子提交、commit marker 和幂等恢复；尚未覆盖计划中每一个 I/O 故障注入点。 |
 | 阶段 4 | 已实现，待外部验收 | 已支持节点和关系的固定大小属性更新，并保持语句内查询视图同步。 |
-| 阶段 5 | 部分完成 | 已实现 append-only `.id` high ID 更新、property-key token 创建、property record 分配/重排，以及 string/array dynamic chain 新建、原位重写和扩展；chain 缩短、释放和 ID 复用仍拒绝。 |
-| 阶段 6 | 部分完成 | 已支持节点 `CREATE`、label token/name 创建、inline/dynamic labels、label 添加/删除和 total/per-label counts COW 更新；节点删除、ID 空洞回收和需要 dynamic chain 缩短的 label 修改仍未实现。 |
-| 阶段 7 | 已开始 | relationship record encoder 已覆盖 endpoint、type、property、四个 sparse chain reference、degree/first-chain 和 dense flags；relationship 创建、链维护、counts、删除及 type token 创建尚未接通。 |
-| 阶段 8 | 未开始 | dense relationship group 写入和 external degree store 尚未实现。 |
-| 阶段 9 | 部分完成 | node-only `MERGE`、`ON CREATE SET` 和 `ON MATCH SET` 已复用 writable node/property/label 路径；relationship `MERGE` 和 Neo4j backend 的完整参数化写语句覆盖尚未完成。 |
+| 阶段 5 | 部分完成 | 已实现 append-only `.id` high ID 更新、三类 token 创建与 free-ID 复用、property record 分配/重排，以及 string/array dynamic chain 新建、原位重写、扩展、缩短、跨类型替换回收和释放；property 与 dynamic record 空洞已复用。 |
+| 阶段 6 | 部分完成 | 已支持节点 `CREATE`、label token/name 创建、inline/dynamic labels、label 添加/删除和 total/per-label counts 的 journaled in-place 更新；支持 dynamic label chain 缩短、dynamic-to-inline 转换和清空标签，以及无关系节点的 `DELETE`（含各类动态记录回收）。 |
+| 阶段 7 | 已完成 | 已支持 sparse relationship 创建、普通方向、自环、多重关系、新 type token、初始属性、两端 chain/degree 和 relationship counts；支持 property/dynamic chain 回收、head/middle/tail、自环、批量 `DELETE` 及 `DETACH DELETE`，并通过 littlegraph 重开和 Neo4j 完整 consistency checker。dense 节点由阶段 8 单独处理。 |
+| 阶段 8 | 部分完成 | 已支持 dense 节点已有/新 relationship group 的有序插入、out/in/loop 链创建及 head/middle/tail 删除、空 group 回收和 group free-ID 复用；已支持 external degree store、threshold 切换及 degree delta journal。schema/index 仍不维护，复杂 group 并发语义尚未覆盖。 |
+| 阶段 9 | 部分完成 | node 与 sparse relationship `MERGE`、`ON CREATE SET` 和 `ON MATCH SET` 已复用 writable create/property 路径，并通过 Neo4j 重启查询；Neo4j backend 的完整参数化写语句覆盖尚未完成。 |
 | 阶段 10 | 已开始 | 已有 journal 损坏/部分提交恢复、真实 store codec/counts/ID 测试；随机状态机、磁盘错误和 model-based testing 尚未实现。 |
 
 当前 writable 能力边界：
@@ -54,17 +54,39 @@ ID 分配、counts 更新到 journal 提交的主要纵向链路。阶段状态�
 - 支持正常关闭、无 active schema rule 的 `standard-1.1` 和 `aligned-1.1` 数据库；
 - 支持受限的节点/关系属性 `SET`、map merge/replace 和 `REMOVE`；
 - 支持创建 property-key token、label token 及其 append-only UTF-8 dynamic name chain；
+- 支持在 sparse 节点上创建 relationship，包括新 relationship-type token、普通方向、自环、
+  多重关系和初始 inline/dynamic 属性；
 - 支持创建节点，包括 inline labels、append-only dynamic labels 和初始 inline/dynamic 属性；
-- 支持已有或新 label 的添加/删除、inline 到 dynamic 转换、dynamic chain 原位重写和扩展；
+- 支持已有或新 label 的添加/删除、inline 到 dynamic 转换、dynamic chain 原位重写、扩展、缩短及 dynamic-to-inline 转换；dynamic label 新建、inline-to-dynamic 和已有 chain 扩容均可复用 free records；
+- 支持 dynamic string/array 属性的原位重写、缩短、跨类型替换、dynamic-to-inline 替换及 dynamic record 回收；
 - 支持 node-only `MERGE` 及其 `ON CREATE SET`/`ON MATCH SET`；
-- 支持 counts 单叶 GB+Tree 的 checkpoint-style COW value 更新和新 label count key 插入；
-- 不支持 relationship 创建/删除、节点删除、`DETACH DELETE`、relationship type token、dense
-  relationship 写入、dynamic chain 缩短/释放、free-ID tree 更新和 schema/index 维护。
+- 支持 sparse relationship `MERGE` 及其 `ON CREATE SET`/`ON MATCH SET`；
+- 支持受限 dense relationship 创建和删除：已有或新 relationship group、普通方向、自环、group 链维护、external degree threshold、空 group 回收及 group ID 复用；非 head 删除、另一端 sparse chain 和 dense consistency checker 已验收；
+- 支持 sparse relationship 删除，包括 property/dynamic chain 回收、head/middle/tail、自环、
+  同语句批量删除、chain/degree/counts 更新和 relationship ID free-bit 更新；
+- 支持无关系节点的 `DELETE`（包括 property、dynamic string/array 和 dynamic label chain 回收），
+  以及 sparse 节点的 `DETACH DELETE`；
+- 支持 Indexed ID Generator 单叶 range tree 的 journaled in-place deleted/free bit 和
+  `num_unused_ids` 更新；已实现领取 free ID、清除 range bits 和递减 unused count 的写入原语，
+  node、sparse relationship、property、dynamic string、dynamic array、dynamic node-label 和三类 token allocator 已接入；
+  token free-ID 的真实稀疏 fixture 覆盖仍待补充；
+- 支持 counts 单叶 GB+Tree 的 journaled in-place value 更新，以及新 node/relationship count key
+  插入；不再追加不维护 free-list 的泄漏 root page；
+- 不支持 dense group 的并发事务语义、同一 statement 新扩展链的再次缩短、
+  多层 ID range tree 写入和 schema/index 维护。
 
-最新本地回归结果为 109 个 library tests 通过、7 个 ignored，CLI 2 个、API 19 个和
-openCypher compatibility 测试通过，`cargo clippy --all-targets -- -D warnings` 与
-`git diff --check` 通过。ignored 测试需要重新生成无 active schema record 的真实 Neo4j
-fixture；在完成 Neo4j 重启读取和 consistency checker 前，上述“已实现”不等于完成跨实现验收。
+最新常规本地回归结果为 124 个 library tests 通过、7 个 ignored，CLI 2 个、API 19 个和
+openCypher compatibility 测试通过。2026-07-28 使用 Neo4j 2026.06.0 重新生成无 active
+schema record 的 aligned fixture 后，真实 store library tests 和 sparse relationship public API
+interop test 通过；relationship head/middle/tail、自环、批量删除、带 inline/dynamic 属性和
+dynamic labels 的 node DELETE 及 `DETACH DELETE` 通过 littlegraph 重开，并通过 Neo4j 完整
+consistency checker；dynamic string/array 属性替换为 inline 值、旧 dynamic record 回收和
+SET/REMOVE 关系变量的数字 external-ID 类型消歧也已通过真实 fixture 重开及完整 checker；node
+CREATE 和 inline-to-dynamic label 更新的 dynamic node-label free-ID 复用也已通过真实 fixture
+重开及完整 checker；创建写后数据库
+由 Neo4j 重启查询到普通关系、自环以及 `MERGE` 创建并再次命中的 relationship；
+`cargo clippy --all-targets -- -D warnings` 与 `git diff --check` 通过。在完成 Neo4j 重启读取和
+consistency checker 前，上述“已实现”仍不等于完成跨实现验收。
 
 ## 3. 初始架构约束
 
@@ -303,9 +325,8 @@ Neo4j 正确读取且通过 consistency checker。
 - 完整读取和保存 relationship group records。
 - 写入 outgoing、incoming 和 loop group heads。
 - 维护 group chain 和 degree 信息。
-- 支持稀疏节点达到阈值后的 dense 转换。
-- 支持在已有 dense 节点上创建和删除关系。
-- 支持 external degree store，或在检测到该布局时明确拒绝，直到实现完成。
+- 支持已有 dense 节点上创建和删除关系，包括新 type group、三方向、链内删除、空 group 回收和 ID 复用；稀疏节点达到阈值时会拒绝继续创建并回滚，自动 dense 转换仍待实现。
+- 支持 external degree store 和 threshold 切换；复杂并发事务语义仍不在首期范围。
 
 验收标准：dense fixture 上的新增、删除、自环、多类型关系和阈值转换均通过 Neo4j 查询与
 consistency checker。

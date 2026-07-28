@@ -696,6 +696,8 @@ fn match_pattern(
         return match_shortest_path_pattern(storage, params, input_row, pattern, mode);
     }
 
+    let (pattern, internal_variables) = bind_anonymous_pattern_nodes(pattern);
+
     let mut rows = Vec::new();
     for node_id in start_node_ids_for_row(storage, input_row, &pattern.start)? {
         let node = storage_node(storage, node_id)?;
@@ -751,12 +753,17 @@ fn match_pattern(
         rows = rows
             .into_iter()
             .map(|mut row| {
-                bind_path(storage, &mut row, pattern)?;
+                bind_path(storage, &mut row, &pattern)?;
                 Ok(row)
             })
             .collect::<Result<Vec<_>>>()?;
     }
 
+    for row in &mut rows {
+        for variable in &internal_variables {
+            row.remove(variable);
+        }
+    }
     Ok(rows)
 }
 
@@ -876,6 +883,30 @@ fn match_shortest_path_pattern(
     }
 
     Ok(output_rows)
+}
+
+fn bind_anonymous_pattern_nodes(pattern: &Pattern) -> (Pattern, Vec<String>) {
+    let mut pattern = pattern.clone();
+    let mut internal_variables = Vec::new();
+    let mut left_variable = pattern.start.variable.clone();
+    if left_variable.is_none() {
+        let variable = "__littlegraph_match_node_0".to_owned();
+        pattern.start.variable = Some(variable.clone());
+        left_variable = Some(variable.clone());
+        internal_variables.push(variable);
+    }
+    for (index, chain) in pattern.chains.iter_mut().enumerate() {
+        chain.left_variable = left_variable.clone();
+        if chain.node.variable.is_none() {
+            let variable = format!("__littlegraph_match_node_{}", index + 1);
+            chain.node.variable = Some(variable.clone());
+            internal_variables.push(variable.clone());
+            left_variable = Some(variable);
+        } else {
+            left_variable = chain.node.variable.clone();
+        }
+    }
+    (pattern, internal_variables)
 }
 
 fn match_multi_segment_shortest_path_pattern(
@@ -3679,6 +3710,12 @@ fn property_value(
     variable: &str,
     key: &str,
 ) -> Result<Value> {
+    if key == "__littlegraph_element_id" {
+        return row
+            .get(variable)
+            .ok_or_else(|| Error::Validation(format!("variable `{variable}` is not bound")))
+            .and_then(|binding| element_id_value(storage, binding));
+    }
     match row.get(variable) {
         Some(Binding::Null) => Ok(Value::Null),
         Some(Binding::Node(node_id)) => Ok(storage_node(storage, *node_id)?

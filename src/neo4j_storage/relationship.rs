@@ -42,6 +42,14 @@ pub(super) struct RelationshipRecord {
     pub(super) end: u64,
     pub(super) type_id: u32,
     pub(super) next_property: Option<u64>,
+    pub(super) first_previous: Option<u64>,
+    pub(super) first_next: Option<u64>,
+    pub(super) second_previous: Option<u64>,
+    pub(super) second_next: Option<u64>,
+    pub(super) first_in_start_chain: bool,
+    pub(super) first_in_end_chain: bool,
+    pub(super) start_node_dense: bool,
+    pub(super) end_node_dense: bool,
     pub(super) properties: Properties,
 }
 
@@ -50,7 +58,7 @@ pub(super) fn load(
     format: Neo4jStoreFormat,
     relationship_types: &BTreeMap<u32, String>,
     nodes: &BTreeSet<u64>,
-    node_relationship_heads: impl IntoIterator<Item = (u64, Option<u64>)>,
+    node_relationship_heads: impl IntoIterator<Item = (u64, Option<u64>, bool)>,
 ) -> Result<RelationshipCatalog> {
     let path = database_directory.join("neostore.relationshipstore.db");
     let layout = PageLayout::new(&path, format, RELATIONSHIP_RECORD_SIZE)?;
@@ -65,7 +73,10 @@ pub(super) fn load(
             in_use.insert(id);
         }
     }
-    for (node_id, head) in node_relationship_heads {
+    for (node_id, head, dense) in node_relationship_heads {
+        if dense {
+            continue;
+        }
         if let Some(target) = head {
             if target >= record_count || !in_use.contains(&target) {
                 return Err(invalid(
@@ -120,6 +131,14 @@ pub(super) fn load(
             end: decoded.end,
             type_id: decoded.type_id,
             next_property: decoded.next_property,
+            first_previous: decoded.first_previous,
+            first_next: decoded.first_next,
+            second_previous: decoded.second_previous,
+            second_next: decoded.second_next,
+            first_in_start_chain: decoded.first_in_start_chain,
+            first_in_end_chain: decoded.first_in_end_chain,
+            start_node_dense: decoded.start_node_dense,
+            end_node_dense: decoded.end_node_dense,
             properties: Properties::new(),
         });
         outgoing.entry(decoded.start).or_default().push(id);
@@ -246,6 +265,25 @@ pub(super) fn encode_record(
         | (u8::from(fields.start_node_dense) << 2)
         | (u8::from(fields.end_node_dense) << 3);
     Ok(bytes)
+}
+
+pub(super) fn encode_catalog_record(
+    record: &RelationshipRecord,
+) -> std::result::Result<[u8; RELATIONSHIP_RECORD_SIZE], String> {
+    encode_record(&RelationshipRecordFields {
+        start: record.start,
+        end: record.end,
+        type_id: record.type_id,
+        next_property: record.next_property,
+        first_previous: record.first_previous,
+        first_next: record.first_next,
+        second_previous: record.second_previous,
+        second_next: record.second_next,
+        first_in_start_chain: record.first_in_start_chain,
+        first_in_end_chain: record.first_in_end_chain,
+        start_node_dense: record.start_node_dense,
+        end_node_dense: record.end_node_dense,
+    })
 }
 
 fn encode_reference(

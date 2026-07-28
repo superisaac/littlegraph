@@ -222,7 +222,12 @@ impl Graph {
         let mut created_relationships = Vec::new();
 
         for row in endpoint_result.rows {
-            let ids = entity_ids_from_row(self.read_storage(), &endpoint_result.columns, &row)?;
+            let ids = entity_ids_from_row(
+                self.read_storage(),
+                &endpoint_result.columns,
+                &row,
+                &BTreeSet::new(),
+            )?;
             let mut created_row = CreatedRelationshipRow::default();
             let mut path_nodes = Vec::new();
             let mut path_relationships = Vec::new();
@@ -300,6 +305,7 @@ impl Graph {
     }
 
     fn execute_set(&mut self, set: SetStatement, params: &Params) -> Result<QueryResult> {
+        let relationship_variables = matched_relationship_variables(&set.matches);
         let target_variables = set
             .items
             .iter()
@@ -322,8 +328,11 @@ impl Graph {
             for (index, variable) in target_result.columns.iter().enumerate() {
                 match row.values.get(index) {
                     Some(Value::String(external_id)) => {
-                        let entity_id =
-                            entity_id_from_external_id(self.read_storage(), external_id)?;
+                        let entity_id = entity_id_from_external_id(
+                            self.read_storage(),
+                            external_id,
+                            relationship_variables.contains(variable),
+                        )?;
                         ids.insert(variable.clone(), entity_id);
                     }
                     Some(Value::Null) => {}
@@ -368,6 +377,7 @@ impl Graph {
         foreach: ForeachStatement,
         params: &Params,
     ) -> Result<QueryResult> {
+        let relationship_variables = matched_relationship_variables(&foreach.matches);
         let mut target_variables = BTreeSet::<String>::new();
         for item in &foreach.items {
             target_variables.insert(set_item_variable(item));
@@ -393,7 +403,12 @@ impl Graph {
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
-            let ids = entity_ids_from_row(self.read_storage(), &target_result.columns, row)?;
+            let ids = entity_ids_from_row(
+                self.read_storage(),
+                &target_result.columns,
+                row,
+                &relationship_variables,
+            )?;
             matched_rows.push(ids);
         }
 
@@ -438,6 +453,7 @@ impl Graph {
     }
 
     fn execute_delete(&mut self, delete: DeleteStatement, params: &Params) -> Result<QueryResult> {
+        let relationship_variables = matched_relationship_variables(&delete.matches);
         let target_items = delete
             .variables
             .iter()
@@ -455,17 +471,30 @@ impl Graph {
         let mut node_ids = BTreeSet::new();
 
         for row in &target_result.rows {
-            for value in &row.values {
+            for (variable, value) in delete.variables.iter().zip(&row.values) {
                 let Value::String(external_id) = value else {
                     continue;
                 };
-                match entity_id_from_external_id(self.read_storage(), external_id)? {
-                    EntityId::Relationship(relationship_id) => {
-                        relationship_ids.insert(relationship_id);
-                    }
-                    EntityId::Node(node_id) => {
-                        node_ids.insert(node_id);
-                    }
+                if relationship_variables.contains(variable) {
+                    let relationship_id = self
+                        .read_storage()
+                        .relationship_by_external_id(external_id)
+                        .ok_or_else(|| {
+                            Error::Validation(format!(
+                                "DELETE relationship `{variable}` is no longer available"
+                            ))
+                        })?;
+                    relationship_ids.insert(relationship_id);
+                } else {
+                    let node_id = self
+                        .read_storage()
+                        .node_by_external_id(external_id)
+                        .ok_or_else(|| {
+                            Error::Validation(format!(
+                                "DELETE node `{variable}` is no longer available"
+                            ))
+                        })?;
+                    node_ids.insert(node_id);
                 }
             }
         }
@@ -488,6 +517,7 @@ impl Graph {
     }
 
     fn execute_remove(&mut self, remove: RemoveStatement, params: &Params) -> Result<QueryResult> {
+        let relationship_variables = matched_relationship_variables(&remove.matches);
         let target_variables = remove
             .items
             .iter()
@@ -512,8 +542,11 @@ impl Graph {
             for (index, variable) in target_result.columns.iter().enumerate() {
                 match row.values.get(index) {
                     Some(Value::String(external_id)) => {
-                        let entity_id =
-                            entity_id_from_external_id(self.read_storage(), external_id)?;
+                        let entity_id = entity_id_from_external_id(
+                            self.read_storage(),
+                            external_id,
+                            relationship_variables.contains(variable),
+                        )?;
                         ids.insert(variable.clone(), entity_id);
                     }
                     Some(Value::Null) => {}
@@ -537,10 +570,20 @@ impl Graph {
             }
         }
 
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-        })
+        let returns = set_returns(&remove.returns, &target_variables)?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let rows = matched_rows
+            .iter()
+            .map(|ids| {
+                returns
+                    .iter()
+                    .map(|item| project_set_item(self.read_storage(), ids, item, params))
+                    .collect::<Result<Vec<_>>>()
+                    .map(|values| Record { values })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(QueryResult { columns, rows })
     }
 
     fn execute_merge(&mut self, merge: MergeStatement, params: &Params) -> Result<QueryResult> {
@@ -634,7 +677,12 @@ impl Graph {
         let mut relationship_ids = Vec::new();
 
         for row in endpoint_result.rows {
-            let ids = entity_ids_from_row(self.read_storage(), &endpoint_result.columns, &row)?;
+            let ids = entity_ids_from_row(
+                self.read_storage(),
+                &endpoint_result.columns,
+                &row,
+                &BTreeSet::new(),
+            )?;
             let start = node_id_from_entities(&ids, &start_variable, "start")?;
             let end = node_id_from_entities(&ids, &end_variable, "end")?;
             let direction = merge_pattern.relationship.direction;
@@ -1609,6 +1657,15 @@ fn remove_item_variable(item: &RemoveItem) -> String {
     }
 }
 
+fn matched_relationship_variables(matches: &[MatchClause]) -> BTreeSet<String> {
+    matches
+        .iter()
+        .flat_map(|clause| &clause.patterns)
+        .flat_map(|pattern| &pattern.chains)
+        .filter_map(|chain| chain.relationship.variable.clone())
+        .collect()
+}
+
 fn apply_set_item(
     storage: &mut dyn WritableStorage,
     ids: &BTreeMap<String, EntityId>,
@@ -1890,12 +1947,14 @@ fn relationship_properties_with_entities(
 fn entity_id_from_external_id(
     storage: &dyn StorageInterface,
     external_id: &str,
+    relationship: bool,
 ) -> Result<EntityId> {
-    if let Some(node_id) = storage.node_by_external_id(external_id) {
+    if relationship {
+        if let Some(relationship_id) = storage.relationship_by_external_id(external_id) {
+            return Ok(EntityId::Relationship(relationship_id));
+        }
+    } else if let Some(node_id) = storage.node_by_external_id(external_id) {
         return Ok(EntityId::Node(node_id));
-    }
-    if let Some(relationship_id) = storage.relationship_by_external_id(external_id) {
-        return Ok(EntityId::Relationship(relationship_id));
     }
     Err(Error::Validation(
         "SET target variable must bind a node or relationship".to_string(),
@@ -1971,6 +2030,7 @@ fn entity_ids_from_row(
     storage: &dyn StorageInterface,
     columns: &[String],
     row: &Record,
+    relationship_variables: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, EntityId>> {
     let mut ids = BTreeMap::new();
     for (index, variable) in columns.iter().enumerate() {
@@ -1978,7 +2038,11 @@ fn entity_ids_from_row(
             Some(Value::String(external_id)) => {
                 ids.insert(
                     variable.clone(),
-                    entity_id_from_external_id(storage, external_id)?,
+                    entity_id_from_external_id(
+                        storage,
+                        external_id,
+                        relationship_variables.contains(variable),
+                    )?,
                 );
             }
             Some(Value::Null) => {}

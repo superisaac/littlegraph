@@ -279,6 +279,44 @@ pub(super) fn set_next_property(bytes: &mut [u8; NODE_RECORD_SIZE], next_propert
     bytes[5..9].copy_from_slice(&(next_property as u32).to_be_bytes());
 }
 
+#[allow(dead_code)]
+pub(super) fn set_dense_relationship_head(
+    bytes: &mut [u8; NODE_RECORD_SIZE],
+    relationship_group_id: u64,
+) -> std::result::Result<(), String> {
+    let encoded = encode_reference(
+        Some(relationship_group_id),
+        MAX_RELATIONSHIP_REFERENCE,
+        "dense node relationship-group",
+    )?;
+    bytes[0] = (bytes[0] & 0xf1) | ((encoded >> 31) as u8 & 0x0e);
+    bytes[1..5].copy_from_slice(&(encoded as u32).to_be_bytes());
+    bytes[14] |= 1;
+    Ok(())
+}
+
+pub(super) fn read_with_next_relationship(
+    database_directory: &Path,
+    format: Neo4jStoreFormat,
+    record_id: u64,
+    next_relationship: u64,
+) -> Result<[u8; NODE_RECORD_SIZE]> {
+    let path = database_directory.join("neostore.nodestore.db");
+    let layout = PageLayout::new(&path, format, NODE_RECORD_SIZE)?;
+    let mut reader = RecordReader::open(&path, "node", layout)?;
+    let mut bytes: [u8; NODE_RECORD_SIZE] = reader
+        .read(record_id)?
+        .try_into()
+        .expect("record reader returns the configured size");
+    set_next_relationship(&mut bytes, next_relationship);
+    Ok(bytes)
+}
+
+pub(super) fn set_next_relationship(bytes: &mut [u8; NODE_RECORD_SIZE], next_relationship: u64) {
+    bytes[0] = (bytes[0] & 0xf1) | ((next_relationship >> 31) as u8 & 0x0e);
+    bytes[1..5].copy_from_slice(&(next_relationship as u32).to_be_bytes());
+}
+
 pub(super) fn label_field(bytes: &[u8; NODE_RECORD_SIZE]) -> u64 {
     read_u32(&bytes[9..13]) as u64 | (bytes[13] as u64) << 32
 }
@@ -593,6 +631,22 @@ mod tests {
     }
 
     #[test]
+    fn setting_dense_group_head_preserves_property_and_label_fields() {
+        let mut bytes = encode_record(Some(17), Some(23), false, 0x12_3456_789a).unwrap();
+        let property_and_labels = (bytes[0] & 0xf0, bytes[5..14].to_vec());
+        set_dense_relationship_head(&mut bytes, 0x05_1234_5678).unwrap();
+        let decoded = decode_record(&bytes);
+        assert!(decoded.dense);
+        assert_eq!(decoded.next_relationship, Some(0x05_1234_5678));
+        assert_eq!(decoded.next_property, Some(17));
+        assert_eq!(decoded.label_field, 0x12_3456_789a);
+        assert_eq!(
+            (bytes[0] & 0xf0, bytes[5..14].to_vec()),
+            property_and_labels
+        );
+    }
+
+    #[test]
     fn setting_property_head_preserves_other_node_fields() {
         let mut bytes = node_record(Some(0x07_1234_5678), None, true, inline_field(&[3, 9]));
         let before = bytes;
@@ -601,6 +655,19 @@ mod tests {
         assert_eq!(bytes[0] & 0x0f, before[0] & 0x0f);
         assert_eq!(&bytes[1..5], &before[1..5]);
         assert_eq!(&bytes[9..], &before[9..]);
+    }
+
+    #[test]
+    fn setting_relationship_head_preserves_other_node_fields() {
+        let mut bytes = node_record(None, Some(0x0d_89ab_cdef), true, inline_field(&[3, 9]));
+        let before = bytes;
+        set_next_relationship(&mut bytes, 0x07_1234_5678);
+        assert_eq!(
+            decode_record(&bytes).next_relationship,
+            Some(0x07_1234_5678)
+        );
+        assert_eq!(bytes[0] & 0xf1, before[0] & 0xf1);
+        assert_eq!(&bytes[5..], &before[5..]);
     }
 
     #[test]

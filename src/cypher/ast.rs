@@ -78,6 +78,7 @@ pub struct DeleteStatement {
 pub struct RemoveStatement {
     pub matches: Vec<MatchClause>,
     pub items: Vec<RemoveItem>,
+    pub returns: ReturnProjection,
 }
 
 #[derive(Clone, Debug, PartialEq)]
