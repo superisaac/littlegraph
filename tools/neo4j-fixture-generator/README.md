@@ -29,6 +29,16 @@ NEO4J_REAL_FIXTURE=/tmp/neo4j-aligned/data/databases/neo4j \
   cargo test --test neo4j_storage_interop -- --ignored
 ```
 
+An interoperability test can preserve its modified Neo4j home with
+`NEO4J_INTEROP_OUTPUT`. Verify the explicit-transaction result by reopening it
+through Neo4j:
+
+```bash
+mvn compile exec:java \
+  -Dexec.mainClass=VerifyTransactions \
+  -Dexec.args="/tmp/littlegraph-transaction-output"
+```
+
 The generator drops Neo4j's default token lookup indexes because writable
 littlegraph access deliberately rejects every active schema rule.
 

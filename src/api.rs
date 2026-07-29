@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 use std::path::Path;
+use std::rc::Rc;
 
 use regex::Regex;
 
@@ -15,7 +17,7 @@ use crate::cypher::ast::{
 use crate::cypher::executor::execute;
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
 use crate::neo4j_backend::Neo4jBackend;
 use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
@@ -59,6 +61,41 @@ pub struct Graph {
     backend: Neo4jBackend,
 }
 
+/// A graph transaction that is confined to the thread where it was created.
+///
+/// ```compile_fail
+/// use littlegraph::Transaction;
+///
+/// fn require_send<T: Send>() {}
+/// require_send::<Transaction<'static>>();
+/// ```
+///
+/// A live transaction exclusively borrows its graph, so query execution cannot
+/// bypass the transaction handle:
+///
+/// ```compile_fail
+/// use littlegraph::{Graph, Params};
+///
+/// fn bypass_transaction(graph: &mut Graph) {
+///     let transaction = graph.transaction().unwrap();
+///     graph.query("MATCH (n) RETURN n", Params::new()).unwrap();
+///     drop(transaction);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Transaction<'graph> {
+    graph: &'graph mut Graph,
+    state: TransactionHandleState,
+    not_send: PhantomData<Rc<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransactionHandleState {
+    Active,
+    Failed,
+    Completed,
+}
+
 impl Graph {
     /// Open a normally closed Neo4j record-store database as a read-only graph.
     pub fn open_neo4j(database_directory: impl AsRef<Path>) -> Result<Self> {
@@ -81,7 +118,36 @@ impl Graph {
 
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
         let statement = parse_statement(query)?;
-        self.execute_statement(statement, &params)
+        let is_write = is_write_statement(&statement);
+        if !is_write {
+            return self.execute_statement(statement, &params);
+        }
+
+        self.backend.begin_transaction()?;
+        match self.execute_statement(statement, &params) {
+            Ok(result) => {
+                self.backend.commit_transaction()?;
+                Ok(result)
+            }
+            Err(error) => {
+                self.backend.mark_transaction_failed();
+                self.backend.rollback_transaction()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Begin a transaction that can execute multiple queries atomically.
+    ///
+    /// Dropping the returned handle without committing rolls the transaction
+    /// back. Once a query fails, the transaction is rollback-only.
+    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        self.backend.begin_transaction()?;
+        Ok(Transaction {
+            graph: self,
+            state: TransactionHandleState::Active,
+            not_send: PhantomData,
+        })
     }
 
     fn execute_statement(&mut self, statement: Statement, params: &Params) -> Result<QueryResult> {
@@ -92,12 +158,7 @@ impl Graph {
                 "Neo4j storage is read-only".to_owned(),
             ));
         }
-        let is_write = !matches!(&statement, Statement::Single(_) | Statement::Union { .. });
-        if is_write {
-            self.write_storage()?.begin_statement()?;
-        }
-
-        let result = match statement {
+        match statement {
             Statement::Single(query) => {
                 let plan = plan(query)?;
                 execute(self.read_storage(), plan, params)
@@ -132,21 +193,6 @@ impl Graph {
 
                 Ok(result)
             }
-        };
-
-        if is_write {
-            match result {
-                Ok(result) => {
-                    self.write_storage()?.commit_statement()?;
-                    Ok(result)
-                }
-                Err(error) => {
-                    self.write_storage()?.rollback_statement()?;
-                    Err(error)
-                }
-            }
-        } else {
-            result
         }
     }
 
@@ -732,6 +778,54 @@ impl Graph {
 
         Ok(QueryResult { columns, rows })
     }
+}
+
+impl Transaction<'_> {
+    pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
+        match self.state {
+            TransactionHandleState::Active => {}
+            TransactionHandleState::Failed => {
+                return Err(Error::Transaction(TransactionErrorKind::RollbackOnly));
+            }
+            TransactionHandleState::Completed => unreachable!("completed transaction is consumed"),
+        }
+
+        let result = parse_statement(query)
+            .and_then(|statement| self.graph.execute_statement(statement, &params));
+        if result.is_err() {
+            self.state = TransactionHandleState::Failed;
+            self.graph.backend.mark_transaction_failed();
+        }
+        result
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        if self.state == TransactionHandleState::Failed {
+            return Err(Error::Transaction(TransactionErrorKind::RollbackOnly));
+        }
+        let result = self.graph.backend.commit_transaction();
+        self.state = TransactionHandleState::Completed;
+        result
+    }
+
+    pub fn rollback(mut self) -> Result<()> {
+        let result = self.graph.backend.rollback_transaction();
+        self.state = TransactionHandleState::Completed;
+        result
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if self.state != TransactionHandleState::Completed {
+            let _ = self.graph.backend.rollback_transaction();
+            self.state = TransactionHandleState::Completed;
+        }
+    }
+}
+
+fn is_write_statement(statement: &Statement) -> bool {
+    !matches!(statement, Statement::Single(_) | Statement::Union { .. })
 }
 
 fn create_properties(node: &NodePattern, params: &Params) -> Result<Properties> {

@@ -1,6 +1,26 @@
 use std::io;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransactionErrorKind {
+    AlreadyActive,
+    NotActive,
+    RollbackOnly,
+    StoragePoisoned,
+}
+
+impl std::fmt::Display for TransactionErrorKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AlreadyActive => "a transaction is already active",
+            Self::NotActive => "no transaction is active",
+            Self::RollbackOnly => "the transaction is rollback-only",
+            Self::StoragePoisoned => "the writable storage requires recovery before reuse",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Neo4jStoreError {
@@ -32,6 +52,15 @@ pub enum Neo4jStoreError {
     InvalidJournal { path: PathBuf, message: String },
     #[error("Neo4j database is not supported for writable access: {path}: {message}")]
     UnsupportedWritableStore { path: PathBuf, message: String },
+    #[error(
+        "Neo4j commit recovery failed for {path}: commit error: {commit_error}; recovery error: {recovery_error}"
+    )]
+    CommitRecovery {
+        path: PathBuf,
+        commit_error: Box<Error>,
+        #[source]
+        recovery_error: Box<Error>,
+    },
     #[error(
         "truncated Neo4j store file {path} at offset {offset}: expected {expected} bytes, found {actual}"
     )]
@@ -122,6 +151,8 @@ pub enum Error {
     Validation(String),
     #[error("query execution failed: {0}")]
     Execution(String),
+    #[error("transaction error: {0}")]
+    Transaction(TransactionErrorKind),
     #[error("console error: {0}")]
     Console(String),
     #[error(transparent)]

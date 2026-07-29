@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
-use crate::storage_interface::{StorageInterface, WritableStorage};
+use crate::storage_interface::{StorageInterface, TransactionalStorage, WritableStorage};
 
 #[derive(Debug)]
 pub(crate) enum Neo4jBackend {
@@ -27,5 +27,32 @@ impl Neo4jBackend {
 
     pub(crate) fn is_writable(&self) -> bool {
         matches!(self, Self::Writable(_))
+    }
+
+    pub(crate) fn begin_transaction(&mut self) -> Result<()> {
+        if let Self::Writable(storage) = self {
+            storage.begin_transaction()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_transaction(&mut self) -> Result<()> {
+        if let Self::Writable(storage) = self {
+            storage.commit_transaction()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_transaction(&mut self) -> Result<()> {
+        if let Self::Writable(storage) = self {
+            storage.rollback_transaction()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_transaction_failed(&mut self) {
+        if let Self::Writable(storage) = self {
+            storage.mark_transaction_failed();
+        }
     }
 }

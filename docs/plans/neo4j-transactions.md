@@ -1,5 +1,9 @@
 # Neo4j Storage 事务管理计划
 
+> 实现状态（2026-07-29）：首期阶段 1-5 已完成。公开 API、跨语句
+> read-your-writes、rollback-only/Drop rollback、journal v3、崩溃恢复故障注入和两种
+> record format 的 Neo4j 互操作验收均已落地。console/script 事务命令仍属于后续演进范围。
+
 ## 1. 背景
 
 littlegraph 当前只使用 Neo4j record storage，并以离线、独占 writer 的方式修改数据库。

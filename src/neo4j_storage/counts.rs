@@ -779,7 +779,7 @@ mod tests {
                     update.root_page,
                 )
                 .unwrap();
-            super::super::transaction::commit(&change_set).unwrap();
+            super::super::transaction::commit(change_set).unwrap();
             assert_eq!(locate_node_count(&path, -1).unwrap().count, expected);
         }
         assert_eq!(fs::metadata(path).unwrap().len(), (6 * PAGE_SIZE) as u64);
@@ -821,7 +821,7 @@ mod tests {
                 update.root_page,
             )
             .unwrap();
-        super::super::transaction::commit(&change_set).unwrap();
+        super::super::transaction::commit(change_set).unwrap();
         assert_eq!(locate_node_count(&path, -1).unwrap().count, 63);
         assert_eq!(locate_node_count(&path, 0).unwrap().count, 2);
     }

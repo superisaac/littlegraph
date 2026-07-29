@@ -25,6 +25,7 @@ pub(crate) use writable::Neo4jWritableStorage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
@@ -35,6 +36,7 @@ pub use layout::Neo4jStoreFormat;
 /// A validated Neo4j record-store directory.
 #[derive(Clone, Debug)]
 pub struct Neo4jStorage {
+    _lock: Option<Arc<transaction::DatabaseLock>>,
     database_directory: PathBuf,
     format: Neo4jStoreFormat,
     tokens: token::TokenCatalog,
@@ -224,9 +226,39 @@ impl Neo4jStorage {
     /// Open a Neo4j database directory without modifying any store file.
     ///
     /// Opening validates the required files and accepts only the `record`
-    /// engine using `standard-1.1` or `aligned-1.1`.
+    /// engine using `standard-1.1` or `aligned-1.1`. A pending littlegraph
+    /// journal must first be recovered by opening the database for writes.
     pub fn open(database_directory: impl AsRef<Path>) -> Result<Self> {
         let database_directory = database_directory.as_ref();
+        let lock_path = database_directory.join("database_lock");
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                layout::validate(database_directory)?;
+            }
+            Err(source) => {
+                return Err(crate::Neo4jStoreError::DatabaseLock {
+                    path: lock_path,
+                    source,
+                }
+                .into());
+            }
+        }
+        let lock = Arc::new(transaction::DatabaseLock::acquire_shared(
+            database_directory,
+        )?);
+        Self::open_with_lock(database_directory, Some(lock))
+    }
+
+    pub(super) fn open_unlocked(database_directory: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_lock(database_directory.as_ref(), None)
+    }
+
+    fn open_with_lock(
+        database_directory: &Path,
+        lock: Option<Arc<transaction::DatabaseLock>>,
+    ) -> Result<Self> {
+        transaction::ensure_no_pending_journal(database_directory)?;
         let format = layout::validate(database_directory)?;
         let tokens = token::load(database_directory, format)?;
         let mut nodes = node::load(database_directory, format, &tokens.labels)?;
@@ -281,6 +313,7 @@ impl Neo4jStorage {
         let (query_nodes, query_relationships, outgoing, incoming, label_index) =
             build_query_view(&nodes, &relationships, &tokens.relationship_types)?;
         Ok(Self {
+            _lock: lock,
             database_directory: database_directory.to_path_buf(),
             format,
             tokens,
@@ -1915,6 +1948,7 @@ impl StorageInterface for Neo4jStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_interface::{TransactionState, TransactionalStorage, WritableStorage};
     use crate::value::{Properties, Value};
     use std::fs;
 
@@ -2008,12 +2042,372 @@ mod tests {
 
         let mut writable = crate::Graph::open_neo4j_writable(&database).unwrap();
         writable
+            .query("MATCH (n) SET n.marker = 1", BTreeMap::new())
+            .unwrap();
+        assert!(!database.join(".littlegraph-write-journal").exists());
+        assert!(!database.join(".littlegraph-write-journal.tmp").exists());
+        writable
             .query("CREATE (n) RETURN n", BTreeMap::new())
             .unwrap();
+        assert!(matches!(
+            writable.query(
+                "MATCH (n) SET n.marker = 2, n.bad = $missing",
+                BTreeMap::new()
+            ),
+            Err(crate::Error::Validation(_))
+        ));
         let result = writable
-            .query("MATCH (n) RETURN n", BTreeMap::new())
+            .query("MATCH (n) RETURN n.marker", BTreeMap::new())
             .unwrap();
         assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Null]);
+    }
+
+    #[test]
+    fn read_only_open_rejects_a_pending_journal_until_writable_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let temporary_journal = database.join(".littlegraph-write-journal.tmp");
+        fs::write(&temporary_journal, b"partial journal").unwrap();
+
+        assert!(matches!(
+            crate::Graph::open_neo4j(&database),
+            Err(crate::Error::Neo4jStore(
+                crate::Neo4jStoreError::InvalidJournal { .. }
+            ))
+        ));
+        assert!(temporary_journal.exists());
+
+        drop(crate::Graph::open_neo4j_writable(&database).unwrap());
+        assert!(!temporary_journal.exists());
+        crate::Graph::open_neo4j(&database).unwrap();
+    }
+
+    #[test]
+    fn database_lock_allows_readers_or_one_writer_but_not_both() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+
+        let first_reader = Neo4jStorage::open(&database).unwrap();
+        let second_reader = crate::Graph::open_neo4j(&database).unwrap();
+        assert!(matches!(
+            crate::Graph::open_neo4j_writable(&database),
+            Err(crate::Error::Neo4jStore(
+                crate::Neo4jStoreError::DatabaseLocked { .. }
+            ))
+        ));
+        drop(first_reader);
+        drop(second_reader);
+
+        let writer = crate::Graph::open_neo4j_writable(&database).unwrap();
+        assert!(matches!(
+            Neo4jStorage::open(&database),
+            Err(crate::Error::Neo4jStore(
+                crate::Neo4jStoreError::DatabaseLocked { .. }
+            ))
+        ));
+        drop(writer);
+        Neo4jStorage::open(&database).unwrap();
+    }
+
+    #[test]
+    fn read_only_open_does_not_create_a_lock_file_in_an_invalid_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("unrelated"), b"preserve me").unwrap();
+
+        assert!(Neo4jStorage::open(directory.path()).is_err());
+        assert!(!directory.path().join("database_lock").exists());
+        assert_eq!(
+            fs::read(directory.path().join("unrelated")).unwrap(),
+            b"preserve me"
+        );
+    }
+
+    #[test]
+    fn graph_transactions_commit_rollback_drop_and_reject_use_after_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+
+        let mut read_only = crate::Graph::open_neo4j(&database).unwrap();
+        let mut transaction = read_only.transaction().unwrap();
+        assert!(transaction
+            .query("MATCH (n) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(matches!(
+            transaction.query("CREATE (n)", BTreeMap::new()),
+            Err(crate::Error::UnsupportedWriteQuery(_))
+        ));
+        assert!(matches!(
+            transaction.query("MATCH (n) RETURN n", BTreeMap::new()),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::RollbackOnly
+            ))
+        ));
+        transaction.rollback().unwrap();
+        drop(read_only);
+
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        {
+            let mut transaction = graph.transaction().unwrap();
+            assert!(transaction
+                .query("MATCH (n) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .is_empty());
+            transaction.commit().unwrap();
+        }
+        assert!(!database.join(".littlegraph-write-journal").exists());
+        assert!(!database.join(".littlegraph-write-journal.tmp").exists());
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("CREATE (n {marker: 1})", BTreeMap::new())
+                .unwrap();
+            let visible = transaction
+                .query("MATCH (n) RETURN n.marker", BTreeMap::new())
+                .unwrap();
+            assert_eq!(visible.rows[0].values, [Value::Integer(1)]);
+            transaction.commit().unwrap();
+        }
+
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("MATCH (n) SET n.marker = 2", BTreeMap::new())
+                .unwrap();
+            transaction.rollback().unwrap();
+        }
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("MATCH (n) SET n.marker = 3", BTreeMap::new())
+                .unwrap();
+        }
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("MATCH (n) SET n.marker = 4", BTreeMap::new())
+                .unwrap();
+            assert!(matches!(
+                transaction.query("not valid Cypher", BTreeMap::new()),
+                Err(crate::Error::Parse(_))
+            ));
+            assert!(matches!(
+                transaction.commit(),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::RollbackOnly
+                ))
+            ));
+        }
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("MATCH (n) SET n.marker = 5", BTreeMap::new())
+                .unwrap();
+            assert!(matches!(
+                transaction.query("MATCH (n) SET n.marker = $missing", BTreeMap::new()),
+                Err(crate::Error::Validation(_))
+            ));
+            assert!(matches!(
+                transaction.commit(),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::RollbackOnly
+                ))
+            ));
+        }
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("MATCH (n) SET n.marker = 6", BTreeMap::new())
+                .unwrap();
+            let params = BTreeMap::from([("bad".to_owned(), Value::Map(BTreeMap::new()))]);
+            assert!(matches!(
+                transaction.query("MATCH (n) SET n.bad = $bad", params),
+                Err(crate::Error::UnsupportedWriteQuery(_))
+            ));
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::RollbackOnly
+                ))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        let visible = graph
+            .query("MATCH (n) RETURN n.marker", BTreeMap::new())
+            .unwrap();
+        assert_eq!(visible.rows[0].values, [Value::Integer(1)]);
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j(&database).unwrap();
+        let durable = reopened
+            .query("MATCH (n) RETURN n.marker", BTreeMap::new())
+            .unwrap();
+        assert_eq!(durable.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
+    fn writable_transaction_state_errors_are_explicit_and_recoverable() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut storage = Neo4jWritableStorage::open(&database).unwrap();
+
+        assert!(matches!(
+            storage.commit_transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::NotActive
+            ))
+        ));
+        assert!(matches!(
+            storage.rollback_transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::NotActive
+            ))
+        ));
+        assert!(matches!(
+            storage.create_node(Vec::new(), Properties::new()),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::NotActive
+            ))
+        ));
+
+        storage.begin_transaction().unwrap();
+        assert_eq!(storage.transaction_state(), Some(TransactionState::Active));
+        assert!(matches!(
+            storage.begin_transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::AlreadyActive
+            ))
+        ));
+        storage.mark_transaction_failed();
+        assert_eq!(storage.transaction_state(), Some(TransactionState::Failed));
+        assert!(matches!(
+            storage.create_node(Vec::new(), Properties::new()),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::RollbackOnly
+            ))
+        ));
+        assert!(matches!(
+            storage.commit_transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::RollbackOnly
+            ))
+        ));
+        storage.rollback_transaction().unwrap();
+        assert_eq!(storage.transaction_state(), None);
+
+        storage.begin_transaction().unwrap();
+        storage.commit_transaction().unwrap();
+        assert_eq!(storage.transaction_state(), None);
+    }
+
+    #[test]
+    fn failed_commit_reload_poisons_storage_and_preserves_both_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut storage = Neo4jWritableStorage::open(&database).unwrap();
+
+        storage.begin_transaction().unwrap();
+        storage.create_node(Vec::new(), Properties::new()).unwrap();
+        fs::remove_file(database.join("neostore.nodestore.db")).unwrap();
+
+        let error = storage.commit_transaction().unwrap_err();
+        let crate::Error::Neo4jStore(crate::Neo4jStoreError::CommitRecovery {
+            commit_error,
+            recovery_error,
+            ..
+        }) = error
+        else {
+            panic!("expected commit recovery error");
+        };
+        assert!(matches!(
+            *commit_error,
+            crate::Error::Neo4jStore(crate::Neo4jStoreError::Read { .. })
+                | crate::Error::Neo4jStore(crate::Neo4jStoreError::MissingFile { .. })
+        ));
+        assert!(matches!(
+            *recovery_error,
+            crate::Error::Neo4jStore(crate::Neo4jStoreError::MissingFile { .. })
+                | crate::Error::Neo4jStore(crate::Neo4jStoreError::Read { .. })
+        ));
+        assert!(matches!(
+            storage.begin_transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned
+            ))
+        ));
+    }
+
+    #[test]
+    fn committed_transaction_stays_successful_when_cache_refresh_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut storage = Neo4jWritableStorage::open(&database).unwrap();
+
+        storage.begin_transaction().unwrap();
+        let node_id = storage.create_node(Vec::new(), Properties::new()).unwrap();
+        writable::fail_next_post_commit_refresh();
+
+        storage.commit_transaction().unwrap();
+        assert!(storage.node(node_id).is_some());
+        assert!(matches!(
+            storage.begin_transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned
+            ))
+        ));
+        assert!(!database.join(".littlegraph-write-journal").exists());
+        drop(storage);
+
+        let reopened = Neo4jStorage::open(&database).unwrap();
+        assert!(reopened.node(node_id).is_some());
+    }
+
+    #[test]
+    fn fatal_commit_recovery_poisons_graph_until_reopen() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query("CREATE (n:ShouldRollback)", BTreeMap::new())
+            .unwrap();
+        fs::write(
+            database.join(".littlegraph-write-journal.tmp"),
+            b"conflicting artifact",
+        )
+        .unwrap();
+        assert!(matches!(
+            transaction.commit(),
+            Err(crate::Error::Neo4jStore(
+                crate::Neo4jStoreError::CommitRecovery { .. }
+            ))
+        ));
+        assert!(matches!(
+            graph.transaction(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned
+            ))
+        ));
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j_writable(&database).unwrap();
+        assert!(!database.join(".littlegraph-write-journal.tmp").exists());
+        let result = reopened
+            .query("MATCH (n:ShouldRollback) RETURN n", BTreeMap::new())
+            .unwrap();
+        assert!(result.rows.is_empty());
     }
 
     #[test]

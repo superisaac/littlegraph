@@ -36,8 +36,10 @@ paths use `data/transactions/<database>` for logs. Standalone paths such as
 `friends` keep logs in `friends/.littlegraph-transactions`. A non-empty
 directory is never modified by initialization.
 
-`Graph::open_neo4j_writable` provides restricted offline writes. It acquires
-Neo4j's `database_lock` for the lifetime of the graph and currently supports
+Read-only graphs hold a shared Neo4j `database_lock`, while
+`Graph::open_neo4j_writable` holds it exclusively for the graph's lifetime.
+Multiple littlegraph readers may coexist, but readers and a writer cannot.
+Writable access currently supports
 replacing existing Boolean, Integer, Float, or short UTF-8 string node and
 relationship properties when the containing property record has enough room.
 Short strings are limited to 27 UTF-8 bytes. An inline property may also be
@@ -80,6 +82,10 @@ Writable open requires:
 - no active schema indexes or constraints; and
 - the `standard-1.1` or `aligned-1.1` record format.
 
+Read-only open never performs recovery. If a published or temporary
+littlegraph journal exists, it rejects the store; opening it writable first
+performs recovery while holding the database lock.
+
 Writable open also validates the property store's indexed `.id` GB+Tree,
 including duplicated state pages, generation, range size, high ID, and physical
 record capacity. Append-only allocation updates both embedded ID headers in the
@@ -91,7 +97,8 @@ transaction for `neostore.propertystore.db.arrays`.
 `SET` may create a missing property-key token. The fixed token record, UTF-8
 dynamic name chain, property value, and both token-store ID generators are
 committed in the same journal transaction. Relationship-type token creation
-remains unsupported.
+uses the equivalent token and dynamic-name stores when a supported relationship
+write introduces a new type.
 
 `CREATE` supports nodes whose labels already have tokens, including initial
 properties covered by the writable property rules above. Labels use Neo4j's
@@ -114,9 +121,68 @@ Node-only `MERGE` uses these same restricted `CREATE`, property, and label
 operations. `ON CREATE SET` and `ON MATCH SET` are supported when every action
 fits the writable rules above. Relationship `MERGE` remains unsupported.
 
-Unsupported writes fail before disk commit. Each supported Cypher write
-statement is committed through a before-image journal and recovered on the
-next writable open if the process exits during the commit.
+## Transactions
+
+`Graph::query` uses automatic transactions for writes. Applications can group
+multiple reads and writes with the Rust transaction API:
+
+```rust,no_run
+use littlegraph::{Graph, Params};
+
+# fn update(mut graph: Graph) -> littlegraph::Result<()> {
+let mut tx = graph.transaction()?;
+tx.query("CREATE (n:Person {name: 'Alice'})", Params::new())?;
+tx.query(
+    "MATCH (n:Person {name: 'Alice'}) SET n.active = true",
+    Params::new(),
+)?;
+tx.commit()?;
+# Ok(())
+# }
+```
+
+Queries in a transaction see changes made by earlier queries in that
+transaction. A parse, planning, execution, or storage error makes the
+transaction rollback-only; subsequent queries and `commit` return
+`TransactionErrorKind::RollbackOnly`. `rollback` remains available, and
+dropping an uncommitted transaction handle restores the transaction's base
+snapshot. Transactions on a read-only graph may execute reads but reject the
+first write and then become rollback-only.
+
+The transaction handle exclusively borrows its `Graph`, is not `Send`, and
+does not support nesting, savepoints, or continuing after an error. The console
+does not parse `BEGIN`, `COMMIT`, or `ROLLBACK`; its statements remain
+auto-committed.
+
+One explicit transaction produces one littlegraph before/after-image journal.
+The complete journal is first written and synchronized under a temporary name,
+then atomically published and followed by a database-directory sync before any
+store file is changed. A crash with only the temporary journal is therefore a
+definite rollback. Affected stores are applied and synchronized in stable
+path/offset order, and the durable commit marker is written last. Failure
+before that marker restores all before images and reports a definite rollback.
+Once the marker is complete, cleanup failure is recovered as committed rather
+than reported as an ambiguous error.
+If committed or rolled-back recovery cannot be verified, the writable storage
+is poisoned and rejects further transactions until it is closed and reopened.
+When marker durability already proves the committed outcome, a later recovery
+or final directory-sync failure still reports commit success and poisons the
+storage rather than presenting the transaction as rolled back.
+If the marker is durable but refreshing an in-memory ID cache fails, commit
+still reports success and the writable storage is poisoned to prevent reuse.
+
+Journal version 3 includes a transaction ID and remains recovery-compatible
+with version 1 and 2 journals. Writable open recovers an unfinished local
+journal before validating Neo4j's clean checkpoint. This journal is not a
+Neo4j transaction log and does not provide online sharing, replication, CDC,
+or backup integration.
+
+A transaction is rejected before journal publication if its serialized journal,
+including the durable commit marker, would exceed 1 GiB or contain more than
+1,000,000 file patches. Recovery applies the same limits before allocating or
+processing journal contents.
+
+Unsupported writes fail before disk commit.
 
 The loader currently supports Neo4j Record Storage Engine `standard-1.1` and
 `aligned-1.1` stores, including nodes, labels, relationship types, supported
@@ -127,11 +193,10 @@ copy.
 `Graph::open_neo4j` never modifies Neo4j files, and `CREATE`, `SET`, `REMOVE`,
 `DELETE`, `MERGE`, and other write statements return a read-only error.
 Property map merge/replacement is supported when every individual change fits
-these same restrictions. Writable access still rejects relationship creation,
-entity deletion, relationship-type token creation, label changes requiring
-dynamic-chain shrinking or reclamation,
-property-record ID reuse, property-record unlink/reclamation, and dynamic record
-reclamation.
+these same restrictions. Writable access still rejects label changes requiring
+dynamic-chain shrinking or reclamation, property-record unlink/reclamation,
+some create-then-delete and reuse-then-free combinations within one
+transaction, and unsupported dynamic record reclamation.
 Transaction-log replay, schema/index maintenance, Enterprise formats, and
 temporal, duration, and point properties are outside the current compatibility
 scope.

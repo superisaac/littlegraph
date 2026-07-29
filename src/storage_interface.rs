@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
 use crate::value::{Properties, Value};
 
@@ -57,17 +57,42 @@ impl StorageInterface for EmptyEntityLookup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransactionState {
+    Active,
+    Failed,
+}
+
+pub(crate) trait TransactionalStorage: StorageInterface {
+    fn begin_transaction(&mut self) -> Result<()>;
+
+    fn commit_transaction(&mut self) -> Result<()>;
+
+    fn rollback_transaction(&mut self) -> Result<()>;
+
+    fn mark_transaction_failed(&mut self) {
+        if let Some(state) = self.transaction_state_mut() {
+            *state = TransactionState::Failed;
+        }
+    }
+
+    fn transaction_state(&self) -> Option<TransactionState>;
+
+    fn transaction_state_mut(&mut self) -> Option<&mut TransactionState>;
+
+    fn require_active_transaction(&self) -> Result<()> {
+        match self.transaction_state() {
+            Some(TransactionState::Active) => Ok(()),
+            Some(TransactionState::Failed) => {
+                Err(Error::Transaction(TransactionErrorKind::RollbackOnly))
+            }
+            None => Err(Error::Transaction(TransactionErrorKind::NotActive)),
+        }
+    }
+}
+
 /// Mutating operations used by Cypher write statements.
-///
-/// Implementations delimit every statement with `begin_statement`, followed by
-/// exactly one of `commit_statement` or `rollback_statement`.
-pub(crate) trait WritableStorage: StorageInterface {
-    fn begin_statement(&mut self) -> Result<()>;
-
-    fn commit_statement(&mut self) -> Result<()>;
-
-    fn rollback_statement(&mut self) -> Result<()>;
-
+pub(crate) trait WritableStorage: TransactionalStorage {
     fn create_node(&mut self, labels: Vec<String>, properties: Properties) -> Result<NodeId>;
 
     fn create_relationship(

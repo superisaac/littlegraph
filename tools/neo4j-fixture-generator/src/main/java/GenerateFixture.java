@@ -48,6 +48,12 @@ public final class GenerateFixture {
                 self.setProperty("note", "loop");
                 tx.commit();
             }
+            try (var tx = database.beginTx()) {
+                for (IndexDefinition index : tx.schema().getIndexes()) {
+                    index.drop();
+                }
+                tx.commit();
+            }
         } finally {
             management.shutdown();
         }
