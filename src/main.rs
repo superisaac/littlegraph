@@ -1,6 +1,5 @@
 use std::env;
-use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,53 +17,37 @@ fn main() -> ExitCode {
 
 fn run() -> littlegraph::Result<ExitCode> {
     let args = env::args().collect::<Vec<_>>();
-    let Some(cli) = cli_args(&args) else {
-        eprintln!("usage: littlegraph <neo4j-database-dir> [--cypher|-c <path|->]");
+    let Some(database_path) = cli_args(&args) else {
+        eprintln!("usage: littlegraph <neo4j-database-dir>");
         return Ok(ExitCode::FAILURE);
     };
 
-    if Neo4jStorage::initialize_if_empty(&cli.database_path)? {
+    if Neo4jStorage::initialize_if_empty(&database_path)? {
         eprintln!(
             "initialized empty Neo4j store at {}",
-            cli.database_path.display()
+            database_path.display()
         );
     }
-    let mut graph = Graph::open_neo4j_writable(&cli.database_path)?;
-    if let Some(path) = cli.cypher_path {
-        let (source, input) = read_cypher(&path)?;
-        execute_cypher_script(&mut graph, &source, &input)?;
-    } else {
+    let mut graph = Graph::open_neo4j_writable(&database_path)?;
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
         littlegraph::console::run_repl(&mut graph)?;
+    } else {
+        let mut input = String::new();
+        stdin.lock().read_to_string(&mut input)?;
+        if input.is_empty() {
+            littlegraph::console::run_repl(&mut graph)?;
+        } else {
+            execute_cypher_script(&mut graph, "stdin", &input)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-struct CliArgs {
-    database_path: PathBuf,
-    cypher_path: Option<PathBuf>,
-}
-
-fn cli_args(args: &[String]) -> Option<CliArgs> {
+fn cli_args(args: &[String]) -> Option<PathBuf> {
     match args {
-        [_, database] => Some(CliArgs {
-            database_path: PathBuf::from(database),
-            cypher_path: None,
-        }),
-        [_, database, flag, path] if matches!(flag.as_str(), "--cypher" | "-c") => Some(CliArgs {
-            database_path: PathBuf::from(database),
-            cypher_path: Some(PathBuf::from(path)),
-        }),
+        [_, database] => Some(PathBuf::from(database)),
         _ => None,
-    }
-}
-
-fn read_cypher(path: &PathBuf) -> littlegraph::Result<(String, String)> {
-    if path.as_os_str() == "-" {
-        let mut input = String::new();
-        io::stdin().read_to_string(&mut input)?;
-        Ok(("stdin".to_owned(), input))
-    } else {
-        Ok((path.display().to_string(), fs::read_to_string(path)?))
     }
 }
 
@@ -157,21 +140,19 @@ mod tests {
         let args = super::cli_args(&["littlegraph".to_string(), "/data/graph".to_string()])
             .expect("graph directory argument");
 
-        assert_eq!(args.database_path, std::path::PathBuf::from("/data/graph"));
-        assert!(args.cypher_path.is_none());
+        assert_eq!(args, std::path::PathBuf::from("/data/graph"));
     }
 
     #[test]
-    fn resolves_long_and_short_cypher_options() {
+    fn rejects_removed_cypher_options() {
         for flag in ["--cypher", "-c"] {
-            let args = super::cli_args(&[
+            assert!(super::cli_args(&[
                 "littlegraph".to_string(),
                 "/data/graph".to_string(),
                 flag.to_string(),
                 "-".to_string(),
             ])
-            .expect("cypher option");
-            assert_eq!(args.cypher_path, Some(std::path::PathBuf::from("-")));
+            .is_none());
         }
     }
 

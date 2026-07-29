@@ -22,12 +22,12 @@ database directory itself, not a graph directory containing `graph.cyp`:
 littlegraph /var/lib/neo4j/data/databases/example.db
 ```
 
-Use `-c` or `--cypher` to execute a Cypher script and exit. A path of `-` reads
-the script from standard input:
+Pipe a Cypher script to standard input to execute it and exit. When standard
+input is a terminal, littlegraph starts the interactive REPL instead:
 
 ```text
-littlegraph /var/lib/neo4j/data/databases/example.db -c import.cyp
-littlegraph /var/lib/neo4j/data/databases/example.db --cypher -
+littlegraph /var/lib/neo4j/data/databases/example.db < import.cyp
+printf 'MATCH (n) RETURN n;' | littlegraph /var/lib/neo4j/data/databases/example.db
 ```
 
 If the database directory does not exist or is empty, the console initializes
