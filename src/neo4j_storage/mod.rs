@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
-use crate::storage::{Node, NodeId, Relationship, RelationshipId};
+use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
 use crate::storage_interface::StorageInterface;
 
 pub use layout::Neo4jStoreFormat;
@@ -211,6 +211,16 @@ fn set_chain_next(
 }
 
 impl Neo4jStorage {
+    /// Initialize a writable `aligned-1.1` record store when the directory is
+    /// missing or empty. Existing non-empty directories are left unchanged.
+    ///
+    /// Returns `true` when a store was created. Standard Neo4j directory
+    /// layouts keep logs under `data/transactions`; other paths keep them in a
+    /// private `.littlegraph-transactions` directory.
+    pub fn initialize_if_empty(database_directory: impl AsRef<Path>) -> Result<bool> {
+        layout::initialize_if_empty(database_directory.as_ref())
+    }
+
     /// Open a Neo4j database directory without modifying any store file.
     ///
     /// Opening validates the required files and accepts only the `record`
@@ -1906,7 +1916,7 @@ impl StorageInterface for Neo4jStorage {
 mod tests {
     use super::*;
     use crate::value::{Properties, Value};
-    use std::fs::{self, File};
+    use std::fs;
 
     fn copy_directory(source: &Path, target: &Path) {
         fs::create_dir_all(target).unwrap();
@@ -1984,57 +1994,41 @@ mod tests {
 
     #[test]
     fn graph_opens_empty_store_and_rejects_writes() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut metadata = vec![0_u8; 13 * 9];
-        let legacy = 4 * 9;
-        metadata[legacy] = 1;
-        metadata[legacy + 1..legacy + 9].copy_from_slice(&0xcf1b_bcdc_b7a5_6463_u64.to_be_bytes());
-        let mut store_id = [0_u8; 64];
-        store_id[0] = 1;
-        store_id[17] = 6;
-        store_id[18..24].copy_from_slice(b"record");
-        store_id[24] = 7;
-        store_id[25..32].copy_from_slice(b"aligned");
-        store_id[32] = 1;
-        store_id[33] = 1;
-        for (index, chunk) in store_id.chunks_exact(8).enumerate() {
-            let offset = (5 + index) * 9;
-            metadata[offset] = 1;
-            metadata[offset + 1..offset + 9].copy_from_slice(chunk);
-        }
-        fs::write(directory.path().join("neostore"), metadata).unwrap();
-        for name in [
-            "neostore.nodestore.db",
-            "neostore.nodestore.db.labels",
-            "neostore.relationshipstore.db",
-            "neostore.relationshiptypestore.db",
-            "neostore.propertystore.db",
-            "neostore.propertystore.db.index",
-            "neostore.propertystore.db.index.keys",
-            "neostore.labeltokenstore.db",
-        ] {
-            File::create(directory.path().join(name)).unwrap();
-        }
-        let mut node_record = [0_u8; 15];
-        node_record[0] = 1;
-        node_record[1..9].copy_from_slice(&u32::MAX.to_be_bytes().repeat(2));
-        fs::write(directory.path().join("neostore.nodestore.db"), node_record).unwrap();
-        for name in [
-            "neostore.relationshiptypestore.db.names",
-            "neostore.propertystore.db.index.keys",
-            "neostore.propertystore.db.arrays",
-            "neostore.propertystore.db.strings",
-            "neostore.labeltokenstore.db.names",
-        ] {
-            fs::write(directory.path().join(name), 9_u32.to_be_bytes()).unwrap();
-        }
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        assert!(!Neo4jStorage::initialize_if_empty(&database).unwrap());
 
-        let mut graph = crate::Graph::open_neo4j(directory.path()).unwrap();
+        let mut graph = crate::Graph::open_neo4j(&database).unwrap();
         let result = graph.query("MATCH (n) RETURN n", BTreeMap::new()).unwrap();
-        assert_eq!(result.rows.len(), 1);
-        assert!(matches!(result.rows[0].values[0], Value::Node(_)));
+        assert!(result.rows.is_empty());
         let error = graph.query("CREATE (n)", BTreeMap::new()).unwrap_err();
         assert!(error.to_string().contains("read-only"));
+        drop(graph);
+
+        let mut writable = crate::Graph::open_neo4j_writable(&database).unwrap();
+        writable
+            .query("CREATE (n) RETURN n", BTreeMap::new())
+            .unwrap();
+        let result = writable
+            .query("MATCH (n) RETURN n", BTreeMap::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+    }
+
+    #[test]
+    fn initializes_a_missing_directory_but_preserves_a_non_empty_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let database = parent.path().join("new-database");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        assert!(database.join("neostore").is_file());
+
+        let existing = parent.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("marker"), b"keep").unwrap();
+        assert!(!Neo4jStorage::initialize_if_empty(&existing).unwrap());
+        assert_eq!(fs::read(existing.join("marker")).unwrap(), b"keep");
+        assert!(!existing.join("neostore").exists());
     }
 
     #[test]

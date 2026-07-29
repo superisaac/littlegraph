@@ -1,5 +1,9 @@
 # Neo4j Storage
 
+littlegraph only supports Neo4j record storage. There is no in-memory backend,
+`Graph::default`, or `.cyp`-based `Graph::load` entry point. Applications must
+choose an explicit read-only or writable Neo4j open mode.
+
 `Graph::open_neo4j` opens a normally closed Neo4j record-store database as a
 read-only littlegraph graph:
 
@@ -10,6 +14,27 @@ let mut graph = Graph::open_neo4j("/var/lib/neo4j/data/databases/example.db")?;
 let result = graph.query("MATCH (n)-[r]->(m) RETURN n, r, m", Params::new())?;
 # Ok::<(), littlegraph::Error>(())
 ```
+
+The console opens a database in writable offline mode and accepts the Neo4j
+database directory itself, not a graph directory containing `graph.cyp`:
+
+```text
+littlegraph /var/lib/neo4j/data/databases/example.db
+```
+
+Use `-c` or `--cypher` to execute a Cypher script and exit. A path of `-` reads
+the script from standard input:
+
+```text
+littlegraph /var/lib/neo4j/data/databases/example.db -c import.cyp
+littlegraph /var/lib/neo4j/data/databases/example.db --cypher -
+```
+
+If the database directory does not exist or is empty, the console initializes
+an empty writable `aligned-1.1` record store before opening it. Standard Neo4j
+paths use `data/transactions/<database>` for logs. Standalone paths such as
+`friends` keep logs in `friends/.littlegraph-transactions`. A non-empty
+directory is never modified by initialization.
 
 `Graph::open_neo4j_writable` provides restricted offline writes. It acquires
 Neo4j's `database_lock` for the lifetime of the graph and currently supports

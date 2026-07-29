@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -15,6 +15,7 @@ const STORE_ID_SIZE: usize = 64;
 const STORE_ID_SERIALIZATION_VERSION: u8 = 1;
 const LEGACY_STORE_VERSION: u64 = 0xcf1b_bcdc_b7a5_6463;
 const IN_USE: u8 = 1;
+const EMPTY_DYNAMIC_RECORD_SIZE: u32 = 9;
 
 // Relationship groups and indexes are deliberately excluded: the first
 // implementation builds adjacency by scanning relationships and ignores
@@ -33,6 +34,36 @@ const REQUIRED_STORE_FILES: &[&str] = &[
     "neostore.propertystore.db.index.keys",
     "neostore.labeltokenstore.db",
     "neostore.labeltokenstore.db.names",
+];
+
+const DYNAMIC_STORE_FILES: &[&str] = &[
+    "neostore.nodestore.db.labels",
+    "neostore.relationshiptypestore.db.names",
+    "neostore.propertystore.db.arrays",
+    "neostore.propertystore.db.strings",
+    "neostore.propertystore.db.index.keys",
+    "neostore.labeltokenstore.db.names",
+];
+
+const WRITABLE_FIXED_STORE_FILES: &[&str] = &[
+    "neostore.schemastore.db",
+    "neostore.relationshipgroupstore.db",
+];
+
+const ID_GENERATOR_STORES: &[(&str, u64)] = &[
+    ("neostore.propertystore.db", 0),
+    ("neostore.propertystore.db.strings", 1),
+    ("neostore.propertystore.db.arrays", 1),
+    ("neostore.propertystore.db.index", 0),
+    ("neostore.propertystore.db.index.keys", 1),
+    ("neostore.nodestore.db", 0),
+    ("neostore.nodestore.db.labels", 1),
+    ("neostore.labeltokenstore.db", 0),
+    ("neostore.labeltokenstore.db.names", 1),
+    ("neostore.relationshiptypestore.db", 0),
+    ("neostore.relationshiptypestore.db.names", 1),
+    ("neostore.relationshipstore.db", 0),
+    ("neostore.relationshipgroupstore.db", 0),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +117,128 @@ pub(super) fn validate(database_directory: &Path) -> Result<Neo4jStoreFormat> {
         15,
     )?;
     Ok(format)
+}
+
+pub(super) fn initialize_if_empty(database_directory: &Path) -> Result<bool> {
+    match fs::metadata(database_directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(Neo4jStoreError::NotADirectory {
+                path: database_directory.to_path_buf(),
+            }
+            .into())
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(database_directory).map_err(|source| Neo4jStoreError::Write {
+                path: database_directory.to_path_buf(),
+                source,
+            })?;
+        }
+        Err(source) => {
+            return Err(Neo4jStoreError::Read {
+                path: database_directory.to_path_buf(),
+                source,
+            }
+            .into())
+        }
+    }
+
+    let mut entries = fs::read_dir(database_directory).map_err(|source| Neo4jStoreError::Read {
+        path: database_directory.to_path_buf(),
+        source,
+    })?;
+    if let Some(entry) = entries.next() {
+        entry.map_err(|source| Neo4jStoreError::Read {
+            path: database_directory.to_path_buf(),
+            source,
+        })?;
+        return Ok(false);
+    }
+
+    super::checkpoint::validate_initialization_path(database_directory)?;
+    write_file(&database_directory.join(METADATA_FILE), &empty_metadata())?;
+    let dynamic_header = EMPTY_DYNAMIC_RECORD_SIZE.to_be_bytes();
+    for file_name in REQUIRED_STORE_FILES.iter().skip(1) {
+        let mut bytes = vec![0_u8; page::PAGE_SIZE];
+        if DYNAMIC_STORE_FILES.contains(file_name) {
+            bytes[..dynamic_header.len()].copy_from_slice(&dynamic_header);
+        }
+        write_file(&database_directory.join(file_name), &bytes)?;
+    }
+    for file_name in WRITABLE_FIXED_STORE_FILES {
+        write_file(
+            &database_directory.join(file_name),
+            &vec![0_u8; page::PAGE_SIZE],
+        )?;
+    }
+    for (store_name, high_id) in ID_GENERATOR_STORES {
+        write_file(
+            &database_directory.join(format!("{store_name}.id")),
+            &super::id_generator::empty_file(*high_id),
+        )?;
+    }
+    write_file(
+        &database_directory.join("neostore.counts.db"),
+        &super::counts::empty_file(true),
+    )?;
+    write_file(
+        &database_directory.join("neostore.relationshipgroupstore.degrees.db"),
+        &super::counts::empty_file(false),
+    )?;
+    super::checkpoint::initialize_empty(database_directory)?;
+    Ok(true)
+}
+
+fn empty_metadata() -> Vec<u8> {
+    let mut store_id = [0_u8; STORE_ID_SIZE];
+    let mut position = 0;
+    store_id[position] = STORE_ID_SERIALIZATION_VERSION;
+    position += 1 + 16;
+    store_id[position] = 6;
+    position += 1;
+    store_id[position..position + 6].copy_from_slice(b"record");
+    position += 6;
+    store_id[position] = 7;
+    position += 1;
+    store_id[position..position + 7].copy_from_slice(b"aligned");
+    position += 7;
+    store_id[position] = 1;
+    store_id[position + 1] = 1;
+
+    let mut metadata = vec![0_u8; (STORE_ID_FIRST_SLOT as usize + STORE_ID_SLOT_COUNT) * 9];
+    let legacy_offset = LEGACY_VERSION_SLOT as usize * METADATA_RECORD_SIZE as usize;
+    metadata[legacy_offset] = IN_USE;
+    metadata[legacy_offset + 1..legacy_offset + 9]
+        .copy_from_slice(&LEGACY_STORE_VERSION.to_be_bytes());
+    for (index, payload) in store_id.chunks_exact(8).enumerate() {
+        let offset = (STORE_ID_FIRST_SLOT as usize + index) * METADATA_RECORD_SIZE as usize;
+        metadata[offset] = IN_USE;
+        metadata[offset + 1..offset + 9].copy_from_slice(payload);
+    }
+    metadata
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| Neo4jStoreError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.write_all(bytes)
+        .map_err(|source| Neo4jStoreError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.sync_all().map_err(|source| {
+        Neo4jStoreError::Write {
+            path: path.to_path_buf(),
+            source,
+        }
+        .into()
+    })
 }
 
 fn validate_directory(path: &Path) -> Result<()> {

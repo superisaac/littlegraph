@@ -20,6 +20,37 @@ const NODE_COUNT_KEY_TYPE: u8 = 1;
 const RELATIONSHIP_COUNT_KEY_TYPE: u8 = 2;
 const RELATIONSHIP_GROUP_DEGREE_KEY_TYPE: u8 = 3;
 
+pub(super) fn empty_file(include_total_node_count: bool) -> Vec<u8> {
+    let mut bytes = vec![0_u8; PAGE_SIZE * 6];
+    bytes[4..8].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+    bytes[8..16].copy_from_slice(&COUNTS_LAYOUT_IDENTIFIER);
+    write_empty_state(&mut bytes, 1, 5, true);
+    write_empty_state(&mut bytes, 2, 5, false);
+    let root = &mut bytes[5 * PAGE_SIZE..6 * PAGE_SIZE];
+    root[0] = TREE_NODE;
+    root[1] = LEAF_NODE;
+    root[2..6].copy_from_slice(&4_u32.to_be_bytes());
+    if include_total_node_count {
+        root[6..10].copy_from_slice(&1_u32.to_be_bytes());
+        root[BASE_HEADER_SIZE] = NODE_COUNT_KEY_TYPE;
+        root[BASE_HEADER_SIZE + 1..BASE_HEADER_SIZE + 9].copy_from_slice(&u64::MAX.to_be_bytes());
+    }
+    bytes
+}
+
+fn write_empty_state(bytes: &mut [u8], page_id: usize, unstable: u32, clean: bool) {
+    let offset = page_id * PAGE_SIZE;
+    let fields = &mut bytes[offset..offset + STATE_FIELDS_SIZE];
+    fields[0..4].copy_from_slice(&4_u32.to_be_bytes());
+    fields[4..8].copy_from_slice(&unstable.to_be_bytes());
+    fields[8..16].copy_from_slice(&5_u64.to_be_bytes());
+    fields[16..24].copy_from_slice(&4_u64.to_be_bytes());
+    fields[24..32].copy_from_slice(&5_u64.to_be_bytes());
+    fields[56] = u8::from(clean);
+    let fields = fields.to_vec();
+    bytes[offset + STATE_FIELDS_SIZE..offset + STATE_SIZE].copy_from_slice(&fields);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RelationshipCountKey {
     pub(super) start_label_id: i32,

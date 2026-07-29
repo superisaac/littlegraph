@@ -1,5 +1,8 @@
 # Neo4j 存储写操作实施计划
 
+> 历史设计文档：本文早期内容包含内存 storage 后端。当前实现已移除该模式，所有图均
+> 通过 Neo4j storage 打开；本文仅用于记录 writable Neo4j 的演进过程。
+
 ## 1. 背景
 
 littlegraph 已经能够以只读方式打开 Neo4j Record Storage Engine 的

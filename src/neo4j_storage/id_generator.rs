@@ -25,6 +25,47 @@ const BITSET_COMMIT: usize = 0;
 const BITSET_REUSE: usize = 1;
 const BITSET_RESERVED: usize = 2;
 
+pub(super) fn empty_file(high_id: u64) -> Vec<u8> {
+    let highest_written_id = high_id.checked_sub(1).unwrap_or(u64::MAX);
+    let mut bytes = vec![0_u8; PAGE_SIZE * 4];
+    bytes[4..8].copy_from_slice(&(PAGE_SIZE as u32).to_be_bytes());
+    bytes[8..16].copy_from_slice(&ID_RANGE_LAYOUT_IDENTIFIER.to_be_bytes());
+    write_empty_state(&mut bytes, 1, 5, high_id, highest_written_id);
+    write_empty_state(&mut bytes, 2, 4, high_id, highest_written_id);
+    let root = &mut bytes[3 * PAGE_SIZE..4 * PAGE_SIZE];
+    root[0] = TREE_NODE;
+    root[1] = LEAF_NODE;
+    root[2..6].copy_from_slice(&3_u32.to_be_bytes());
+    bytes
+}
+
+fn write_empty_state(
+    bytes: &mut [u8],
+    page_id: usize,
+    unstable: u32,
+    high_id: u64,
+    highest_written_id: u64,
+) {
+    let offset = PAGE_SIZE * page_id;
+    let mut fields = [0_u8; STATE_FIELDS_SIZE];
+    fields[0..4].copy_from_slice(&4_u32.to_be_bytes());
+    fields[4..8].copy_from_slice(&unstable.to_be_bytes());
+    fields[8..16].copy_from_slice(&3_u64.to_be_bytes());
+    fields[16..24].copy_from_slice(&3_u64.to_be_bytes());
+    fields[56] = 1;
+    bytes[offset..offset + STATE_FIELDS_SIZE].copy_from_slice(&fields);
+    bytes[offset + STATE_FIELDS_SIZE..offset + STATE_SIZE].copy_from_slice(&fields);
+    let header_offset = offset + STATE_SIZE;
+    bytes[header_offset..header_offset + HEADER_LENGTH_SIZE]
+        .copy_from_slice(&(ID_HEADER_SIZE as u32).to_be_bytes());
+    let header = &mut bytes
+        [header_offset + HEADER_LENGTH_SIZE..header_offset + HEADER_LENGTH_SIZE + ID_HEADER_SIZE];
+    header[0..8].copy_from_slice(&high_id.to_be_bytes());
+    header[8..16].copy_from_slice(&highest_written_id.to_be_bytes());
+    header[16..24].copy_from_slice(&2_u64.to_be_bytes());
+    header[24..28].copy_from_slice(&EXPECTED_IDS_PER_ENTRY.to_be_bytes());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IdGeneratorHeader {
     pub(super) high_id: u64,

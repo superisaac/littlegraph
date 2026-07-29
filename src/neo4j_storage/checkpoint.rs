@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -8,6 +9,68 @@ const TRANSACTION_LOG_PREFIX: &str = "neostore.transaction.db.";
 const LOG_HEADER_SIZE: usize = 128;
 const CHECKPOINT_RECORD_SIZE: usize = 232;
 const DETACHED_CHECKPOINT_TYPE: u8 = 9;
+
+pub(super) fn initialize_empty(database_directory: &Path) -> Result<()> {
+    let transaction_directory = expected_transaction_directory(database_directory)?;
+    fs::create_dir_all(&transaction_directory).map_err(|source| Neo4jStoreError::Write {
+        path: transaction_directory.clone(),
+        source,
+    })?;
+
+    let log_path = transaction_directory.join("neostore.transaction.db.0");
+    write_new(&log_path, &[0_u8; LOG_HEADER_SIZE])?;
+
+    let checkpoint_path = transaction_directory.join("checkpoint.0");
+    let mut checkpoint = vec![0_u8; LOG_HEADER_SIZE + CHECKPOINT_RECORD_SIZE];
+    let record = &mut checkpoint[LOG_HEADER_SIZE..];
+    record[0] = 30;
+    record[1] = DETACHED_CHECKPOINT_TYPE;
+    record[2..10].copy_from_slice(&0_u64.to_le_bytes());
+    record[10..18].copy_from_slice(&(LOG_HEADER_SIZE as u64).to_le_bytes());
+    let checksum = crc32c(&record[..CHECKPOINT_RECORD_SIZE - 4]);
+    record[CHECKPOINT_RECORD_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    write_new(&checkpoint_path, &checkpoint)
+}
+
+pub(super) fn validate_initialization_path(database_directory: &Path) -> Result<()> {
+    expected_transaction_directory(database_directory).map(|_| ())
+}
+
+fn expected_transaction_directory(database_directory: &Path) -> Result<PathBuf> {
+    let database_name = database_directory
+        .file_name()
+        .ok_or_else(|| unsupported(database_directory, "database path has no database name"))?;
+    if let Some(databases_directory) = database_directory
+        .parent()
+        .filter(|parent| parent.file_name().and_then(|name| name.to_str()) == Some("databases"))
+    {
+        let data_directory = databases_directory.parent().ok_or_else(|| {
+            unsupported(database_directory, "database path has no data directory")
+        })?;
+        return Ok(data_directory.join("transactions").join(database_name));
+    }
+    Ok(database_directory.join(".littlegraph-transactions"))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| Neo4jStoreError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|source| {
+            Neo4jStoreError::Write {
+                path: path.to_path_buf(),
+                source,
+            }
+            .into()
+        })
+}
 
 pub(super) fn validate_clean_shutdown(database_directory: &Path) -> Result<()> {
     let transaction_directory = transaction_directory(database_directory)?;
@@ -102,26 +165,7 @@ pub(super) fn validate_clean_shutdown(database_directory: &Path) -> Result<()> {
 }
 
 fn transaction_directory(database_directory: &Path) -> Result<PathBuf> {
-    let database_name = database_directory
-        .file_name()
-        .ok_or_else(|| unsupported(database_directory, "database path has no database name"))?;
-    let databases_directory = database_directory
-        .parent()
-        .ok_or_else(|| unsupported(database_directory, "database path has no parent directory"))?;
-    if databases_directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        != Some("databases")
-    {
-        return Err(unsupported(
-            database_directory,
-            "cannot locate transaction logs: expected a data/databases/<database> layout",
-        ));
-    }
-    let data_directory = databases_directory
-        .parent()
-        .ok_or_else(|| unsupported(database_directory, "database path has no data directory"))?;
-    let path = data_directory.join("transactions").join(database_name);
+    let path = expected_transaction_directory(database_directory)?;
     if !path.is_dir() {
         return Err(unsupported(
             database_directory,

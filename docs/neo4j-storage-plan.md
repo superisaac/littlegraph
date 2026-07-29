@@ -1,5 +1,9 @@
 # Neo4j 只读存储兼容实施计划
 
+> 历史设计文档：内存 storage 后端和 JSONL 加载模式已移除。当前实现只通过
+> `Graph::open_neo4j` 或 `Graph::open_neo4j_writable` 使用 Neo4j storage；本文保留
+> 作为实现演进记录，不代表当前 API 或架构。
+
 ## 1. 背景与目标
 
 littlegraph 当前使用内存存储，节点和关系可以从 JSONL 文件加载。查询执行器通过

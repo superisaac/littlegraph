@@ -1,0 +1,31 @@
+use crate::error::{Error, Result};
+use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
+use crate::storage_interface::{StorageInterface, WritableStorage};
+
+#[derive(Debug)]
+pub(crate) enum Neo4jBackend {
+    ReadOnly(Box<Neo4jStorage>),
+    Writable(Box<Neo4jWritableStorage>),
+}
+
+impl Neo4jBackend {
+    pub(crate) fn read(&self) -> &dyn StorageInterface {
+        match self {
+            Self::ReadOnly(storage) => storage.as_ref(),
+            Self::Writable(storage) => storage.as_ref(),
+        }
+    }
+
+    pub(crate) fn write(&mut self) -> Result<&mut dyn WritableStorage> {
+        match self {
+            Self::ReadOnly(_) => Err(Error::UnsupportedWriteQuery(
+                "Neo4j storage is read-only".to_owned(),
+            )),
+            Self::Writable(storage) => Ok(storage.as_mut()),
+        }
+    }
+
+    pub(crate) fn is_writable(&self) -> bool {
+        matches!(self, Self::Writable(_))
+    }
+}

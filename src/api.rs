@@ -1,6 +1,5 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use regex::Regex;
@@ -17,9 +16,9 @@ use crate::cypher::executor::execute;
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
 use crate::error::{Error, Result};
+use crate::graph_model::{NodeId, RelationshipId};
+use crate::neo4j_backend::Neo4jBackend;
 use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
-use crate::storage::{NodeId, RelationshipId};
-use crate::storage_backend::StorageBackend;
 use crate::storage_interface::{StorageInterface, WritableStorage};
 use crate::value::{Properties, Value};
 
@@ -55,36 +54,16 @@ struct CreatedPath {
     relationships: Vec<RelationshipId>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Graph {
-    backend: StorageBackend,
+    backend: Neo4jBackend,
 }
 
 impl Graph {
-    /// Load a graph by executing the Cypher statements in a `.cyp` file.
-    /// Statements are separated by semicolons; semicolons inside quoted
-    /// strings are preserved.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let input = fs::read_to_string(path)?;
-        let mut graph = Self::default();
-        for (index, statement) in split_cypher_statements(&input).into_iter().enumerate() {
-            if let Err(error) = graph.query(&statement, Params::new()) {
-                return Err(Error::Parse(format!(
-                    "{} statement {}: {}",
-                    path.display(),
-                    index + 1,
-                    error
-                )));
-            }
-        }
-        Ok(graph)
-    }
-
     /// Open a normally closed Neo4j record-store database as a read-only graph.
     pub fn open_neo4j(database_directory: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
-            backend: StorageBackend::Neo4j(Neo4jStorage::open(database_directory)?),
+            backend: Neo4jBackend::ReadOnly(Box::new(Neo4jStorage::open(database_directory)?)),
         })
     }
 
@@ -94,7 +73,7 @@ impl Graph {
     /// rejects stores whose schema cannot be maintained by the offline writer.
     pub fn open_neo4j_writable(database_directory: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
-            backend: StorageBackend::Neo4jWritable(Box::new(Neo4jWritableStorage::open(
+            backend: Neo4jBackend::Writable(Box::new(Neo4jWritableStorage::open(
                 database_directory,
             )?)),
         })
@@ -753,45 +732,6 @@ impl Graph {
 
         Ok(QueryResult { columns, rows })
     }
-}
-
-fn split_cypher_statements(input: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-
-    for character in input.chars() {
-        if let Some(delimiter) = quote {
-            current.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-
-        match character {
-            '\'' | '"' => {
-                quote = Some(character);
-                current.push(character);
-            }
-            ';' => {
-                if !current.trim().is_empty() {
-                    statements.push(current.trim().to_string());
-                }
-                current.clear();
-            }
-            _ => current.push(character),
-        }
-    }
-    if !current.trim().is_empty() {
-        statements.push(current.trim().to_string());
-    }
-    statements
 }
 
 fn create_properties(node: &NodePattern, params: &Params) -> Result<Properties> {
@@ -1803,7 +1743,7 @@ fn relationship_write_endpoints(
 }
 
 fn relationship_matches_merge_properties(
-    relationship: &crate::storage::Relationship,
+    relationship: &crate::graph_model::Relationship,
     relationship_types: &[String],
     properties: &Properties,
 ) -> bool {
@@ -3369,7 +3309,7 @@ fn write_optional_node_binding(
 fn write_node_matches(
     storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
-    node: &crate::storage::Node,
+    node: &crate::graph_model::Node,
     pattern: &NodePattern,
     params: &Params,
 ) -> Result<bool> {
@@ -3387,7 +3327,7 @@ fn write_node_matches(
 fn write_relationship_matches(
     storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
-    relationship: &crate::storage::Relationship,
+    relationship: &crate::graph_model::Relationship,
     pattern: &RelationshipPattern,
     params: &Params,
 ) -> Result<bool> {

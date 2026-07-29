@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::storage::{Node, NodeId, Relationship, RelationshipId};
+use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
 use crate::storage_interface::{StorageInterface, WritableStorage};
 use crate::value::{Properties, Value};
 

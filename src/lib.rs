@@ -1,8 +1,8 @@
 mod api;
 mod error;
+mod graph_model;
+mod neo4j_backend;
 mod neo4j_storage;
-mod storage;
-mod storage_backend;
 mod storage_interface;
 mod value;
 
