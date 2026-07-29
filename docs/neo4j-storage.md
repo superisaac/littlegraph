@@ -150,9 +150,11 @@ snapshot. Transactions on a read-only graph may execute reads but reject the
 first write and then become rollback-only.
 
 The transaction handle exclusively borrows its `Graph`, is not `Send`, and
-does not support nesting, savepoints, or continuing after an error. The console
-does not parse `BEGIN`, `COMMIT`, or `ROLLBACK`; its statements remain
-auto-committed.
+does not support nesting, savepoints, or continuing after an error. In the
+interactive console, `:begin` starts an explicit transaction and subsequent
+statements remain in it until `:commit` or `:rollback`. `:exit` rolls back an
+open transaction before leaving the console. Statements entered without an
+explicit transaction remain auto-committed.
 
 One explicit transaction produces one littlegraph before/after-image journal.
 The complete journal is first written and synchronized under a temporary name,
