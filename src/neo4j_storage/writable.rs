@@ -76,9 +76,11 @@ fn post_commit_refresh_checkpoint() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct TransactionWorkspace {
     state: TransactionState,
+    max_workspace_bytes: Option<usize>,
+    max_records: Option<usize>,
     base_snapshot: Neo4jStorage,
     property_records: BTreeMap<u64, [u8; PROPERTY_RECORD_SIZE]>,
     node_records: BTreeMap<u64, [u8; NODE_RECORD_SIZE]>,
@@ -132,6 +134,12 @@ struct TransactionWorkspace {
     relationship_group_degree_deltas: BTreeMap<super::counts::RelationshipGroupDegreeKey, i64>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Neo4jWritableSavepoint {
+    storage: Neo4jStorage,
+    transaction: TransactionWorkspace,
+}
+
 #[derive(Debug)]
 pub(crate) struct Neo4jWritableStorage {
     storage: Neo4jStorage,
@@ -166,7 +174,128 @@ pub(crate) struct Neo4jWritableStorage {
     relationship_group_record_capacity: u64,
 }
 
+fn stage_id_lifecycle_changes(
+    change_set: &mut ChangeSet,
+    database_directory: &Path,
+    id_store: &str,
+    header: super::id_generator::IdGeneratorHeader,
+    allocated: u64,
+    reused: &[u64],
+    freed: &BTreeSet<u64>,
+) -> Result<()> {
+    if reused.is_empty() && freed.is_empty() {
+        return Ok(());
+    }
+    let high_id_limit = header
+        .high_id
+        .checked_add(allocated)
+        .ok_or_else(|| Error::UnsupportedWriteQuery(format!("{id_store} high ID overflow")))?;
+    let freed = freed.iter().copied().collect::<Vec<_>>();
+    let update = super::id_generator::prepare_reuse_and_free_ids(
+        &database_directory.join(id_store),
+        reused.len(),
+        &freed,
+        high_id_limit,
+    )?;
+    if update.reused_ids != reused {
+        return Err(Error::UnsupportedWriteQuery(format!(
+            "reusable {id_store} ID selection changed before commit: expected {:?}, got {:?}",
+            reused, update.reused_ids
+        )));
+    }
+    change_set.overwrite(id_store, update.root_page_offset, update.root_page)?;
+    for (offset, bytes) in update.header_patches {
+        change_set.overwrite(id_store, offset, bytes)?;
+    }
+    Ok(())
+}
+
 impl Neo4jWritableStorage {
+    pub(crate) fn workspace_usage(&self) -> Result<crate::neo4j_backend::WorkspaceUsage> {
+        let Some(transaction) = &self.transaction else {
+            return Ok(crate::neo4j_backend::WorkspaceUsage::default());
+        };
+        transaction.workspace_usage()
+    }
+
+    pub(crate) fn validate_workspace_limits(
+        &self,
+        max_workspace_bytes: Option<usize>,
+    ) -> Result<()> {
+        let bytes = self.storage.estimated_clone_heap_bytes()?;
+        if max_workspace_bytes.is_some_and(|limit| bytes > limit) {
+            Err(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn savepoint_usage(&self) -> Result<crate::neo4j_backend::WorkspaceUsage> {
+        let transaction = self.active_transaction()?;
+        let mut usage = transaction.workspace_usage()?;
+        let storage_bytes = self.storage.estimated_clone_heap_bytes()?;
+        let embedded_storage_bytes = 2_usize
+            .checked_mul(std::mem::size_of::<Neo4jStorage>())
+            .ok_or(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))?;
+        let savepoint_fixed_bytes = std::mem::size_of::<Neo4jWritableSavepoint>()
+            .checked_sub(embedded_storage_bytes)
+            .ok_or(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))?;
+        usage.bytes = usage
+            .bytes
+            .checked_add(storage_bytes)
+            .and_then(|bytes| bytes.checked_add(savepoint_fixed_bytes))
+            .ok_or(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))?;
+        Ok(usage)
+    }
+
+    pub(crate) fn set_workspace_limits(
+        &mut self,
+        max_workspace_bytes: Option<usize>,
+        max_records: Option<usize>,
+    ) -> Result<()> {
+        let transaction = self
+            .transaction
+            .as_mut()
+            .ok_or(Error::Transaction(crate::TransactionErrorKind::NotActive))?;
+        transaction.max_workspace_bytes = max_workspace_bytes;
+        transaction.max_records = max_records;
+        self.enforce_workspace_limits()
+    }
+
+    fn enforce_workspace_limits(&mut self) -> Result<()> {
+        let Some(transaction) = &self.transaction else {
+            return Err(Error::Transaction(crate::TransactionErrorKind::NotActive));
+        };
+        let usage = transaction.workspace_usage()?;
+        if transaction
+            .max_workspace_bytes
+            .is_some_and(|limit| usage.bytes > limit)
+            || transaction
+                .max_records
+                .is_some_and(|limit| usage.records > limit)
+        {
+            self.mark_transaction_failed();
+            Err(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn finish_mutation<T>(&mut self, value: T) -> Result<T> {
+        self.enforce_workspace_limits()?;
+        Ok(value)
+    }
+
     pub(crate) fn open(database_directory: impl AsRef<Path>) -> Result<Self> {
         let database_directory = database_directory.as_ref();
         let database_lock = DatabaseLock::acquire(database_directory)?;
@@ -384,6 +513,26 @@ impl Neo4jWritableStorage {
         }
     }
 
+    pub(crate) fn savepoint(&self) -> Result<Neo4jWritableSavepoint> {
+        let transaction = self.active_transaction()?;
+        Ok(Neo4jWritableSavepoint {
+            storage: self.storage.clone(),
+            transaction: transaction.clone(),
+        })
+    }
+
+    pub(crate) fn rollback_to_savepoint(
+        &mut self,
+        savepoint: &Neo4jWritableSavepoint,
+    ) -> Result<()> {
+        if self.transaction.is_none() {
+            return Err(Error::Transaction(crate::TransactionErrorKind::NotActive));
+        }
+        self.storage = savepoint.storage.clone();
+        self.transaction = Some(savepoint.transaction.clone());
+        Ok(())
+    }
+
     fn active_transaction(&self) -> Result<&TransactionWorkspace> {
         match self.transaction.as_ref() {
             Some(transaction) if transaction.state == TransactionState::Active => Ok(transaction),
@@ -391,6 +540,80 @@ impl Neo4jWritableStorage {
                 crate::TransactionErrorKind::RollbackOnly,
             )),
             None => Err(Error::Transaction(crate::TransactionErrorKind::NotActive)),
+        }
+    }
+
+    fn prepare_workspace_dynamic_record_deletions(
+        &self,
+        store_name: &str,
+        record_type: &str,
+        record_ids: &[u64],
+        context: &str,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        let transaction = self.active_transaction()?;
+        let pending_records = match store_name {
+            STRING_STORE => &transaction.string_records,
+            ARRAY_STORE => &transaction.array_records,
+            NODE_LABEL_STORE => &transaction.node_label_records,
+            _ => {
+                return Err(Error::Validation(format!(
+                    "unsupported dynamic workspace store {store_name}"
+                )))
+            }
+        };
+        let mut deletions = Vec::with_capacity(record_ids.len());
+        for record_id in record_ids {
+            if let Some(bytes) = pending_records.get(record_id) {
+                if bytes.first().is_none_or(|byte| byte & 0x10 == 0) {
+                    return Err(Error::Validation(format!(
+                        "{context}: pending {record_type} record {record_id} is not in use"
+                    )));
+                }
+                let mut bytes = bytes.clone();
+                bytes[0] &= !0x10;
+                deletions.push((*record_id, bytes));
+            } else {
+                deletions.extend(super::dynamic::prepare_record_deletions(
+                    &self.storage.database_directory().join(store_name),
+                    self.storage.format(),
+                    record_type,
+                    &[*record_id],
+                    context,
+                )?);
+            }
+        }
+        Ok(deletions)
+    }
+
+    fn prepare_workspace_dynamic_chain_deletion(
+        &self,
+        store_name: &str,
+        record_type: &str,
+        first_id: u64,
+        context: &str,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        let transaction = self.active_transaction()?;
+        let pending_chain = match store_name {
+            STRING_STORE => transaction.string_chain_ids.get(&first_id),
+            ARRAY_STORE => transaction.array_chain_ids.get(&first_id),
+            NODE_LABEL_STORE => transaction.node_label_chain_ids.get(&first_id),
+            _ => None,
+        };
+        if let Some(record_ids) = pending_chain {
+            self.prepare_workspace_dynamic_record_deletions(
+                store_name,
+                record_type,
+                record_ids,
+                context,
+            )
+        } else {
+            super::dynamic::prepare_chain_deletion(
+                &self.storage.database_directory().join(store_name),
+                self.storage.format(),
+                record_type,
+                first_id,
+                context,
+            )
         }
     }
 
@@ -615,21 +838,10 @@ impl Neo4jWritableStorage {
             .properties
             .prepare_chain_deletion(first_property)
             .map_err(Error::UnsupportedWriteQuery)?;
-        if deletion
-            .property_records
-            .iter()
-            .any(|(record_id, _)| *record_id >= self.property_id_header.high_id)
-        {
-            return Err(Error::UnsupportedWriteQuery(
-                "deleting a property chain allocated in the same transaction is not supported"
-                    .to_owned(),
-            ));
-        }
         let mut strings = Vec::new();
         for first_id in deletion.dynamic_strings {
-            strings.extend(super::dynamic::prepare_chain_deletion(
-                &self.storage.database_directory().join(STRING_STORE),
-                self.storage.format(),
+            strings.extend(self.prepare_workspace_dynamic_chain_deletion(
+                STRING_STORE,
                 "dynamic string property",
                 first_id,
                 context,
@@ -637,25 +849,12 @@ impl Neo4jWritableStorage {
         }
         let mut arrays = Vec::new();
         for first_id in deletion.dynamic_arrays {
-            arrays.extend(super::dynamic::prepare_chain_deletion(
-                &self.storage.database_directory().join(ARRAY_STORE),
-                self.storage.format(),
+            arrays.extend(self.prepare_workspace_dynamic_chain_deletion(
+                ARRAY_STORE,
                 "dynamic array property",
                 first_id,
                 context,
             )?);
-        }
-        if strings
-            .iter()
-            .any(|(record_id, _)| *record_id >= self.string_id_header.high_id)
-            || arrays
-                .iter()
-                .any(|(record_id, _)| *record_id >= self.array_id_header.high_id)
-        {
-            return Err(Error::UnsupportedWriteQuery(
-                "deleting a dynamic property chain allocated in the same transaction is not supported"
-                    .to_owned(),
-            ));
         }
         Ok(EntityPropertyDeletion {
             property_records: deletion.property_records,
@@ -692,30 +891,14 @@ impl Neo4jWritableStorage {
         if retained_record_id == Some(existing.first_record_id) {
             return Ok(None);
         }
-        let transaction = self.active_transaction()?;
-        let (store_name, record_type, high_id, pending_ids) = match existing.kind {
-            super::property::DynamicPropertyKind::String => (
-                STRING_STORE,
-                "dynamic string property",
-                self.string_id_header.high_id,
-                transaction.string_chain_ids.get(&existing.first_record_id),
-            ),
-            super::property::DynamicPropertyKind::Array => (
-                ARRAY_STORE,
-                "dynamic array property",
-                self.array_id_header.high_id,
-                transaction.array_chain_ids.get(&existing.first_record_id),
-            ),
+        let (store_name, record_type) = match existing.kind {
+            super::property::DynamicPropertyKind::String => {
+                (STRING_STORE, "dynamic string property")
+            }
+            super::property::DynamicPropertyKind::Array => (ARRAY_STORE, "dynamic array property"),
         };
-        if pending_ids.is_some_and(|ids| ids.iter().any(|record_id| *record_id >= high_id)) {
-            return Err(Error::UnsupportedWriteQuery(
-                "replacing a dynamic property chain allocated or expanded in the same transaction is not supported"
-                    .to_owned(),
-            ));
-        }
-        let records = super::dynamic::prepare_chain_deletion(
-            &self.storage.database_directory().join(store_name),
-            self.storage.format(),
+        let records = self.prepare_workspace_dynamic_chain_deletion(
+            store_name,
             record_type,
             existing.first_record_id,
             "dynamic property replacement",
@@ -1215,18 +1398,8 @@ impl Neo4jWritableStorage {
             let required_records = value.len().div_ceil(self.string_layout.payload_size);
             let freed_records = if required_records < ids.len() {
                 let freed_ids = ids.split_off(required_records);
-                if freed_ids
-                    .iter()
-                    .any(|record_id| *record_id >= self.string_id_header.high_id)
-                {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "shrinking a dynamic string expanded in the same transaction is not supported"
-                            .to_owned(),
-                    ));
-                }
-                super::dynamic::prepare_record_deletions(
-                    &self.storage.database_directory().join(STRING_STORE),
-                    self.storage.format(),
+                self.prepare_workspace_dynamic_record_deletions(
+                    STRING_STORE,
                     "dynamic string property",
                     &freed_ids,
                     "dynamic string shrink",
@@ -1342,18 +1515,8 @@ impl Neo4jWritableStorage {
             let required_records = payload.len().div_ceil(self.array_layout.payload_size);
             let freed_records = if required_records < ids.len() {
                 let freed_ids = ids.split_off(required_records);
-                if freed_ids
-                    .iter()
-                    .any(|record_id| *record_id >= self.array_id_header.high_id)
-                {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "shrinking a dynamic array expanded in the same transaction is not supported"
-                            .to_owned(),
-                    ));
-                }
-                super::dynamic::prepare_record_deletions(
-                    &self.storage.database_directory().join(ARRAY_STORE),
-                    self.storage.format(),
+                self.prepare_workspace_dynamic_record_deletions(
+                    ARRAY_STORE,
                     "dynamic array property",
                     &freed_ids,
                     "dynamic array shrink",
@@ -1476,18 +1639,8 @@ impl Neo4jWritableStorage {
             let required_records = payload.len().div_ceil(self.node_label_layout.payload_size);
             let freed_records = if required_records < record_ids.len() {
                 let freed_ids = record_ids.split_off(required_records);
-                if freed_ids
-                    .iter()
-                    .any(|record_id| *record_id >= self.node_label_id_header.high_id)
-                {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "shrinking a dynamic node-label chain expanded in the same transaction is not supported"
-                            .to_owned(),
-                    ));
-                }
-                super::dynamic::prepare_record_deletions(
-                    &self.storage.database_directory().join(NODE_LABEL_STORE),
-                    self.storage.format(),
+                self.prepare_workspace_dynamic_record_deletions(
+                    NODE_LABEL_STORE,
                     "dynamic node label",
                     &freed_ids,
                     "dynamic node-label shrink",
@@ -1900,6 +2053,213 @@ impl Neo4jWritableStorage {
     }
 }
 
+impl TransactionWorkspace {
+    fn has_changes(&self) -> bool {
+        !self.property_records.is_empty()
+            || !self.node_records.is_empty()
+            || !self.node_label_records.is_empty()
+            || !self.relationship_records.is_empty()
+            || !self.relationship_group_records.is_empty()
+            || !self.string_records.is_empty()
+            || !self.array_records.is_empty()
+            || !self.property_key_token_records.is_empty()
+            || !self.property_key_name_records.is_empty()
+            || !self.label_token_records.is_empty()
+            || !self.label_name_records.is_empty()
+            || !self.relationship_type_token_records.is_empty()
+            || !self.relationship_type_name_records.is_empty()
+            || !self.string_chain_ids.is_empty()
+            || !self.array_chain_ids.is_empty()
+            || !self.node_label_chain_ids.is_empty()
+            || self.allocated_property_records != 0
+            || !self.reused_property_records.is_empty()
+            || !self.freed_property_records.is_empty()
+            || self.allocated_string_records != 0
+            || !self.reused_string_records.is_empty()
+            || !self.freed_string_records.is_empty()
+            || self.allocated_array_records != 0
+            || !self.reused_array_records.is_empty()
+            || !self.freed_array_records.is_empty()
+            || self.allocated_property_key_tokens != 0
+            || !self.reused_property_key_tokens.is_empty()
+            || self.allocated_property_key_name_records != 0
+            || self.allocated_label_tokens != 0
+            || !self.reused_label_tokens.is_empty()
+            || self.allocated_label_name_records != 0
+            || self.allocated_relationship_type_tokens != 0
+            || !self.reused_relationship_type_tokens.is_empty()
+            || self.allocated_relationship_type_name_records != 0
+            || self.allocated_node_records != 0
+            || !self.reused_node_records.is_empty()
+            || !self.freed_node_records.is_empty()
+            || self.allocated_node_label_records != 0
+            || !self.reused_node_label_records.is_empty()
+            || !self.freed_node_label_records.is_empty()
+            || self.allocated_relationship_records != 0
+            || !self.reused_relationship_records.is_empty()
+            || !self.freed_relationship_records.is_empty()
+            || self.allocated_relationship_group_records != 0
+            || !self.reused_relationship_group_records.is_empty()
+            || !self.freed_relationship_group_records.is_empty()
+            || !self.node_label_count_deltas.is_empty()
+            || !self.allowed_missing_node_label_count_keys.is_empty()
+            || !self.relationship_count_deltas.is_empty()
+            || !self.relationship_group_degree_deltas.is_empty()
+    }
+
+    fn workspace_usage(&self) -> Result<crate::neo4j_backend::WorkspaceUsage> {
+        const BTREE_ENTRY_OVERHEAD: usize = 3 * std::mem::size_of::<usize>();
+
+        let mut bytes = self.base_snapshot.estimated_clone_heap_bytes()?;
+        let mut records = 0_usize;
+
+        fn add(
+            bytes: &mut usize,
+            records: &mut usize,
+            count: usize,
+            entry_bytes: usize,
+        ) -> Result<()> {
+            *bytes = bytes
+                .checked_add(count.checked_mul(entry_bytes).ok_or(Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit,
+                ))?)
+                .ok_or(Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit,
+                ))?;
+            *records = records.checked_add(count).ok_or(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))?;
+            Ok(())
+        }
+
+        macro_rules! fixed_map {
+            ($field:ident, $value_size:expr) => {
+                add(
+                    &mut bytes,
+                    &mut records,
+                    self.$field.len(),
+                    std::mem::size_of::<u64>() + $value_size + BTREE_ENTRY_OVERHEAD,
+                )?;
+            };
+        }
+        macro_rules! dynamic_map {
+            ($field:ident) => {
+                for value in self.$field.values() {
+                    let entry_bytes = std::mem::size_of::<u64>()
+                        .checked_add(std::mem::size_of::<Vec<u8>>())
+                        .and_then(|bytes| bytes.checked_add(value.len()))
+                        .and_then(|bytes| bytes.checked_add(BTREE_ENTRY_OVERHEAD))
+                        .ok_or(Error::Transaction(
+                            crate::TransactionErrorKind::ResourceLimit,
+                        ))?;
+                    add(&mut bytes, &mut records, 1, entry_bytes)?;
+                }
+            };
+        }
+        macro_rules! id_chain_map {
+            ($field:ident) => {
+                for ids in self.$field.values() {
+                    let id_bytes = ids.len().checked_mul(std::mem::size_of::<u64>()).ok_or(
+                        Error::Transaction(crate::TransactionErrorKind::ResourceLimit),
+                    )?;
+                    let entry_bytes = std::mem::size_of::<u64>()
+                        .checked_add(std::mem::size_of::<Vec<u64>>())
+                        .and_then(|bytes| bytes.checked_add(id_bytes))
+                        .and_then(|bytes| bytes.checked_add(BTREE_ENTRY_OVERHEAD))
+                        .ok_or(Error::Transaction(
+                            crate::TransactionErrorKind::ResourceLimit,
+                        ))?;
+                    add(&mut bytes, &mut records, 1, entry_bytes)?;
+                }
+            };
+        }
+        macro_rules! id_vector_entries {
+            ($field:ident) => {
+                add(
+                    &mut bytes,
+                    &mut records,
+                    self.$field.len(),
+                    std::mem::size_of::<u64>(),
+                )?;
+            };
+        }
+        macro_rules! id_set_entries {
+            ($field:ident) => {
+                add(
+                    &mut bytes,
+                    &mut records,
+                    self.$field.len(),
+                    std::mem::size_of::<u64>() + BTREE_ENTRY_OVERHEAD,
+                )?;
+            };
+        }
+
+        fixed_map!(property_records, PROPERTY_RECORD_SIZE);
+        fixed_map!(node_records, NODE_RECORD_SIZE);
+        fixed_map!(relationship_records, RELATIONSHIP_RECORD_SIZE);
+        fixed_map!(relationship_group_records, RELATIONSHIP_GROUP_RECORD_SIZE);
+        fixed_map!(property_key_token_records, PROPERTY_KEY_TOKEN_RECORD_SIZE);
+        fixed_map!(label_token_records, LABEL_TOKEN_RECORD_SIZE);
+        fixed_map!(relationship_type_token_records, LABEL_TOKEN_RECORD_SIZE);
+        dynamic_map!(node_label_records);
+        dynamic_map!(string_records);
+        dynamic_map!(array_records);
+        dynamic_map!(property_key_name_records);
+        dynamic_map!(label_name_records);
+        dynamic_map!(relationship_type_name_records);
+        id_chain_map!(string_chain_ids);
+        id_chain_map!(array_chain_ids);
+        id_chain_map!(node_label_chain_ids);
+        id_vector_entries!(reused_property_records);
+        id_set_entries!(freed_property_records);
+        id_vector_entries!(reused_string_records);
+        id_set_entries!(freed_string_records);
+        id_vector_entries!(reused_array_records);
+        id_set_entries!(freed_array_records);
+        id_vector_entries!(reused_property_key_tokens);
+        id_vector_entries!(reused_label_tokens);
+        id_vector_entries!(reused_relationship_type_tokens);
+        id_vector_entries!(reused_node_records);
+        id_set_entries!(freed_node_records);
+        id_vector_entries!(reused_node_label_records);
+        id_set_entries!(freed_node_label_records);
+        id_vector_entries!(reused_relationship_records);
+        id_set_entries!(freed_relationship_records);
+        id_vector_entries!(reused_relationship_group_records);
+        id_set_entries!(freed_relationship_group_records);
+        add(
+            &mut bytes,
+            &mut records,
+            self.node_label_count_deltas.len(),
+            std::mem::size_of::<u32>() + std::mem::size_of::<i64>() + BTREE_ENTRY_OVERHEAD,
+        )?;
+        add(
+            &mut bytes,
+            &mut records,
+            self.allowed_missing_node_label_count_keys.len(),
+            std::mem::size_of::<u32>() + BTREE_ENTRY_OVERHEAD,
+        )?;
+        add(
+            &mut bytes,
+            &mut records,
+            self.relationship_count_deltas.len(),
+            std::mem::size_of::<super::counts::RelationshipCountKey>()
+                + std::mem::size_of::<i64>()
+                + BTREE_ENTRY_OVERHEAD,
+        )?;
+        add(
+            &mut bytes,
+            &mut records,
+            self.relationship_group_degree_deltas.len(),
+            std::mem::size_of::<super::counts::RelationshipGroupDegreeKey>()
+                + std::mem::size_of::<i64>()
+                + BTREE_ENTRY_OVERHEAD,
+        )?;
+
+        Ok(crate::neo4j_backend::WorkspaceUsage { bytes, records })
+    }
+}
+
 fn extend_dynamic_chain_ids(
     ids: &mut Vec<u64>,
     required_records: usize,
@@ -2022,6 +2382,8 @@ impl TransactionalStorage for Neo4jWritableStorage {
         }
         self.transaction = Some(TransactionWorkspace {
             state: TransactionState::Active,
+            max_workspace_bytes: None,
+            max_records: None,
             base_snapshot: self.storage.clone(),
             property_records: BTreeMap::new(),
             node_records: BTreeMap::new(),
@@ -2083,51 +2445,12 @@ impl TransactionalStorage for Neo4jWritableStorage {
             .transaction
             .take()
             .ok_or(Error::Transaction(crate::TransactionErrorKind::NotActive))?;
-        if transaction.property_records.is_empty()
-            && transaction.node_records.is_empty()
-            && transaction.node_label_records.is_empty()
-            && transaction.relationship_records.is_empty()
-            && transaction.relationship_group_records.is_empty()
-            && transaction.relationship_group_degree_deltas.is_empty()
-            && transaction.freed_relationship_group_records.is_empty()
-            && transaction.reused_relationship_group_records.is_empty()
-            && transaction.string_records.is_empty()
-            && transaction.array_records.is_empty()
-            && transaction.property_key_token_records.is_empty()
-            && transaction.property_key_name_records.is_empty()
-            && transaction.label_token_records.is_empty()
-            && transaction.label_name_records.is_empty()
-            && transaction.relationship_type_token_records.is_empty()
-            && transaction.relationship_type_name_records.is_empty()
-            && transaction.freed_node_records.is_empty()
-            && transaction.reused_node_label_records.is_empty()
-            && transaction.freed_node_label_records.is_empty()
-            && transaction.freed_relationship_records.is_empty()
-        {
+        if !transaction.has_changes() {
             return Ok(());
         }
         let database_directory = self.storage.database_directory().to_path_buf();
         let mut committed_storage_poisoned = false;
         let commit_result = (|| {
-            if (!transaction.reused_node_records.is_empty()
-                && !transaction.freed_node_records.is_empty())
-                || (!transaction.reused_relationship_records.is_empty()
-                    && !transaction.freed_relationship_records.is_empty())
-                || (!transaction.reused_property_records.is_empty()
-                    && !transaction.freed_property_records.is_empty())
-                || (!transaction.reused_string_records.is_empty()
-                    && !transaction.freed_string_records.is_empty())
-                || (!transaction.reused_array_records.is_empty()
-                    && !transaction.freed_array_records.is_empty())
-                || (!transaction.reused_node_label_records.is_empty()
-                    && !transaction.freed_node_label_records.is_empty())
-                || (!transaction.reused_relationship_group_records.is_empty()
-                    && !transaction.freed_relationship_group_records.is_empty())
-            {
-                return Err(Error::UnsupportedWriteQuery(
-                    "reusing and freeing IDs in the same transaction is not supported".to_owned(),
-                ));
-            }
             let property_path = database_directory.join(PROPERTY_STORE);
             let layout =
                 PageLayout::new(&property_path, self.storage.format(), PROPERTY_RECORD_SIZE)?;
@@ -2267,30 +2590,6 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     change_set.overwrite(PROPERTY_ID_STORE, offset, bytes)?;
                 }
             }
-            if !transaction.reused_property_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(PROPERTY_ID_STORE),
-                    transaction.reused_property_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable property IDs are no longer available".to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_property_records {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "reusable property ID selection changed before commit".to_owned(),
-                    ));
-                }
-                change_set.overwrite(
-                    PROPERTY_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(PROPERTY_ID_STORE, offset, bytes)?;
-                }
-            }
             if transaction.allocated_string_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.string_id_header,
@@ -2298,27 +2597,6 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 )
                 .map_err(Error::UnsupportedWriteQuery)?;
                 for (offset, bytes) in allocation.header_patches {
-                    change_set.overwrite(STRING_ID_STORE, offset, bytes)?;
-                }
-            }
-            if !transaction.reused_string_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(STRING_ID_STORE),
-                    transaction.reused_string_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable string IDs are no longer available".to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_string_records {
-                    return Err(Error::UnsupportedWriteQuery(format!(
-                        "reusable string ID selection changed before commit: expected {:?}, got {:?}",
-                        transaction.reused_string_records, update.ids
-                    )));
-                }
-                change_set.overwrite(STRING_ID_STORE, update.root_page_offset, update.root_page)?;
-                for (offset, bytes) in update.header_patches {
                     change_set.overwrite(STRING_ID_STORE, offset, bytes)?;
                 }
             }
@@ -2332,43 +2610,33 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     change_set.overwrite(ARRAY_ID_STORE, offset, bytes)?;
                 }
             }
-            if !transaction.reused_array_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(ARRAY_ID_STORE),
-                    transaction.reused_array_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable array IDs are no longer available".to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_array_records {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "reusable array ID selection changed before commit".to_owned(),
-                    ));
-                }
-                change_set.overwrite(ARRAY_ID_STORE, update.root_page_offset, update.root_page)?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(ARRAY_ID_STORE, offset, bytes)?;
-                }
-            }
-            for (store, ids) in [
-                (PROPERTY_ID_STORE, &transaction.freed_property_records),
-                (STRING_ID_STORE, &transaction.freed_string_records),
-                (ARRAY_ID_STORE, &transaction.freed_array_records),
-            ] {
-                if ids.is_empty() {
-                    continue;
-                }
-                let update = super::id_generator::prepare_mark_deleted_and_free(
-                    &database_directory.join(store),
-                    &ids.iter().copied().collect::<Vec<_>>(),
-                )?;
-                change_set.overwrite(store, update.root_page_offset, update.root_page)?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(store, offset, bytes)?;
-                }
-            }
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                PROPERTY_ID_STORE,
+                self.property_id_header,
+                transaction.allocated_property_records,
+                &transaction.reused_property_records,
+                &transaction.freed_property_records,
+            )?;
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                STRING_ID_STORE,
+                self.string_id_header,
+                transaction.allocated_string_records,
+                &transaction.reused_string_records,
+                &transaction.freed_string_records,
+            )?;
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                ARRAY_ID_STORE,
+                self.array_id_header,
+                transaction.allocated_array_records,
+                &transaction.reused_array_records,
+                &transaction.freed_array_records,
+            )?;
             if transaction.allocated_property_key_tokens > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.property_key_token_id_header,
@@ -2509,41 +2777,15 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     change_set.overwrite(NODE_ID_STORE, offset, bytes)?;
                 }
             }
-            if !transaction.reused_node_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(NODE_ID_STORE),
-                    transaction.reused_node_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable node IDs are no longer available".to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_node_records {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "reusable node ID selection changed before commit".to_owned(),
-                    ));
-                }
-                change_set.overwrite(NODE_ID_STORE, update.root_page_offset, update.root_page)?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(NODE_ID_STORE, offset, bytes)?;
-                }
-            }
-            if !transaction.freed_node_records.is_empty() {
-                let ids = transaction
-                    .freed_node_records
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>();
-                let update = super::id_generator::prepare_mark_deleted_and_free(
-                    &database_directory.join(NODE_ID_STORE),
-                    &ids,
-                )?;
-                change_set.overwrite(NODE_ID_STORE, update.root_page_offset, update.root_page)?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(NODE_ID_STORE, offset, bytes)?;
-                }
-            }
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                NODE_ID_STORE,
+                self.node_id_header,
+                transaction.allocated_node_records,
+                &transaction.reused_node_records,
+                &transaction.freed_node_records,
+            )?;
             if transaction.allocated_relationship_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.relationship_id_header,
@@ -2564,93 +2806,24 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     change_set.overwrite(RELATIONSHIP_GROUP_ID_STORE, offset, bytes)?;
                 }
             }
-            if !transaction.reused_relationship_group_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(RELATIONSHIP_GROUP_ID_STORE),
-                    transaction.reused_relationship_group_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable relationship-group IDs are no longer available"
-                            .to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_relationship_group_records {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "reusable relationship-group ID selection changed before commit".to_owned(),
-                    ));
-                }
-                change_set.overwrite(
-                    RELATIONSHIP_GROUP_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(RELATIONSHIP_GROUP_ID_STORE, offset, bytes)?;
-                }
-            }
-            if !transaction.freed_relationship_group_records.is_empty() {
-                let ids = transaction
-                    .freed_relationship_group_records
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>();
-                let update = super::id_generator::prepare_mark_deleted_and_free(
-                    &database_directory.join(RELATIONSHIP_GROUP_ID_STORE),
-                    &ids,
-                )?;
-                change_set.overwrite(
-                    RELATIONSHIP_GROUP_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(RELATIONSHIP_GROUP_ID_STORE, offset, bytes)?;
-                }
-            }
-            if !transaction.freed_relationship_records.is_empty() {
-                let ids = transaction
-                    .freed_relationship_records
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>();
-                let update = super::id_generator::prepare_mark_deleted_and_free(
-                    &database_directory.join(RELATIONSHIP_ID_STORE),
-                    &ids,
-                )?;
-                change_set.overwrite(
-                    RELATIONSHIP_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(RELATIONSHIP_ID_STORE, offset, bytes)?;
-                }
-            }
-            if !transaction.reused_relationship_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(RELATIONSHIP_ID_STORE),
-                    transaction.reused_relationship_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable relationship IDs are no longer available".to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_relationship_records {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "reusable relationship ID selection changed before commit".to_owned(),
-                    ));
-                }
-                change_set.overwrite(
-                    RELATIONSHIP_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(RELATIONSHIP_ID_STORE, offset, bytes)?;
-                }
-            }
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                RELATIONSHIP_GROUP_ID_STORE,
+                self.relationship_group_id_header,
+                transaction.allocated_relationship_group_records,
+                &transaction.reused_relationship_group_records,
+                &transaction.freed_relationship_group_records,
+            )?;
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                RELATIONSHIP_ID_STORE,
+                self.relationship_id_header,
+                transaction.allocated_relationship_records,
+                &transaction.reused_relationship_records,
+                &transaction.freed_relationship_records,
+            )?;
             if transaction.allocated_node_records > 0
                 || !transaction.reused_node_records.is_empty()
                 || !transaction.freed_node_records.is_empty()
@@ -2740,49 +2913,15 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     change_set.overwrite(NODE_LABEL_ID_STORE, offset, bytes)?;
                 }
             }
-            if !transaction.reused_node_label_records.is_empty() {
-                let update = super::id_generator::prepare_take_free_ids(
-                    &database_directory.join(NODE_LABEL_ID_STORE),
-                    transaction.reused_node_label_records.len(),
-                )?
-                .ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "selected reusable node-label IDs are no longer available".to_owned(),
-                    )
-                })?;
-                if update.ids != transaction.reused_node_label_records {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "reusable node-label ID selection changed before commit".to_owned(),
-                    ));
-                }
-                change_set.overwrite(
-                    NODE_LABEL_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(NODE_LABEL_ID_STORE, offset, bytes)?;
-                }
-            }
-            if !transaction.freed_node_label_records.is_empty() {
-                let ids = transaction
-                    .freed_node_label_records
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>();
-                let update = super::id_generator::prepare_mark_deleted_and_free(
-                    &database_directory.join(NODE_LABEL_ID_STORE),
-                    &ids,
-                )?;
-                change_set.overwrite(
-                    NODE_LABEL_ID_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
-                for (offset, bytes) in update.header_patches {
-                    change_set.overwrite(NODE_LABEL_ID_STORE, offset, bytes)?;
-                }
-            }
+            stage_id_lifecycle_changes(
+                &mut change_set,
+                &database_directory,
+                NODE_LABEL_ID_STORE,
+                self.node_label_id_header,
+                transaction.allocated_node_label_records,
+                &transaction.reused_node_label_records,
+                &transaction.freed_node_label_records,
+            )?;
             match transaction::commit(change_set)? {
                 transaction::DurableCommitOutcome::Committed => Ok(()),
                 transaction::DurableCommitOutcome::CommittedStoragePoisoned(_error) => {
@@ -3053,7 +3192,7 @@ impl WritableStorage for Neo4jWritableStorage {
         for (key, value) in properties {
             self.set_node_property(id, key, value)?;
         }
-        Ok(id)
+        self.finish_mutation(id)
     }
 
     fn create_relationship(
@@ -3221,7 +3360,7 @@ impl WritableStorage for Neo4jWritableStorage {
         for (key, value) in properties {
             self.set_relationship_property(id, key, value)?;
         }
-        Ok(id)
+        self.finish_mutation(id)
     }
 
     fn set_node_property(&mut self, id: NodeId, key: String, value: Value) -> Result<()> {
@@ -3267,7 +3406,7 @@ impl WritableStorage for Neo4jWritableStorage {
         self.collect_dynamic_string(dynamic_string)?;
         self.collect_dynamic_array(dynamic_array)?;
         self.collect_dynamic_property_deletion(dynamic_deletion)?;
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn remove_node_property(&mut self, id: NodeId, key: &str) -> Result<()> {
@@ -3279,7 +3418,7 @@ impl WritableStorage for Neo4jWritableStorage {
                     .insert(record_id, bytes);
             }
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn replace_node_properties(&mut self, id: NodeId, properties: Properties) -> Result<()> {
@@ -3300,7 +3439,7 @@ impl WritableStorage for Neo4jWritableStorage {
                 self.remove_node_property(id, key)?;
             }
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn set_node_label(&mut self, id: NodeId, label: String) -> Result<()> {
@@ -3344,7 +3483,7 @@ impl WritableStorage for Neo4jWritableStorage {
                 .node_label_count_deltas
                 .insert(label_id, next_increment);
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn remove_node_label(&mut self, id: NodeId, label: &str) -> Result<()> {
@@ -3381,7 +3520,7 @@ impl WritableStorage for Neo4jWritableStorage {
                 .node_label_count_deltas
                 .insert(label_id, next_delta);
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn set_relationship_property(
@@ -3432,7 +3571,7 @@ impl WritableStorage for Neo4jWritableStorage {
         self.collect_dynamic_string(dynamic_string)?;
         self.collect_dynamic_array(dynamic_array)?;
         self.collect_dynamic_property_deletion(dynamic_deletion)?;
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn remove_relationship_property(&mut self, id: RelationshipId, key: &str) -> Result<()> {
@@ -3444,7 +3583,7 @@ impl WritableStorage for Neo4jWritableStorage {
                     .insert(record_id, bytes);
             }
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn replace_relationship_properties(
@@ -3469,7 +3608,7 @@ impl WritableStorage for Neo4jWritableStorage {
                 self.remove_relationship_property(id, key)?;
             }
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn delete_relationship(&mut self, id: RelationshipId) -> Result<()> {
@@ -3484,22 +3623,6 @@ impl WritableStorage for Neo4jWritableStorage {
                 "relationship {id} has a non-numeric Neo4j record ID"
             ))
         })?;
-        if neo4j_id >= self.relationship_id_header.high_id {
-            return Err(Error::UnsupportedWriteQuery(
-                "deleting a relationship created in the same transaction is not supported"
-                    .to_owned(),
-            ));
-        }
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.reused_relationship_records.contains(&neo4j_id))
-        {
-            return Err(Error::UnsupportedWriteQuery(
-                "deleting a relationship created from a reused ID in the same transaction is not supported"
-                    .to_owned(),
-            ));
-        }
         let (type_id, first_property) = self
             .storage
             .relationships
@@ -3550,7 +3673,7 @@ impl WritableStorage for Neo4jWritableStorage {
         debug_assert_eq!(deleted.start, relationship.start);
         debug_assert_eq!(deleted.end, relationship.end);
         debug_assert_eq!(deleted.type_id, type_id);
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn delete_node(&mut self, id: NodeId) -> Result<()> {
@@ -3562,21 +3685,6 @@ impl WritableStorage for Neo4jWritableStorage {
             .records
             .get(id)
             .and_then(|node| node.next_property);
-        if neo4j_id >= self.node_id_header.high_id {
-            return Err(Error::UnsupportedWriteQuery(
-                "deleting a node created in the same transaction is not supported".to_owned(),
-            ));
-        }
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|transaction| transaction.reused_node_records.contains(&neo4j_id))
-        {
-            return Err(Error::UnsupportedWriteQuery(
-                "deleting a node created from a reused ID in the same transaction is not supported"
-                    .to_owned(),
-            ));
-        }
         let mut bytes = if let Some(bytes) = self
             .transaction
             .as_ref()
@@ -3592,26 +3700,12 @@ impl WritableStorage for Neo4jWritableStorage {
         };
         let dynamic_label_records = if super::node::label_field(&bytes) & DYNAMIC_LABEL_FLAG != 0 {
             let first_id = super::node::label_field(&bytes) & MAX_DYNAMIC_LABEL_REFERENCE;
-            let records = super::dynamic::prepare_chain_deletion(
-                &self.storage.database_directory().join(NODE_LABEL_STORE),
-                self.storage.format(),
+            let records = self.prepare_workspace_dynamic_chain_deletion(
+                NODE_LABEL_STORE,
                 "dynamic node label",
                 first_id,
                 &format!("node {neo4j_id} dynamic label deletion"),
             )?;
-            let ids = records
-                .iter()
-                .map(|(record_id, _)| *record_id)
-                .collect::<Vec<_>>();
-            if ids
-                .iter()
-                .any(|record_id| *record_id >= self.node_label_id_header.high_id)
-            {
-                return Err(Error::UnsupportedWriteQuery(
-                    "deleting a node with a dynamic label chain allocated in the same transaction is not supported"
-                        .to_owned(),
-                ));
-            }
             Some(records)
         } else {
             None
@@ -3644,7 +3738,7 @@ impl WritableStorage for Neo4jWritableStorage {
                 transaction.node_label_count_deltas.remove(&label_id);
             }
         }
-        Ok(())
+        self.finish_mutation(())
     }
 
     fn detach_delete_node(&mut self, id: NodeId) -> Result<()> {
@@ -3717,6 +3811,100 @@ mod tests {
         let error = extend_dynamic_chain_ids(&mut ids, 4, 20, 0, 21, "array").unwrap_err();
         assert!(error.to_string().contains("preallocated record capacity"));
         assert_eq!(ids, original);
+    }
+
+    #[test]
+    fn workspace_usage_charges_dynamic_vector_values() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+        writable.begin_transaction().unwrap();
+
+        let before = writable.workspace_usage().unwrap();
+        writable
+            .transaction
+            .as_mut()
+            .unwrap()
+            .string_chain_ids
+            .insert(42, vec![1, 2, 3]);
+        let after = writable.workspace_usage().unwrap();
+
+        assert_eq!(after.records - before.records, 1);
+        assert_eq!(
+            after.bytes - before.bytes,
+            std::mem::size_of::<u64>()
+                + std::mem::size_of::<Vec<u64>>()
+                + 3 * std::mem::size_of::<u64>()
+                + 3 * std::mem::size_of::<usize>()
+        );
+
+        let before_record = after;
+        writable
+            .transaction
+            .as_mut()
+            .unwrap()
+            .string_records
+            .insert(42, vec![0; 5]);
+        let after_record = writable.workspace_usage().unwrap();
+        assert_eq!(after_record.records - before_record.records, 1);
+        assert_eq!(
+            after_record.bytes - before_record.bytes,
+            std::mem::size_of::<u64>()
+                + std::mem::size_of::<Vec<u8>>()
+                + 5
+                + 3 * std::mem::size_of::<usize>()
+        );
+
+        let before_lifecycle = after_record;
+        let transaction = writable.transaction.as_mut().unwrap();
+        transaction.reused_property_records.push(7);
+        transaction.freed_property_records.insert(8);
+        let after_lifecycle = writable.workspace_usage().unwrap();
+        assert_eq!(after_lifecycle.records - before_lifecycle.records, 2);
+        assert_eq!(
+            after_lifecycle.bytes - before_lifecycle.bytes,
+            2 * std::mem::size_of::<u64>() + 3 * std::mem::size_of::<usize>()
+        );
+        writable.rollback_transaction().unwrap();
+    }
+
+    #[test]
+    fn transaction_change_detection_includes_lifecycle_and_chain_state() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+        writable.begin_transaction().unwrap();
+
+        let transaction = writable.transaction.as_mut().unwrap();
+        assert!(!transaction.has_changes());
+        transaction.reused_node_records.push(7);
+        assert!(transaction.has_changes());
+        transaction.reused_node_records.clear();
+        transaction.string_chain_ids.insert(3, vec![3, 4]);
+        assert!(transaction.has_changes());
+
+        writable.rollback_transaction().unwrap();
+    }
+
+    #[test]
+    fn savepoint_usage_charges_fixed_checkpoint_state() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+        writable.begin_transaction().unwrap();
+
+        let workspace = writable.workspace_usage().unwrap();
+        let storage_bytes = writable.storage.estimated_clone_heap_bytes().unwrap();
+        let usage = writable.savepoint_usage().unwrap();
+        let embedded_storage_bytes = 2 * std::mem::size_of::<Neo4jStorage>();
+        let fixed_bytes = std::mem::size_of::<Neo4jWritableSavepoint>() - embedded_storage_bytes;
+        assert_eq!(usage.bytes, workspace.bytes + storage_bytes + fixed_bytes);
+        assert!(fixed_bytes > 0);
+
+        writable.rollback_transaction().unwrap();
     }
 
     #[test]

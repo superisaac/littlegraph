@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -52,6 +53,7 @@ fn write_empty_state(
     fields[4..8].copy_from_slice(&unstable.to_be_bytes());
     fields[8..16].copy_from_slice(&3_u64.to_be_bytes());
     fields[16..24].copy_from_slice(&3_u64.to_be_bytes());
+    fields[24..32].copy_from_slice(&3_u64.to_be_bytes());
     fields[56] = 1;
     bytes[offset..offset + STATE_FIELDS_SIZE].copy_from_slice(&fields);
     bytes[offset + STATE_FIELDS_SIZE..offset + STATE_SIZE].copy_from_slice(&fields);
@@ -83,6 +85,7 @@ struct TreeState {
     unstable_generation: u32,
     root_id: u64,
     root_generation: u64,
+    last_id: u64,
     clean: bool,
     valid: bool,
 }
@@ -94,6 +97,7 @@ pub(super) struct IdAllocation {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) struct IdFreeUpdate {
     pub(super) root_page_offset: u64,
     pub(super) root_page: Vec<u8>,
@@ -108,29 +112,17 @@ pub(super) struct IdReuseUpdate {
     pub(super) header_patches: [(u64, Vec<u8>); 2],
 }
 
-pub(super) fn read(path: &Path) -> Result<IdGeneratorHeader> {
-    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if bytes.len() < META_SIZE {
-        return Err(invalid(path, 0, "truncated GB+Tree metadata"));
-    }
-    let payload_size = read_u32(path, &bytes, 4)? as usize;
-    if payload_size < STATE_SIZE + HEADER_LENGTH_SIZE + ID_HEADER_SIZE {
-        return Err(invalid(path, 4, "invalid GB+Tree payload size"));
-    }
-    let required_len = payload_size
-        .checked_mul(3)
-        .ok_or_else(|| invalid(path, 4, "GB+Tree file length overflow"))?;
-    if bytes.len() < required_len {
-        return Err(invalid(path, bytes.len(), "truncated GB+Tree state pages"));
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct IdTransactionUpdate {
+    pub(super) reused_ids: Vec<u64>,
+    pub(super) root_page_offset: u64,
+    pub(super) root_page: Vec<u8>,
+    pub(super) header_patches: [(u64, Vec<u8>); 2],
+}
 
-    let state_a = read_state(path, &bytes, payload_size, 1)?;
-    let state_b = read_state(path, &bytes, payload_size, 2)?;
-    let selected = select_newest(path, state_a, state_b)?;
-    let header = read_embedded_header(path, &bytes, payload_size, selected.page_id)?;
+#[cfg(test)]
+fn read(path: &Path) -> Result<IdGeneratorHeader> {
+    let (_, payload_size, _, header) = read_tree_header(path, false)?;
     let offsets = [
         state_header_offset(payload_size, 1) as u64,
         state_header_offset(payload_size, 2) as u64,
@@ -147,7 +139,11 @@ pub(super) fn validate_writable(
     physical_record_count: u64,
 ) -> Result<IdGeneratorHeader> {
     let path = database_directory.join(format!("{store_name}.id"));
-    let header = read(&path)?;
+    let (mut file, payload_size, selected, mut header) = read_tree_header(&path, true)?;
+    header.state_header_offsets = [
+        state_header_offset(payload_size, 1) as u64,
+        state_header_offset(payload_size, 2) as u64,
+    ];
     if header.generation <= 1 || header.ids_per_entry != EXPECTED_IDS_PER_ENTRY {
         return Err(unsupported(
             database_directory,
@@ -178,6 +174,26 @@ pub(super) fn validate_writable(
     } else if header.highest_written_id >= header.high_id {
         return Err(invalid(&path, 0, "highest-written ID is not below high ID"));
     }
+    let root_offset = usize::try_from(selected.root_id)
+        .ok()
+        .and_then(|id| id.checked_mul(PAGE_SIZE))
+        .ok_or_else(|| invalid(&path, 0, "ID range root page offset overflow"))?;
+    let root = read_region(
+        &mut file,
+        &path,
+        root_offset as u64,
+        PAGE_SIZE,
+        root_offset,
+        "ID range root page is truncated",
+    )?;
+    let persisted_unused_ids = validate_range_root(
+        &path,
+        root_offset,
+        &root,
+        selected.root_generation,
+        header.high_id,
+    )?;
+    validate_unused_id_count(&path, selected.page_id, header, persisted_unused_ids)?;
     Ok(header)
 }
 
@@ -205,6 +221,7 @@ pub(super) fn allocate_high_ids(
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn prepare_mark_deleted_and_free(path: &Path, ids: &[u64]) -> Result<IdFreeUpdate> {
     if ids.is_empty() {
         return Err(invalid(path, 0, "ID free list cannot be empty"));
@@ -215,15 +232,7 @@ pub(super) fn prepare_mark_deleted_and_free(path: &Path, ids: &[u64]) -> Result<
         return Err(invalid(path, 0, "ID free list contains a duplicate ID"));
     }
 
-    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    validate_range_metadata(path, &bytes)?;
-    let state_a = read_state(path, &bytes, PAGE_SIZE, 1)?;
-    let state_b = read_state(path, &bytes, PAGE_SIZE, 2)?;
-    let selected = select_newest(path, state_a, state_b)?;
-    let header = read_embedded_header(path, &bytes, PAGE_SIZE, selected.page_id)?;
+    let (mut file, _, selected, header) = read_tree_header(path, true)?;
     if header.ids_per_entry != EXPECTED_IDS_PER_ENTRY {
         return Err(invalid(path, 0, "unsupported ID range size"));
     }
@@ -239,11 +248,22 @@ pub(super) fn prepare_mark_deleted_and_free(path: &Path, ids: &[u64]) -> Result<
         .ok()
         .and_then(|id| id.checked_mul(PAGE_SIZE))
         .ok_or_else(|| invalid(path, 0, "ID range root page offset overflow"))?;
-    let mut root = bytes
-        .get(root_offset..root_offset + PAGE_SIZE)
-        .ok_or_else(|| invalid(path, root_offset, "ID range root page is truncated"))?
-        .to_vec();
-    validate_range_root(path, root_offset, &root, selected.root_generation)?;
+    let mut root = read_region(
+        &mut file,
+        path,
+        root_offset as u64,
+        PAGE_SIZE,
+        root_offset,
+        "ID range root page is truncated",
+    )?;
+    let persisted_unused_ids = validate_range_root(
+        path,
+        root_offset,
+        &root,
+        selected.root_generation,
+        header.high_id,
+    )?;
+    validate_unused_id_count(path, selected.page_id, header, persisted_unused_ids)?;
     let key_count = read_u32_from(&root, 6) as usize;
     let mut entries = (0..key_count)
         .map(|position| {
@@ -335,31 +355,33 @@ pub(super) fn prepare_take_free_ids(path: &Path, count: usize) -> Result<Option<
     if count == 0 {
         return Err(invalid(path, 0, "ID reuse count must be greater than zero"));
     }
-    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    validate_range_metadata(path, &bytes)?;
-    let state_a = read_state(path, &bytes, PAGE_SIZE, 1)?;
-    let state_b = read_state(path, &bytes, PAGE_SIZE, 2)?;
-    let selected = select_newest(path, state_a, state_b)?;
-    let header = read_embedded_header(path, &bytes, PAGE_SIZE, selected.page_id)?;
+    let (mut file, _, selected, header) = read_tree_header(path, true)?;
     if header.ids_per_entry != EXPECTED_IDS_PER_ENTRY {
         return Err(invalid(path, 0, "unsupported ID range size"));
     }
-    if header.num_unused_ids == 0 {
-        return Ok(None);
-    }
-
     let root_offset = usize::try_from(selected.root_id)
         .ok()
         .and_then(|id| id.checked_mul(PAGE_SIZE))
         .ok_or_else(|| invalid(path, 0, "ID range root page offset overflow"))?;
-    let mut root = bytes
-        .get(root_offset..root_offset + PAGE_SIZE)
-        .ok_or_else(|| invalid(path, root_offset, "ID range root page is truncated"))?
-        .to_vec();
-    validate_range_root(path, root_offset, &root, selected.root_generation)?;
+    let mut root = read_region(
+        &mut file,
+        path,
+        root_offset as u64,
+        PAGE_SIZE,
+        root_offset,
+        "ID range root page is truncated",
+    )?;
+    let persisted_unused_ids = validate_range_root(
+        path,
+        root_offset,
+        &root,
+        selected.root_generation,
+        header.high_id,
+    )?;
+    validate_unused_id_count(path, selected.page_id, header, persisted_unused_ids)?;
+    if header.num_unused_ids == 0 {
+        return Ok(None);
+    }
     let key_count = read_u32_from(&root, 6) as usize;
     let mut ids = Vec::with_capacity(count);
 
@@ -429,27 +451,318 @@ pub(super) fn prepare_take_free_ids(path: &Path, count: usize) -> Result<Option<
     }))
 }
 
-fn read_state(path: &Path, bytes: &[u8], page_size: usize, page_id: u64) -> Result<TreeState> {
-    let offset = page_size
-        .checked_mul(page_id as usize)
+pub(super) fn prepare_reuse_and_free_ids(
+    path: &Path,
+    reuse_count: usize,
+    freed_ids: &[u64],
+    high_id_limit: u64,
+) -> Result<IdTransactionUpdate> {
+    if reuse_count == 0 && freed_ids.is_empty() {
+        return Err(invalid(path, 0, "ID transaction update cannot be empty"));
+    }
+    let mut freed_ids = freed_ids.to_vec();
+    freed_ids.sort_unstable();
+    if freed_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid(path, 0, "ID free list contains a duplicate ID"));
+    }
+
+    let (mut file, _, selected, header) = read_tree_header(path, true)?;
+    if header.ids_per_entry != EXPECTED_IDS_PER_ENTRY {
+        return Err(invalid(path, 0, "unsupported ID range size"));
+    }
+    if high_id_limit < header.high_id || freed_ids.iter().any(|id| *id >= high_id_limit) {
+        return Err(invalid(
+            path,
+            0,
+            "cannot free an ID at or above the transaction high ID",
+        ));
+    }
+
+    let root_offset = usize::try_from(selected.root_id)
+        .ok()
+        .and_then(|id| id.checked_mul(PAGE_SIZE))
+        .ok_or_else(|| invalid(path, 0, "ID range root page offset overflow"))?;
+    let mut root = read_region(
+        &mut file,
+        path,
+        root_offset as u64,
+        PAGE_SIZE,
+        root_offset,
+        "ID range root page is truncated",
+    )?;
+    let persisted_unused_ids = validate_range_root(
+        path,
+        root_offset,
+        &root,
+        selected.root_generation,
+        header.high_id,
+    )?;
+    validate_unused_id_count(path, selected.page_id, header, persisted_unused_ids)?;
+    let key_count = read_u32_from(&root, 6) as usize;
+    let mut entries = (0..key_count)
+        .map(|position| {
+            let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+            let value_offset = VALUE_AREA_OFFSET + position * VALUE_SIZE;
+            let key = read_u64_from(&root, key_offset);
+            let value: [u8; VALUE_SIZE] = root[value_offset..value_offset + VALUE_SIZE]
+                .try_into()
+                .expect("validated fixed-size ID range value");
+            (key, value)
+        })
+        .collect::<Vec<_>>();
+
+    let mut reused_ids = Vec::with_capacity(reuse_count);
+    for (range_index, value) in &mut entries {
+        if read_u64_from(value, 0) != header.generation {
+            for long_index in 0..LONGS_PER_ENTRY {
+                let commit = read_bitset_long(value, BITSET_COMMIT, long_index);
+                write_bitset_long(value, BITSET_REUSE, long_index, commit);
+                write_bitset_long(value, BITSET_RESERVED, long_index, 0);
+            }
+            value[..8].copy_from_slice(&header.generation.to_be_bytes());
+        }
+        for long_index in 0..LONGS_PER_ENTRY {
+            let mut commit = read_bitset_long(value, BITSET_COMMIT, long_index);
+            let mut reuse = read_bitset_long(value, BITSET_REUSE, long_index);
+            let mut reserved = read_bitset_long(value, BITSET_RESERVED, long_index);
+            let mut available = commit & reuse & !reserved;
+            while available != 0 && reused_ids.len() < reuse_count {
+                let bit_index = available.trailing_zeros() as usize;
+                let offset_in_range = long_index * u64::BITS as usize + bit_index;
+                let id = range_index
+                    .checked_mul(EXPECTED_IDS_PER_ENTRY as u64)
+                    .and_then(|base| base.checked_add(offset_in_range as u64))
+                    .ok_or_else(|| invalid(path, root_offset, "reused ID overflow"))?;
+                let mask = 1_u64 << bit_index;
+                available &= !mask;
+                if id >= header.high_id {
+                    continue;
+                }
+                reused_ids.push(id);
+                commit &= !mask;
+                reuse &= !mask;
+                reserved &= !mask;
+            }
+            write_bitset_long(value, BITSET_COMMIT, long_index, commit);
+            write_bitset_long(value, BITSET_REUSE, long_index, reuse);
+            write_bitset_long(value, BITSET_RESERVED, long_index, reserved);
+            if reused_ids.len() == reuse_count {
+                break;
+            }
+        }
+        if reused_ids.len() == reuse_count {
+            break;
+        }
+    }
+    if reused_ids.len() != reuse_count {
+        return Err(invalid(
+            path,
+            root_offset,
+            "selected reusable ID count changed before commit",
+        ));
+    }
+
+    for id in &freed_ids {
+        let range_index = *id / EXPECTED_IDS_PER_ENTRY as u64;
+        let offset_in_range = (*id % EXPECTED_IDS_PER_ENTRY as u64) as usize;
+        let position = entries.iter().position(|(key, _)| *key == range_index);
+        let position = if let Some(position) = position {
+            position
+        } else {
+            let mut value = [0_u8; VALUE_SIZE];
+            value[..8].copy_from_slice(&header.generation.to_be_bytes());
+            entries.push((range_index, value));
+            entries.len() - 1
+        };
+        let value = &mut entries[position].1;
+        if read_u64_from(value, 0) != header.generation {
+            for long_index in 0..LONGS_PER_ENTRY {
+                let commit = read_bitset_long(value, BITSET_COMMIT, long_index);
+                write_bitset_long(value, BITSET_REUSE, long_index, commit);
+                write_bitset_long(value, BITSET_RESERVED, long_index, 0);
+            }
+            value[..8].copy_from_slice(&header.generation.to_be_bytes());
+        }
+        let long_index = offset_in_range / u64::BITS as usize;
+        let bit_index = offset_in_range % u64::BITS as usize;
+        let mask = 1_u64 << bit_index;
+        let commit = read_bitset_long(value, BITSET_COMMIT, long_index);
+        if commit & mask != 0 {
+            return Err(invalid(
+                path,
+                root_offset,
+                format!("ID {id} is already unused"),
+            ));
+        }
+        write_bitset_long(value, BITSET_COMMIT, long_index, commit | mask);
+        let reuse = read_bitset_long(value, BITSET_REUSE, long_index);
+        write_bitset_long(value, BITSET_REUSE, long_index, reuse | mask);
+        let reserved = read_bitset_long(value, BITSET_RESERVED, long_index);
+        write_bitset_long(value, BITSET_RESERVED, long_index, reserved & !mask);
+    }
+
+    entries.sort_unstable_by_key(|(key, _)| *key as i64);
+    if entries.len() > MAX_KEY_COUNT {
+        return Err(invalid(
+            path,
+            root_offset,
+            "ID range leaf has no capacity for a new key",
+        ));
+    }
+    root[6..10].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+    root[BASE_HEADER_SIZE..VALUE_AREA_OFFSET].fill(0);
+    root[VALUE_AREA_OFFSET..VALUE_AREA_OFFSET + MAX_KEY_COUNT * VALUE_SIZE].fill(0);
+    for (position, (key, value)) in entries.into_iter().enumerate() {
+        let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+        root[key_offset..key_offset + KEY_SIZE].copy_from_slice(&key.to_be_bytes());
+        let value_offset = VALUE_AREA_OFFSET + position * VALUE_SIZE;
+        root[value_offset..value_offset + VALUE_SIZE].copy_from_slice(&value);
+    }
+
+    let num_unused_ids = header
+        .num_unused_ids
+        .checked_sub(reused_ids.len() as u64)
+        .and_then(|count| count.checked_add(freed_ids.len() as u64))
+        .ok_or_else(|| invalid(path, 0, "unused ID count overflow"))?;
+    Ok(IdTransactionUpdate {
+        reused_ids,
+        root_page_offset: root_offset as u64,
+        root_page: root,
+        header_patches: [1_u64, 2_u64].map(|page_id| {
+            (
+                (state_header_offset(PAGE_SIZE, page_id) + 28) as u64,
+                num_unused_ids.to_be_bytes().to_vec(),
+            )
+        }),
+    })
+}
+
+fn read_tree_header(
+    path: &Path,
+    require_range_layout: bool,
+) -> Result<(File, usize, TreeState, IdGeneratorHeader)> {
+    let mut file = File::open(path).map_err(|source| Neo4jStoreError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| Neo4jStoreError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if file_len < META_SIZE as u64 {
+        return Err(invalid(path, 0, "truncated GB+Tree metadata"));
+    }
+    let metadata = read_region(
+        &mut file,
+        path,
+        0,
+        META_SIZE,
+        0,
+        "truncated GB+Tree metadata",
+    )?;
+    let payload_size = read_u32(path, &metadata, 4)? as usize;
+    if payload_size < STATE_SIZE + HEADER_LENGTH_SIZE + ID_HEADER_SIZE {
+        return Err(invalid(path, 4, "invalid GB+Tree payload size"));
+    }
+    if require_range_layout {
+        validate_range_metadata(path, &metadata)?;
+    }
+    let required_len = (payload_size as u64)
+        .checked_mul(3)
+        .ok_or_else(|| invalid(path, 4, "GB+Tree file length overflow"))?;
+    if file_len < required_len {
+        return Err(invalid(
+            path,
+            usize::try_from(file_len).unwrap_or(usize::MAX),
+            "truncated GB+Tree state pages",
+        ));
+    }
+
+    let page_prefix_len = STATE_SIZE + HEADER_LENGTH_SIZE + ID_HEADER_SIZE;
+    let mut pages = Vec::with_capacity(2);
+    for page_id in [1_u64, 2_u64] {
+        let page_offset = (payload_size as u64)
+            .checked_mul(page_id)
+            .ok_or_else(|| invalid(path, 0, "state page offset overflow"))?;
+        pages.push(read_region(
+            &mut file,
+            path,
+            page_offset,
+            page_prefix_len,
+            usize::try_from(page_offset).unwrap_or(usize::MAX),
+            "truncated tree state",
+        )?);
+    }
+    let state_a = read_state(&pages[0], 1);
+    let state_b = read_state(&pages[1], 2);
+    let selected = select_newest(path, state_a, state_b)?;
+    if selected.root_id > selected.last_id {
+        return Err(invalid(
+            path,
+            payload_size * selected.page_id as usize + 8,
+            "ID range tree root page ID is beyond the last allocated page",
+        ));
+    }
+    let selected_index = usize::try_from(selected.page_id - 1).expect("state page is 1 or 2");
+    let page_offset = (payload_size as u64)
+        .checked_mul(selected.page_id)
         .ok_or_else(|| invalid(path, 0, "state page offset overflow"))?;
-    let state = bytes
-        .get(offset..offset + STATE_SIZE)
-        .ok_or_else(|| invalid(path, offset, "truncated tree state"))?;
+    let header = read_embedded_header(path, &pages[selected_index], page_offset, file_len)?;
+    Ok((file, payload_size, selected, header))
+}
+
+fn read_region(
+    file: &mut File,
+    path: &Path,
+    offset: u64,
+    len: usize,
+    invalid_offset: usize,
+    truncated_message: &str,
+) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|source| Neo4jStoreError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut bytes = vec![0_u8; len];
+    let mut actual = 0;
+    while actual < len {
+        match file.read(&mut bytes[actual..]) {
+            Ok(0) => return Err(invalid(path, invalid_offset, truncated_message)),
+            Ok(count) => actual += count,
+            Err(source) if source.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(source) => {
+                return Err(Neo4jStoreError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn read_state(page: &[u8], page_id: u64) -> TreeState {
+    let state = &page[..STATE_SIZE];
     let first = &state[..STATE_FIELDS_SIZE];
     let second = &state[STATE_FIELDS_SIZE..];
     let stable_generation = u32::from_be_bytes(first[0..4].try_into().expect("fixed field"));
     let unstable_generation = u32::from_be_bytes(first[4..8].try_into().expect("fixed field"));
     let empty = first[..56].iter().all(|byte| *byte == 0);
-    Ok(TreeState {
+    TreeState {
         page_id,
         stable_generation,
         unstable_generation,
         root_id: u64::from_be_bytes(first[8..16].try_into().expect("fixed field")),
         root_generation: u64::from_be_bytes(first[16..24].try_into().expect("fixed field")),
+        last_id: u64::from_be_bytes(first[24..32].try_into().expect("fixed field")),
         clean: first[56] == 1,
         valid: first == second && !empty,
-    })
+    }
 }
 
 fn validate_range_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -478,7 +791,8 @@ fn validate_range_root(
     root_offset: usize,
     root: &[u8],
     root_generation: u64,
-) -> Result<()> {
+    high_id: u64,
+) -> Result<u64> {
     if root[0] != TREE_NODE || root[1] & 0x0f != LEAF_NODE || (root[1] >> 4) & 0x0f != DATA_LAYER {
         return Err(invalid(
             path,
@@ -493,11 +807,92 @@ fn validate_range_root(
             "ID range root generation does not match state",
         ));
     }
-    if read_u32_from(root, 6) as usize > MAX_KEY_COUNT {
+    let key_count = read_u32_from(root, 6) as usize;
+    if key_count > MAX_KEY_COUNT {
         return Err(invalid(
             path,
             root_offset + 6,
             "ID range leaf key count exceeds capacity",
+        ));
+    }
+    let mut previous_key = None;
+    let mut persisted_unused_ids = 0_u64;
+    for position in 0..key_count {
+        let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+        let key = read_u64_from(root, key_offset);
+        i64::try_from(key).map_err(|_| {
+            invalid(
+                path,
+                root_offset + key_offset,
+                "ID range leaf contains a negative range key",
+            )
+        })?;
+        if previous_key.is_some_and(|previous| previous >= key) {
+            return Err(invalid(
+                path,
+                root_offset + key_offset,
+                "ID range leaf keys are not strictly increasing",
+            ));
+        }
+        let range_start = key
+            .checked_mul(EXPECTED_IDS_PER_ENTRY as u64)
+            .ok_or_else(|| {
+                invalid(
+                    path,
+                    root_offset + key_offset,
+                    "ID range leaf key overflows the ID space",
+                )
+            })?;
+        if range_start >= high_id {
+            return Err(invalid(
+                path,
+                root_offset + key_offset,
+                "ID range leaf key starts at or above the high ID",
+            ));
+        }
+        let valid_ids = (high_id - range_start).min(EXPECTED_IDS_PER_ENTRY as u64) as usize;
+        let value_offset = VALUE_AREA_OFFSET + position * VALUE_SIZE;
+        let value = &root[value_offset..value_offset + VALUE_SIZE];
+        for long_index in 0..LONGS_PER_ENTRY {
+            let valid_bits = valid_ids
+                .saturating_sub(long_index * u64::BITS as usize)
+                .min(u64::BITS as usize);
+            let valid_mask = match valid_bits {
+                0 => 0,
+                bits if bits == u64::BITS as usize => u64::MAX,
+                bits => (1_u64 << bits) - 1,
+            };
+            for bitset in 0..BITSET_COUNT {
+                if read_bitset_long(value, bitset, long_index) & !valid_mask != 0 {
+                    return Err(invalid(
+                        path,
+                        root_offset + value_offset + bitset_offset(bitset, long_index),
+                        "ID range leaf contains bits at or above the high ID",
+                    ));
+                }
+            }
+            persisted_unused_ids +=
+                read_bitset_long(value, BITSET_COMMIT, long_index).count_ones() as u64;
+        }
+        previous_key = Some(key);
+    }
+    Ok(persisted_unused_ids)
+}
+
+fn validate_unused_id_count(
+    path: &Path,
+    state_page_id: u64,
+    header: IdGeneratorHeader,
+    persisted_unused_ids: u64,
+) -> Result<()> {
+    if header.num_unused_ids != persisted_unused_ids {
+        return Err(invalid(
+            path,
+            state_header_offset(PAGE_SIZE, state_page_id) + 28,
+            format!(
+                "ID header unused count {} does not match {persisted_unused_ids} persisted COMMIT bits",
+                header.num_unused_ids
+            ),
         ));
     }
     Ok(())
@@ -566,22 +961,33 @@ fn select_newest(path: &Path, a: TreeState, b: TreeState) -> Result<TreeState> {
 
 fn read_embedded_header(
     path: &Path,
-    bytes: &[u8],
-    page_size: usize,
-    page_id: u64,
+    page: &[u8],
+    page_offset: u64,
+    file_len: u64,
 ) -> Result<IdGeneratorHeader> {
-    let offset = state_header_offset(page_size, page_id);
-    let header_len = read_u32(path, bytes, offset - HEADER_LENGTH_SIZE)? as usize;
+    let relative_offset = STATE_SIZE + HEADER_LENGTH_SIZE;
+    let absolute_offset = page_offset
+        .checked_add(relative_offset as u64)
+        .ok_or_else(|| invalid(path, 0, "ID header offset overflow"))?;
+    let header_len = read_u32(path, page, STATE_SIZE)? as usize;
     if header_len < ID_HEADER_SIZE {
         return Err(invalid(
             path,
-            offset - HEADER_LENGTH_SIZE,
+            usize::try_from(page_offset + STATE_SIZE as u64).unwrap_or(usize::MAX),
             "truncated ID header",
         ));
     }
-    let header = bytes
-        .get(offset..offset + header_len)
-        .ok_or_else(|| invalid(path, offset, "ID header extends beyond file"))?;
+    let header_end = absolute_offset
+        .checked_add(header_len as u64)
+        .ok_or_else(|| invalid(path, 0, "ID header end offset overflow"))?;
+    if header_end > file_len {
+        return Err(invalid(
+            path,
+            usize::try_from(absolute_offset).unwrap_or(usize::MAX),
+            "ID header extends beyond file",
+        ));
+    }
+    let header = &page[relative_offset..relative_offset + ID_HEADER_SIZE];
     Ok(IdGeneratorHeader {
         high_id: u64::from_be_bytes(header[0..8].try_into().expect("fixed field")),
         highest_written_id: u64::from_be_bytes(header[8..16].try_into().expect("fixed field")),
@@ -622,6 +1028,8 @@ fn unsupported(path: &Path, message: impl Into<String>) -> crate::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn write_state(bytes: &mut [u8], page_size: usize, page_id: usize, unstable: u32) {
@@ -630,6 +1038,7 @@ mod tests {
         fields[0..4].copy_from_slice(&4_u32.to_be_bytes());
         fields[4..8].copy_from_slice(&unstable.to_be_bytes());
         fields[8..16].copy_from_slice(&3_u64.to_be_bytes());
+        fields[24..32].copy_from_slice(&3_u64.to_be_bytes());
         fields[56] = 1;
         bytes[offset..offset + STATE_FIELDS_SIZE].copy_from_slice(&fields);
         bytes[offset + STATE_FIELDS_SIZE..offset + STATE_SIZE].copy_from_slice(&fields);
@@ -693,6 +1102,93 @@ mod tests {
         assert_eq!(header.generation, 2);
         assert_eq!(header.ids_per_entry, 128);
         assert_eq!(header.state_header_offsets, [630, 1142]);
+    }
+
+    #[test]
+    fn reads_headers_and_range_pages_without_loading_a_sparse_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        fs::write(&path, id_range_file(&[])).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(1_u64 << 40).unwrap();
+
+        let header = read(&path).unwrap();
+        assert_eq!(header.high_id, 133);
+        let update = prepare_mark_deleted_and_free(&path, &[4]).unwrap();
+        assert_eq!(update.root_page.len(), PAGE_SIZE);
+    }
+
+    #[test]
+    fn writable_validation_rejects_invalid_range_metadata_and_root_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut bytes = id_range_file(&[]);
+        bytes[8] ^= 1;
+        fs::write(&path, bytes).unwrap();
+
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(error.to_string().contains("layout identifier"));
+
+        let mut value = [0_u8; VALUE_SIZE];
+        value[..8].copy_from_slice(&2_u64.to_be_bytes());
+        fs::write(&path, id_range_file(&[(0, value), (0, value)])).unwrap();
+
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(error.to_string().contains("not strictly increasing"));
+    }
+
+    #[test]
+    fn rejects_a_root_beyond_the_last_allocated_range_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut bytes = id_range_file(&[]);
+        let selected_state_offset = PAGE_SIZE;
+        for copy in [0, STATE_FIELDS_SIZE] {
+            bytes[selected_state_offset + copy + 8..selected_state_offset + copy + 16]
+                .copy_from_slice(&4_u64.to_be_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(error.to_string().contains("last allocated page"));
+    }
+
+    #[test]
+    fn rejects_unused_count_that_disagrees_with_commit_bits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut value = [0_u8; VALUE_SIZE];
+        value[..8].copy_from_slice(&2_u64.to_be_bytes());
+        write_bitset_long(&mut value, BITSET_COMMIT, 0, 1 << 5);
+
+        let mut bytes = id_range_file(&[(0, value)]);
+        fs::write(&path, &bytes).unwrap();
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unused count 0 does not match 1 persisted COMMIT bits"));
+
+        set_num_unused_ids(&mut bytes, 2);
+        fs::write(&path, bytes).unwrap();
+        let error = prepare_take_free_ids(&path, 1).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unused count 2 does not match 1 persisted COMMIT bits"));
+    }
+
+    #[test]
+    fn unused_count_includes_current_generation_ids_that_are_not_reusable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut value = [0_u8; VALUE_SIZE];
+        value[..8].copy_from_slice(&2_u64.to_be_bytes());
+        write_bitset_long(&mut value, BITSET_COMMIT, 0, 1 << 5);
+        write_bitset_long(&mut value, BITSET_RESERVED, 0, 1 << 5);
+        let mut bytes = id_range_file(&[(0, value)]);
+        set_num_unused_ids(&mut bytes, 1);
+        fs::write(&path, bytes).unwrap();
+
+        assert!(prepare_take_free_ids(&path, 1).unwrap().is_none());
     }
 
     #[test]
@@ -769,7 +1265,9 @@ mod tests {
         value[..8].copy_from_slice(&1_u64.to_be_bytes());
         write_bitset_long(&mut value, BITSET_COMMIT, 0, 1 << 5);
         write_bitset_long(&mut value, BITSET_RESERVED, 0, 1 << 5);
-        fs::write(&path, id_range_file(&[(0, value)])).unwrap();
+        let mut bytes = id_range_file(&[(0, value)]);
+        set_num_unused_ids(&mut bytes, 1);
+        fs::write(&path, bytes).unwrap();
 
         let update = prepare_mark_deleted_and_free(&path, &[6]).unwrap();
         let value = &update.root_page[VALUE_AREA_OFFSET..VALUE_AREA_OFFSET + VALUE_SIZE];
@@ -784,7 +1282,9 @@ mod tests {
         );
         assert_eq!(read_bitset_long(value, BITSET_RESERVED, 0), 0);
 
-        fs::write(&path, id_range_file(&[(0, value.try_into().unwrap())])).unwrap();
+        let mut bytes = id_range_file(&[(0, value.try_into().unwrap())]);
+        set_num_unused_ids(&mut bytes, 2);
+        fs::write(&path, bytes).unwrap();
         assert!(prepare_mark_deleted_and_free(&path, &[6])
             .unwrap_err()
             .to_string()
@@ -805,6 +1305,42 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("high ID"));
+    }
+
+    #[test]
+    fn rejects_duplicate_descending_and_negative_range_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut value = [0_u8; VALUE_SIZE];
+        value[..8].copy_from_slice(&2_u64.to_be_bytes());
+
+        for entries in [
+            vec![(0, value), (0, value)],
+            vec![(1, value), (0, value)],
+            vec![(u64::MAX, value)],
+        ] {
+            fs::write(&path, id_range_file(&entries)).unwrap();
+
+            let error = prepare_mark_deleted_and_free(&path, &[4]).unwrap_err();
+            assert!(error.to_string().contains("ID range leaf"));
+        }
+    }
+
+    #[test]
+    fn rejects_range_keys_and_bits_at_or_above_the_high_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut value = [0_u8; VALUE_SIZE];
+        value[..8].copy_from_slice(&2_u64.to_be_bytes());
+
+        fs::write(&path, id_range_file(&[(2, value)])).unwrap();
+        let error = prepare_mark_deleted_and_free(&path, &[4]).unwrap_err();
+        assert!(error.to_string().contains("at or above the high ID"));
+
+        write_bitset_long(&mut value, BITSET_COMMIT, 0, 1 << 5);
+        fs::write(&path, id_range_file(&[(1, value)])).unwrap();
+        let error = prepare_mark_deleted_and_free(&path, &[4]).unwrap_err();
+        assert!(error.to_string().contains("bits at or above the high ID"));
     }
 
     #[test]
@@ -832,6 +1368,34 @@ mod tests {
         assert_eq!(read_bitset_long(value, BITSET_REUSE, 1), 0);
         assert_eq!(update.header_patches[0].1, 1_u64.to_be_bytes());
         assert_eq!(update.header_patches[1].1, 1_u64.to_be_bytes());
+    }
+
+    #[test]
+    fn combines_reuse_free_and_new_high_id_free_in_one_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let mut value = [0_u8; VALUE_SIZE];
+        value[..8].copy_from_slice(&2_u64.to_be_bytes());
+        write_bitset_long(&mut value, BITSET_COMMIT, 0, (1 << 5) | (1 << 6));
+        write_bitset_long(&mut value, BITSET_REUSE, 0, (1 << 5) | (1 << 6));
+        let mut bytes = id_range_file(&[(0, value)]);
+        set_num_unused_ids(&mut bytes, 2);
+        fs::write(&path, bytes).unwrap();
+
+        let update = prepare_reuse_and_free_ids(&path, 1, &[5, 70, 133], 134).unwrap();
+
+        assert_eq!(update.reused_ids, [5]);
+        assert_eq!(update.header_patches[0].1, 4_u64.to_be_bytes());
+        let first = &update.root_page[VALUE_AREA_OFFSET..VALUE_AREA_OFFSET + VALUE_SIZE];
+        assert_eq!(
+            read_bitset_long(first, BITSET_COMMIT, 0),
+            (1 << 5) | (1 << 6)
+        );
+        assert_eq!(read_bitset_long(first, BITSET_COMMIT, 1), 1 << 6);
+        let second =
+            &update.root_page[VALUE_AREA_OFFSET + VALUE_SIZE..VALUE_AREA_OFFSET + 2 * VALUE_SIZE];
+        assert_eq!(read_u64_from(second, 0), 2);
+        assert_eq!(read_bitset_long(second, BITSET_COMMIT, 0), 1 << 5);
     }
 
     #[test]

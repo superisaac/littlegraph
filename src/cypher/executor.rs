@@ -45,7 +45,73 @@ impl Binding {
 
 type Row = BTreeMap<String, Binding>;
 
+const QUERY_CONTROL_COMPARISON_BATCH: usize = 256;
+
+fn controlled_position<T>(
+    storage: &dyn StorageInterface,
+    values: &[T],
+    mut predicate: impl FnMut(&T) -> bool,
+) -> Result<Option<usize>> {
+    for (chunk_index, chunk) in values.chunks(QUERY_CONTROL_COMPARISON_BATCH).enumerate() {
+        storage.check_query_control()?;
+        if let Some(offset) = chunk.iter().position(&mut predicate) {
+            return Ok(Some(chunk_index * QUERY_CONTROL_COMPARISON_BATCH + offset));
+        }
+    }
+    Ok(None)
+}
+
+fn controlled_extend_from_slice<T: Clone>(
+    storage: &dyn StorageInterface,
+    output: &mut Vec<T>,
+    values: &[T],
+) -> Result<()> {
+    for chunk in values.chunks(QUERY_CONTROL_COMPARISON_BATCH) {
+        storage.check_query_control()?;
+        output.extend_from_slice(chunk);
+    }
+    Ok(())
+}
+
+fn controlled_sort_by<T>(
+    storage: &dyn StorageInterface,
+    values: &mut [T],
+    mut compare: impl FnMut(&T, &T) -> Ordering,
+) -> Result<()> {
+    storage.check_query_control()?;
+    let mut comparisons_until_check = QUERY_CONTROL_COMPARISON_BATCH;
+    let mut control_error = None;
+    values.sort_by(|left, right| {
+        if control_error.is_none() {
+            comparisons_until_check -= 1;
+            if comparisons_until_check == 0 {
+                comparisons_until_check = QUERY_CONTROL_COMPARISON_BATCH;
+                if let Err(error) = storage.check_query_control() {
+                    control_error = Some(error);
+                }
+            }
+        }
+        compare(left, right)
+    });
+    match control_error {
+        Some(error) => Err(error),
+        None => storage.check_query_control(),
+    }
+}
+
+fn path_contains_relationship(
+    storage: &dyn StorageInterface,
+    relationships: &[RelationshipId],
+    relationship_id: RelationshipId,
+) -> Result<bool> {
+    Ok(controlled_position(storage, relationships, |existing| {
+        *existing == relationship_id
+    })?
+    .is_some())
+}
+
 pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> Result<QueryResult> {
+    storage.check_query_control()?;
     let match_clauses = plan_match_clauses(&plan);
     for clause in &match_clauses {
         for pattern in &clause.patterns {
@@ -145,9 +211,9 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
     if return_items_include_aggregate(&plan.returns) {
         let mut projected_rows =
             project_aggregate_rows(storage, &rows, &plan.returns, &plan.order_by, params)?;
-        apply_distinct(&mut projected_rows, plan.distinct);
-        apply_skip(&mut projected_rows, plan.skip.as_ref(), params)?;
-        apply_limit(&mut projected_rows, plan.limit.as_ref(), params)?;
+        apply_distinct(storage, &mut projected_rows, plan.distinct)?;
+        apply_skip(storage, &mut projected_rows, plan.skip.as_ref(), params)?;
+        apply_limit(storage, &mut projected_rows, plan.limit.as_ref(), params)?;
         return Ok(QueryResult {
             columns,
             rows: projected_rows,
@@ -163,9 +229,9 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
         .map(|row| project_row(storage, row, &plan.returns, params))
         .collect::<Result<Vec<_>>>()?;
 
-    apply_distinct(&mut rows, plan.distinct);
-    apply_skip(&mut rows, plan.skip.as_ref(), params)?;
-    apply_limit(&mut rows, plan.limit.as_ref(), params)?;
+    apply_distinct(storage, &mut rows, plan.distinct)?;
+    apply_skip(storage, &mut rows, plan.skip.as_ref(), params)?;
+    apply_limit(storage, &mut rows, plan.limit.as_ref(), params)?;
 
     Ok(QueryResult { columns, rows })
 }
@@ -179,6 +245,7 @@ fn apply_call_subquery(
     let mut output_rows = Vec::new();
 
     for row in rows {
+        storage.check_query_control()?;
         let mut imported = Row::new();
         if call.imports.is_empty() {
             imported = row.clone();
@@ -258,10 +325,11 @@ fn apply_call_subquery(
         )?;
         let mut call_rows = call_rows;
         apply_row_order_by(storage, params, &mut call_rows, &call.order_by)?;
-        apply_row_skip(&mut call_rows, call.skip.as_ref(), params)?;
-        apply_row_limit(&mut call_rows, call.limit.as_ref(), params)?;
+        apply_row_skip(storage, &mut call_rows, call.skip.as_ref(), params)?;
+        apply_row_limit(storage, &mut call_rows, call.limit.as_ref(), params)?;
 
         for call_row in call_rows {
+            storage.check_query_control()?;
             let mut output_row = row.clone();
             for (key, value) in call_row {
                 output_row.insert(key, value);
@@ -282,9 +350,11 @@ fn apply_unwind_clause(
     let mut output_rows = Vec::new();
 
     for row in rows {
+        storage.check_query_control()?;
         match evaluate_row_expression(storage, &row, &unwind.expression, params)? {
             Value::List(values) => {
                 for value in values {
+                    storage.check_query_control()?;
                     let mut output_row = row.clone();
                     output_row.insert(unwind.variable.clone(), Binding::Value(value));
                     output_rows.push(output_row);
@@ -317,17 +387,7 @@ fn apply_with_projection(
         .map(|row| project_with_row(storage, params, row, &with.items))
         .collect::<Result<Vec<_>>>()?;
 
-    if with.distinct {
-        let mut seen = Vec::<Row>::new();
-        projected_rows.retain(|row| {
-            if seen.iter().any(|seen_row| seen_row == row) {
-                false
-            } else {
-                seen.push(row.clone());
-                true
-            }
-        });
-    }
+    apply_row_distinct(storage, &mut projected_rows, with.distinct)?;
 
     filter_with_predicate(
         storage,
@@ -336,8 +396,8 @@ fn apply_with_projection(
         with.predicate.as_ref(),
     )?;
     apply_row_order_by(storage, params, &mut projected_rows, &with.order_by)?;
-    apply_row_skip(&mut projected_rows, with.skip.as_ref(), params)?;
-    apply_row_limit(&mut projected_rows, with.limit.as_ref(), params)?;
+    apply_row_skip(storage, &mut projected_rows, with.skip.as_ref(), params)?;
+    apply_row_limit(storage, &mut projected_rows, with.limit.as_ref(), params)?;
 
     Ok(projected_rows)
 }
@@ -359,17 +419,7 @@ fn apply_with_aggregate_projection(
         .map(|group| project_with_aggregate_group(storage, params, group, &with.items))
         .collect::<Result<Vec<_>>>()?;
 
-    if with.distinct {
-        let mut seen = Vec::<Row>::new();
-        projected_rows.retain(|row| {
-            if seen.iter().any(|seen_row| seen_row == row) {
-                false
-            } else {
-                seen.push(row.clone());
-                true
-            }
-        });
-    }
+    apply_row_distinct(storage, &mut projected_rows, with.distinct)?;
 
     filter_with_predicate(
         storage,
@@ -378,8 +428,8 @@ fn apply_with_aggregate_projection(
         with.predicate.as_ref(),
     )?;
     apply_row_order_by(storage, params, &mut projected_rows, &with.order_by)?;
-    apply_row_skip(&mut projected_rows, with.skip.as_ref(), params)?;
-    apply_row_limit(&mut projected_rows, with.limit.as_ref(), params)?;
+    apply_row_skip(storage, &mut projected_rows, with.skip.as_ref(), params)?;
+    apply_row_limit(storage, &mut projected_rows, with.limit.as_ref(), params)?;
 
     Ok(projected_rows)
 }
@@ -405,11 +455,38 @@ fn filter_with_predicate(
     Ok(())
 }
 
-fn apply_row_limit(rows: &mut Vec<Row>, limit: Option<&RowCount>, params: &Params) -> Result<()> {
+fn apply_row_distinct(
+    storage: &dyn StorageInterface,
+    rows: &mut Vec<Row>,
+    distinct: bool,
+) -> Result<()> {
+    if !distinct {
+        return Ok(());
+    }
+
+    let mut seen = Vec::<Row>::new();
+    let mut distinct_rows = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        storage.check_query_control()?;
+        if controlled_position(storage, &seen, |seen_row| seen_row == &row)?.is_none() {
+            seen.push(row.clone());
+            distinct_rows.push(row);
+        }
+    }
+    *rows = distinct_rows;
+    Ok(())
+}
+
+fn apply_row_limit(
+    storage: &dyn StorageInterface,
+    rows: &mut Vec<Row>,
+    limit: Option<&RowCount>,
+    params: &Params,
+) -> Result<()> {
     let Some(limit) = limit else {
         return Ok(());
     };
-    let limit = resolve_row_count("WITH LIMIT", limit, params)?;
+    let limit = resolve_row_count(storage, "WITH LIMIT", limit, params)?;
     rows.truncate(limit);
     Ok(())
 }
@@ -424,9 +501,11 @@ fn apply_row_order_by(
         return Ok(());
     }
 
+    storage.check_query_control()?;
     let mut keyed_rows = rows
         .drain(..)
         .map(|row| {
+            storage.check_query_control()?;
             let keys = order_by
                 .iter()
                 .map(|order_item| {
@@ -438,7 +517,11 @@ fn apply_row_order_by(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    keyed_rows.sort_by(|(_, left_keys), (_, right_keys)| compare_order_keys(left_keys, right_keys));
+    controlled_sort_by(
+        storage,
+        &mut keyed_rows,
+        |(_, left_keys), (_, right_keys)| compare_order_keys(left_keys, right_keys),
+    )?;
     rows.extend(keyed_rows.into_iter().map(|(row, _)| row));
 
     Ok(())
@@ -497,11 +580,16 @@ fn compare_order_keys(
     Ordering::Equal
 }
 
-fn apply_row_skip(rows: &mut Vec<Row>, skip: Option<&RowCount>, params: &Params) -> Result<()> {
+fn apply_row_skip(
+    storage: &dyn StorageInterface,
+    rows: &mut Vec<Row>,
+    skip: Option<&RowCount>,
+    params: &Params,
+) -> Result<()> {
     let Some(skip) = skip else {
         return Ok(());
     };
-    let skip = resolve_row_count("WITH SKIP", skip, params)?;
+    let skip = resolve_row_count(storage, "WITH SKIP", skip, params)?;
     if skip >= rows.len() {
         rows.clear();
     } else {
@@ -569,6 +657,7 @@ fn project_with_row(
     row: Row,
     items: &[ReturnItem],
 ) -> Result<Row> {
+    storage.check_query_control()?;
     let mut projected = Row::new();
 
     for item in items {
@@ -650,10 +739,12 @@ fn apply_match_clause(
         .collect::<Vec<_>>();
 
     for input_row in input_rows {
+        storage.check_query_control()?;
         let mut matched_rows = vec![input_row.clone()];
         for pattern in &clause.patterns {
             let mut next_rows = Vec::new();
             for row in &matched_rows {
+                storage.check_query_control()?;
                 next_rows.extend(match_pattern(storage, params, row, pattern)?);
             }
             matched_rows = next_rows;
@@ -700,6 +791,7 @@ fn match_pattern(
 
     let mut rows = Vec::new();
     for node_id in start_node_ids_for_row(storage, input_row, &pattern.start)? {
+        storage.check_query_control()?;
         let node = storage_node(storage, node_id)?;
         if node_matches(storage, input_row, node, &pattern.start, params)? {
             let mut row = input_row.clone();
@@ -725,6 +817,7 @@ fn match_pattern(
             .then(|| variable_length_path_segment_variable(chain_index));
 
         for row in &rows {
+            storage.check_query_control()?;
             let left_variable = chain.left_variable.as_ref().ok_or_else(|| {
                 Error::Execution("pattern chain is missing a left variable".to_string())
             })?;
@@ -760,6 +853,7 @@ fn match_pattern(
     }
 
     for row in &mut rows {
+        storage.check_query_control()?;
         for variable in &internal_variables {
             row.remove(variable);
         }
@@ -820,6 +914,7 @@ fn match_shortest_path_pattern(
     let mut best_length = None::<usize>;
 
     for start_id in start_node_ids_for_row(storage, input_row, &pattern.start)? {
+        storage.check_query_control()?;
         let start = storage_node(storage, start_id)?;
         if !node_matches(storage, input_row, start, &pattern.start, params)? {
             continue;
@@ -831,6 +926,7 @@ fn match_shortest_path_pattern(
             fixed_length_shortest_paths_from(storage, params, chain, start_id)?
         };
         for path in paths {
+            storage.check_query_control()?;
             let length = path.relationships.len();
             match best_length {
                 Some(best) if length > best => continue,
@@ -928,6 +1024,7 @@ fn match_multi_segment_shortest_path_pattern(
     let mut best_length = None::<usize>;
 
     for mut row in rows {
+        storage.check_query_control()?;
         let length = path_length(&row, &path_variable)?;
         match best_length {
             Some(best) if length > best => continue,
@@ -1055,6 +1152,7 @@ fn shortest_paths_from(
     let mut best_length = known_best;
 
     while let Some(state) = queue.pop_front() {
+        storage.check_query_control()?;
         let depth = state.relationships.len();
         if best_length.is_some_and(|best| depth > best) {
             continue;
@@ -1070,7 +1168,7 @@ fn shortest_paths_from(
         for relationship_id in
             relationship_ids_for_direction(storage, state.node, chain.relationship.direction)
         {
-            if state.relationships.contains(&relationship_id) {
+            if path_contains_relationship(storage, &state.relationships, relationship_id)? {
                 continue;
             }
             let relationship = storage_relationship(storage, relationship_id)?;
@@ -1621,7 +1719,7 @@ fn expand_variable_length_from(
     for relationship_id in
         relationship_ids_for_direction(storage, source_id, chain.relationship.direction)
     {
-        if relationships.contains(&relationship_id) {
+        if path_contains_relationship(storage, relationships, relationship_id)? {
             continue;
         }
 
@@ -1681,12 +1779,10 @@ fn node_matches(
     pattern: &NodePattern,
     params: &Params,
 ) -> Result<bool> {
-    if !pattern
-        .labels
-        .iter()
-        .all(|label| node.labels.iter().any(|node_label| node_label == label))
-    {
-        return Ok(false);
+    for label in &pattern.labels {
+        if controlled_position(storage, &node.labels, |node_label| node_label == label)?.is_none() {
+            return Ok(false);
+        }
     }
 
     properties_match(storage, row, &node.properties, &pattern.properties, params)
@@ -1700,10 +1796,10 @@ fn relationship_matches(
     params: &Params,
 ) -> Result<bool> {
     if !pattern.types.is_empty()
-        && !pattern
-            .types
-            .iter()
-            .any(|relationship_type| relationship_type == &relationship.r#type)
+        && controlled_position(storage, &pattern.types, |relationship_type| {
+            relationship_type == &relationship.r#type
+        })?
+        .is_none()
     {
         return Ok(false);
     }
@@ -1854,6 +1950,7 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
             step.as_ref()
                 .map(|step| evaluate_expression(step, params))
                 .transpose()?,
+            None,
         ),
         Expression::ListIndex { value, index } => evaluate_list_index_value(
             evaluate_expression(value, params)?,
@@ -2039,7 +2136,7 @@ fn evaluate_static_predicate(predicate: &Predicate, params: &Params) -> Result<b
         Predicate::In { item, list } => {
             let item = evaluate_expression(item, params)?;
             let list_value = evaluate_expression(list, params)?;
-            evaluate_in_predicate(list, &item, &list_value)
+            evaluate_in_predicate(list, &item, &list_value, None)
         }
         Predicate::StringMatch {
             left,
@@ -2106,6 +2203,7 @@ fn evaluate_row_expression(
     expression: &Expression,
     params: &Params,
 ) -> Result<Value> {
+    storage.check_query_control()?;
     match expression {
         Expression::Literal(value) => Ok(value.clone()),
         Expression::Parameter(name) => params
@@ -2213,6 +2311,7 @@ fn evaluate_row_expression(
             step.as_ref()
                 .map(|step| evaluate_row_expression(storage, row, step, params))
                 .transpose()?,
+            Some(storage),
         ),
         Expression::ListIndex { value, index } => evaluate_list_index_value(
             evaluate_row_expression(storage, row, value, params)?,
@@ -2573,7 +2672,12 @@ fn evaluate_tail_value(value: Value) -> Result<Value> {
     }
 }
 
-fn evaluate_range_value(start: Value, end: Value, step: Option<Value>) -> Result<Value> {
+fn evaluate_range_value(
+    start: Value,
+    end: Value,
+    step: Option<Value>,
+    storage: Option<&dyn StorageInterface>,
+) -> Result<Value> {
     if matches!(start, Value::Null)
         || matches!(end, Value::Null)
         || step
@@ -2612,6 +2716,11 @@ fn evaluate_range_value(start: Value, end: Value, step: Option<Value>) -> Result
     let mut current = start;
     if step > 0 {
         while current <= end {
+            if values.len() % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+                if let Some(storage) = storage {
+                    storage.check_query_control()?;
+                }
+            }
             values.push(Value::Integer(current));
             let Some(next) = current.checked_add(step) else {
                 break;
@@ -2620,6 +2729,11 @@ fn evaluate_range_value(start: Value, end: Value, step: Option<Value>) -> Result
         }
     } else {
         while current >= end {
+            if values.len() % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+                if let Some(storage) = storage {
+                    storage.check_query_control()?;
+                }
+            }
             values.push(Value::Integer(current));
             let Some(next) = current.checked_add(step) else {
                 break;
@@ -3200,6 +3314,7 @@ fn evaluate_predicate(
     predicate: &Predicate,
     params: &Params,
 ) -> Result<bool> {
+    storage.check_query_control()?;
     match predicate {
         Predicate::Comparison {
             left,
@@ -3213,7 +3328,7 @@ fn evaluate_predicate(
         Predicate::In { item, list } => {
             let item = evaluate_row_expression(storage, row, item, params)?;
             let list_value = evaluate_row_expression(storage, row, list, params)?;
-            evaluate_in_predicate(list, &item, &list_value)
+            evaluate_in_predicate(list, &item, &list_value, Some(storage))
         }
         Predicate::StringMatch {
             left,
@@ -3510,7 +3625,7 @@ fn evaluate_row_predicate_with_local(
                 evaluate_row_expression_with_local(storage, row, item, variable, value, params)?;
             let list_value =
                 evaluate_row_expression_with_local(storage, row, list, variable, value, params)?;
-            evaluate_in_predicate(list, &item, &list_value)
+            evaluate_in_predicate(list, &item, &list_value, Some(storage))
         }
         Predicate::StringMatch {
             left,
@@ -3603,7 +3718,7 @@ fn evaluate_predicate_with_local(
         Predicate::In { item, list } => {
             let item = evaluate_expression_with_local(item, variable, value, params)?;
             let list_value = evaluate_expression_with_local(list, variable, value, params)?;
-            evaluate_in_predicate(list, &item, &list_value)
+            evaluate_in_predicate(list, &item, &list_value, None)
         }
         Predicate::StringMatch {
             left,
@@ -3778,7 +3893,12 @@ fn compare_values(left: &Value, operator: ComparisonOperator, right: &Value) -> 
     }
 }
 
-fn evaluate_in_predicate(list_expression: &Expression, item: &Value, list: &Value) -> Result<bool> {
+fn evaluate_in_predicate(
+    list_expression: &Expression,
+    item: &Value,
+    list: &Value,
+    storage: Option<&dyn StorageInterface>,
+) -> Result<bool> {
     let Value::List(values) = list else {
         let detail = match list_expression {
             Expression::Parameter(name) => format!("IN parameter `{name}` must be a list"),
@@ -3787,7 +3907,15 @@ fn evaluate_in_predicate(list_expression: &Expression, item: &Value, list: &Valu
         return Err(Error::Validation(detail));
     };
 
-    Ok(values.iter().any(|value| values_equal_for_in(item, value)))
+    for chunk in values.chunks(QUERY_CONTROL_COMPARISON_BATCH) {
+        if let Some(storage) = storage {
+            storage.check_query_control()?;
+        }
+        if chunk.iter().any(|value| values_equal_for_in(item, value)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn values_equal_for_in(left: &Value, right: &Value) -> bool {
@@ -3831,20 +3959,26 @@ fn numeric_ordering(left: &Value, right: &Value) -> Option<Ordering> {
     }
 }
 
-fn apply_distinct(rows: &mut Vec<Record>, distinct: bool) {
+fn apply_distinct(
+    storage: &dyn StorageInterface,
+    rows: &mut Vec<Record>,
+    distinct: bool,
+) -> Result<()> {
     if !distinct {
-        return;
+        return Ok(());
     }
 
     let mut seen = Vec::<Vec<Value>>::new();
-    rows.retain(|row| {
-        if seen.iter().any(|values| values == &row.values) {
-            false
-        } else {
+    let mut distinct_rows = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        storage.check_query_control()?;
+        if controlled_position(storage, &seen, |values| values == &row.values)?.is_none() {
             seen.push(row.values.clone());
-            true
+            distinct_rows.push(row);
         }
-    });
+    }
+    *rows = distinct_rows;
+    Ok(())
 }
 
 fn apply_order_by(
@@ -3915,20 +4049,30 @@ fn value_sort_key(value: &Value) -> (u8, String) {
     (rank, format!("{value:?}"))
 }
 
-fn apply_limit(rows: &mut Vec<Record>, limit: Option<&RowCount>, params: &Params) -> Result<()> {
+fn apply_limit(
+    storage: &dyn StorageInterface,
+    rows: &mut Vec<Record>,
+    limit: Option<&RowCount>,
+    params: &Params,
+) -> Result<()> {
     let Some(limit) = limit else {
         return Ok(());
     };
-    let limit = resolve_row_count("LIMIT", limit, params)?;
+    let limit = resolve_row_count(storage, "LIMIT", limit, params)?;
     rows.truncate(limit);
     Ok(())
 }
 
-fn apply_skip(rows: &mut Vec<Record>, skip: Option<&RowCount>, params: &Params) -> Result<()> {
+fn apply_skip(
+    storage: &dyn StorageInterface,
+    rows: &mut Vec<Record>,
+    skip: Option<&RowCount>,
+    params: &Params,
+) -> Result<()> {
     let Some(skip) = skip else {
         return Ok(());
     };
-    let skip = resolve_row_count("SKIP", skip, params)?;
+    let skip = resolve_row_count(storage, "SKIP", skip, params)?;
     if skip >= rows.len() {
         rows.clear();
     } else {
@@ -3937,7 +4081,12 @@ fn apply_skip(rows: &mut Vec<Record>, skip: Option<&RowCount>, params: &Params) 
     Ok(())
 }
 
-fn resolve_row_count(name: &str, row_count: &RowCount, params: &Params) -> Result<usize> {
+fn resolve_row_count(
+    storage: &dyn StorageInterface,
+    name: &str,
+    row_count: &RowCount,
+    params: &Params,
+) -> Result<usize> {
     match row_count {
         RowCount::Literal(value) => usize_row_count(name, *value),
         RowCount::InvalidLiteral(value) => Err(Error::Validation(format!(
@@ -3954,12 +4103,14 @@ fn resolve_row_count(name: &str, row_count: &RowCount, params: &Params) -> Resul
                 ))),
             }
         }
-        RowCount::Expression(expression) => match evaluate_expression(expression, params)? {
-            Value::Integer(value) => usize_row_count(name, value),
-            _ => Err(Error::Validation(format!(
-                "{name} expression must be a non-negative integer"
-            ))),
-        },
+        RowCount::Expression(expression) => {
+            match evaluate_row_expression(storage, &Row::new(), expression, params)? {
+                Value::Integer(value) => usize_row_count(name, value),
+                _ => Err(Error::Validation(format!(
+                    "{name} expression must be a non-negative integer"
+                ))),
+            }
+        }
     }
 }
 
@@ -4010,8 +4161,12 @@ fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -
                     "variable-length path segment is not bound".to_string(),
                 ));
             };
-            relationships.extend(segment.relationships.iter().copied());
-            nodes.extend(segment.nodes.iter().skip(1).copied());
+            controlled_extend_from_slice(storage, &mut relationships, &segment.relationships)?;
+            controlled_extend_from_slice(
+                storage,
+                &mut nodes,
+                segment.nodes.get(1..).unwrap_or_default(),
+            )?;
             continue;
         }
         let relationship_variable = chain.relationship.variable.as_ref().ok_or_else(|| {
@@ -4028,7 +4183,6 @@ fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -
         nodes.push(bound_node(row, node_variable)?);
     }
 
-    let _ = storage;
     bind(
         row,
         variable,
@@ -4137,6 +4291,7 @@ fn project_row(
     returns: &[ReturnItem],
     params: &Params,
 ) -> Result<Record> {
+    storage.check_query_control()?;
     returns
         .iter()
         .map(|item| project_item(storage, row, item, params))
@@ -4218,7 +4373,7 @@ fn project_aggregate_rows(
         .map(|group| aggregate_projection(storage, group, returns, order_by, params))
         .collect::<Result<Vec<_>>>()?;
 
-    sort_aggregate_projections(&mut projections, order_by);
+    sort_aggregate_projections(storage, &mut projections, order_by)?;
 
     Ok(projections
         .into_iter()
@@ -4233,23 +4388,25 @@ fn aggregate_groups(
     params: &Params,
 ) -> Result<Vec<AggregateGroup>> {
     if group_items.is_empty() {
+        let mut group_rows = Vec::with_capacity(rows.len());
+        controlled_extend_from_slice(storage, &mut group_rows, rows)?;
         return Ok(vec![AggregateGroup {
             key_values: Vec::new(),
-            rows: rows.to_vec(),
+            rows: group_rows,
         }]);
     }
 
     let mut groups = Vec::<AggregateGroup>::new();
     for row in rows {
+        storage.check_query_control()?;
         let key_values = group_items
             .iter()
             .map(|item| project_item(storage, row, item, params))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|group| group.key_values == key_values)
+        if let Some(index) =
+            controlled_position(storage, &groups, |group| group.key_values == key_values)?
         {
-            group.rows.push(row.clone());
+            groups[index].rows.push(row.clone());
         } else {
             groups.push(AggregateGroup {
                 key_values,
@@ -4395,8 +4552,12 @@ fn aggregate_order_column_index(item: &ReturnItem, returns: &[ReturnItem]) -> Op
     })
 }
 
-fn sort_aggregate_projections(projections: &mut [AggregateProjection], order_by: &[OrderItem]) {
-    projections.sort_by(|left, right| {
+fn sort_aggregate_projections(
+    storage: &dyn StorageInterface,
+    projections: &mut [AggregateProjection],
+    order_by: &[OrderItem],
+) -> Result<()> {
+    controlled_sort_by(storage, projections, |left, right| {
         for (index, order_item) in order_by.iter().enumerate() {
             let ordering =
                 compare_sort_values(&left.order_values[index], &right.order_values[index]);
@@ -4410,7 +4571,7 @@ fn sort_aggregate_projections(projections: &mut [AggregateProjection], order_by:
         }
 
         Ordering::Equal
-    });
+    })
 }
 
 fn count_value(
@@ -4421,33 +4582,42 @@ fn count_value(
 ) -> Result<i64> {
     let count = match expression {
         ReturnExpression::CountStar => rows.len(),
-        ReturnExpression::CountDistinctStar => rows
-            .iter()
-            .fold(Vec::<Row>::new(), |mut seen, row| {
-                if !seen.iter().any(|existing| existing == row) {
+        ReturnExpression::CountDistinctStar => {
+            let mut seen = Vec::<Row>::new();
+            for row in rows {
+                storage.check_query_control()?;
+                if controlled_position(storage, &seen, |existing| existing == row)?.is_none() {
                     seen.push(row.clone());
                 }
-                seen
-            })
-            .len(),
-        ReturnExpression::CountVariable(variable) => rows
-            .iter()
-            .filter(|row| matches!(row.get(variable), Some(binding) if !binding.is_null()))
-            .count(),
-        ReturnExpression::CountDistinctVariable(variable) => rows
-            .iter()
-            .filter_map(|row| row.get(variable))
-            .filter(|binding| !binding.is_null())
-            .map(|binding| binding_value_from_binding(storage, binding))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .fold(Vec::<Value>::new(), |mut seen, value| {
-                if !seen.iter().any(|existing| existing == &value) {
+            }
+            seen.len()
+        }
+        ReturnExpression::CountVariable(variable) => {
+            let mut count = 0;
+            for row in rows {
+                storage.check_query_control()?;
+                count +=
+                    usize::from(matches!(row.get(variable), Some(binding) if !binding.is_null()));
+            }
+            count
+        }
+        ReturnExpression::CountDistinctVariable(variable) => {
+            let mut seen = Vec::<Value>::new();
+            for row in rows {
+                storage.check_query_control()?;
+                let Some(binding) = row.get(variable) else {
+                    continue;
+                };
+                if binding.is_null() {
+                    continue;
+                }
+                let value = binding_value_from_binding(storage, binding)?;
+                if controlled_position(storage, &seen, |existing| existing == &value)?.is_none() {
                     seen.push(value);
                 }
-                seen
-            })
-            .len(),
+            }
+            seen.len()
+        }
         ReturnExpression::CountProperty { variable, key } => {
             count_property_values(storage, rows, variable, key)?
         }
@@ -4510,6 +4680,7 @@ fn count_property_values(
     key: &str,
 ) -> Result<usize> {
     rows.iter().try_fold(0, |count, row| {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             return Ok(count);
         };
@@ -4526,11 +4697,14 @@ fn count_distinct_property_values(
 ) -> Result<usize> {
     let mut seen = Vec::new();
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
         let value = binding_property_value(storage, binding, key)?;
-        if value != Value::Null && !seen.contains(&value) {
+        if value != Value::Null
+            && controlled_position(storage, &seen, |existing| existing == &value)?.is_none()
+        {
             seen.push(value);
         }
     }
@@ -4558,7 +4732,9 @@ fn count_distinct_expression_values(
     let mut seen = Vec::new();
     for row in rows {
         let value = evaluate_row_expression(storage, row, expression, params)?;
-        if value != Value::Null && !seen.iter().any(|existing| existing == &value) {
+        if value != Value::Null
+            && controlled_position(storage, &seen, |existing| existing == &value)?.is_none()
+        {
             seen.push(value);
         }
     }
@@ -4576,6 +4752,7 @@ fn sum_property_value(
     let mut saw_float = false;
 
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
@@ -4683,6 +4860,7 @@ fn avg_property_value(
     let mut count = 0_usize;
 
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
@@ -4774,7 +4952,9 @@ fn distinct_expression_values(
     let mut values = Vec::new();
     for row in rows {
         let value = evaluate_row_expression(storage, row, expression, params)?;
-        if value != Value::Null && !values.iter().any(|existing| existing == &value) {
+        if value != Value::Null
+            && controlled_position(storage, &values, |existing| existing == &value)?.is_none()
+        {
             values.push(value);
         }
     }
@@ -4797,6 +4977,7 @@ fn min_max_property_value(
     let mut selected = None::<Value>;
 
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
@@ -4862,6 +5043,7 @@ fn collect_property_value(
 ) -> Result<Value> {
     let mut values = Vec::new();
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
@@ -4878,12 +5060,17 @@ fn collect_variable_value(
     rows: &[Row],
     variable: &str,
 ) -> Result<Value> {
-    rows.iter()
-        .filter_map(|row| row.get(variable))
-        .filter(|binding| !binding.is_null())
-        .map(|binding| binding_value_from_binding(storage, binding))
-        .collect::<Result<Vec<_>>>()
-        .map(Value::List)
+    let mut values = Vec::new();
+    for row in rows {
+        storage.check_query_control()?;
+        let Some(binding) = row.get(variable) else {
+            continue;
+        };
+        if !binding.is_null() {
+            values.push(binding_value_from_binding(storage, binding)?);
+        }
+    }
+    Ok(Value::List(values))
 }
 
 fn collect_distinct_variable_value(
@@ -4893,6 +5080,7 @@ fn collect_distinct_variable_value(
 ) -> Result<Value> {
     let mut values = Vec::new();
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
@@ -4900,7 +5088,7 @@ fn collect_distinct_variable_value(
             continue;
         }
         let value = binding_value_from_binding(storage, binding)?;
-        if !values.iter().any(|existing| existing == &value) {
+        if controlled_position(storage, &values, |existing| existing == &value)?.is_none() {
             values.push(value);
         }
     }
@@ -4929,7 +5117,9 @@ fn collect_distinct_expression_value(
     let mut values = Vec::new();
     for row in rows {
         let value = evaluate_row_expression(storage, row, expression, params)?;
-        if value != Value::Null && !values.iter().any(|existing| existing == &value) {
+        if value != Value::Null
+            && controlled_position(storage, &values, |existing| existing == &value)?.is_none()
+        {
             values.push(value);
         }
     }
@@ -4944,11 +5134,14 @@ fn collect_distinct_property_value(
 ) -> Result<Value> {
     let mut values = Vec::new();
     for row in rows {
+        storage.check_query_control()?;
         let Some(binding) = row.get(variable) else {
             continue;
         };
         let value = binding_property_value(storage, binding, key)?;
-        if value != Value::Null && !values.iter().any(|existing| existing == &value) {
+        if value != Value::Null
+            && controlled_position(storage, &values, |existing| existing == &value)?.is_none()
+        {
             values.push(value);
         }
     }
@@ -5905,6 +6098,7 @@ fn path_value(storage: &dyn StorageInterface, path: &PathBinding) -> Result<Valu
 }
 
 fn storage_node(storage: &dyn StorageInterface, node_id: NodeId) -> Result<&Node> {
+    storage.check_query_control()?;
     storage
         .node(node_id)
         .ok_or_else(|| Error::Execution(format!("missing node id {node_id}")))
@@ -5914,7 +6108,407 @@ fn storage_relationship(
     storage: &dyn StorageInterface,
     relationship_id: RelationshipId,
 ) -> Result<&Relationship> {
+    storage.check_query_control()?;
     storage
         .relationship(relationship_id)
         .ok_or_else(|| Error::Execution(format!("missing relationship id {relationship_id}")))
+}
+
+#[cfg(test)]
+mod query_control_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    struct CancellingStorage {
+        checks: Cell<usize>,
+        cancel_at: usize,
+    }
+
+    impl StorageInterface for CancellingStorage {
+        fn check_query_control(&self) -> Result<()> {
+            let checks = self.checks.get() + 1;
+            self.checks.set(checks);
+            if checks >= self.cancel_at {
+                Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn node_ids(&self) -> Vec<NodeId> {
+            Vec::new()
+        }
+
+        fn node(&self, _id: NodeId) -> Option<&Node> {
+            None
+        }
+
+        fn relationship(&self, _id: RelationshipId) -> Option<&Relationship> {
+            None
+        }
+
+        fn outgoing_relationships(&self, _id: NodeId) -> &[RelationshipId] {
+            &[]
+        }
+
+        fn incoming_relationships(&self, _id: NodeId) -> &[RelationshipId] {
+            &[]
+        }
+
+        fn nodes_with_label(&self, _label: &str) -> &[NodeId] {
+            &[]
+        }
+
+        fn node_by_external_id(&self, _external_id: &str) -> Option<NodeId> {
+            None
+        }
+
+        fn relationship_by_external_id(&self, _external_id: &str) -> Option<RelationshipId> {
+            None
+        }
+    }
+
+    #[test]
+    fn interrupts_range_generation_at_a_batch_boundary() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+
+        assert!(matches!(
+            evaluate_range_value(
+                Value::Integer(1),
+                Value::Integer(1_000_000),
+                None,
+                Some(&storage),
+            ),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_range_generation_in_row_count_expressions() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 6,
+        };
+        let row_count = RowCount::Expression(Expression::Size(Box::new(Expression::Range {
+            start: Box::new(Expression::Literal(Value::Integer(1))),
+            end: Box::new(Expression::Literal(Value::Integer(1_000_000))),
+            step: None,
+        })));
+
+        assert!(matches!(
+            resolve_row_count(&storage, "LIMIT", &row_count, &Params::new()),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_distinct_materialization_between_rows() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let mut records = (0..3)
+            .map(|value| Record {
+                values: vec![Value::Integer(value)],
+            })
+            .collect();
+
+        assert!(matches!(
+            apply_distinct(&storage, &mut records, true),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let mut rows = (0..3)
+            .map(|value| {
+                BTreeMap::from([("value".to_owned(), Binding::Value(Value::Integer(value)))])
+            })
+            .collect();
+        assert!(matches!(
+            apply_row_distinct(&storage, &mut rows, true),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_long_distinct_comparison_searches() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let values = (0..(QUERY_CONTROL_COMPARISON_BATCH * 3))
+            .map(|value| Value::Integer(value as i64))
+            .collect::<Vec<_>>();
+
+        assert!(matches!(
+            controlled_position(&storage, &values, |value| value == &Value::Integer(-1)),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_ordering_during_comparison_batches() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let mut values = (0..QUERY_CONTROL_COMPARISON_BATCH * 4)
+            .rev()
+            .collect::<Vec<_>>();
+
+        assert!(matches!(
+            controlled_sort_by(&storage, &mut values, Ord::cmp),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn interrupts_variable_only_with_projection_between_rows() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let rows = (0..3)
+            .map(|value| Row::from([("value".to_owned(), Binding::Value(Value::Integer(value)))]))
+            .collect();
+        let projection = crate::cypher::planner::PlannedWithProjection {
+            distinct: false,
+            items: vec![ReturnItem {
+                expression: ReturnExpression::Variable("value".to_owned()),
+                alias: None,
+            }],
+            predicate: None,
+            order_by: Vec::new(),
+            skip: None,
+            limit: None,
+        };
+
+        assert!(matches!(
+            apply_with_projection(&storage, &Params::new(), rows, &projection),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_storage_independent_predicates_between_rows() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let mut rows = vec![Row::new(); 3];
+        let predicate = Predicate::Exists(Operand::Literal(Value::Integer(1)));
+
+        assert!(matches!(
+            filter_with_predicate(&storage, &Params::new(), &mut rows, Some(&predicate),),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_long_relationship_path_cycle_scans() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let relationships = (0..QUERY_CONTROL_COMPARISON_BATCH * 3).collect::<Vec<_>>();
+
+        assert!(matches!(
+            path_contains_relationship(&storage, &relationships, usize::MAX),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_long_entity_metadata_scans() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let node = Node {
+            id: 0,
+            external_id: "node".to_owned(),
+            labels: (0..QUERY_CONTROL_COMPARISON_BATCH * 3)
+                .map(|index| format!("Label{index}"))
+                .collect(),
+            properties: Default::default(),
+        };
+        let node_pattern = NodePattern {
+            variable: None,
+            labels: vec!["Missing".to_owned()],
+            properties: Vec::new(),
+        };
+
+        assert!(matches!(
+            node_matches(&storage, &Row::new(), &node, &node_pattern, &Params::new()),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let relationship = Relationship {
+            id: 0,
+            external_id: "relationship".to_owned(),
+            start: 0,
+            end: 1,
+            r#type: "Missing".to_owned(),
+            properties: Default::default(),
+        };
+        let relationship_pattern = RelationshipPattern {
+            variable: None,
+            types: (0..QUERY_CONTROL_COMPARISON_BATCH * 3)
+                .map(|index| format!("Type{index}"))
+                .collect(),
+            direction: Direction::Outgoing,
+            variable_length: false,
+            min_hops: 1,
+            max_hops: Some(1),
+            properties: Vec::new(),
+        };
+
+        assert!(matches!(
+            relationship_matches(
+                &storage,
+                &Row::new(),
+                &relationship,
+                &relationship_pattern,
+                &Params::new(),
+            ),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_scalar_aggregate_row_scans() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let rows = (0..3)
+            .map(|value| Row::from([("value".to_owned(), Binding::Value(Value::Integer(value)))]))
+            .collect::<Vec<_>>();
+
+        assert!(matches!(
+            collect_variable_value(&storage, &rows, "value"),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let missing_rows = vec![Row::new(), Row::new(), Row::new()];
+        assert!(matches!(
+            sum_property_value(&storage, &missing_rows, "missing", "property"),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_global_aggregate_group_materialization() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let rows = vec![Row::new(); QUERY_CONTROL_COMPARISON_BATCH * 3];
+
+        assert!(matches!(
+            aggregate_groups(&storage, &rows, &[], &Params::new()),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_variable_length_path_assembly() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let relationship_count = QUERY_CONTROL_COMPARISON_BATCH * 3;
+        let mut row = Row::from([
+            ("start".to_owned(), Binding::Node(0)),
+            (
+                variable_length_path_segment_variable(0),
+                Binding::Path(PathBinding {
+                    nodes: (0..=relationship_count).collect(),
+                    relationships: (0..relationship_count).collect(),
+                }),
+            ),
+        ]);
+        let pattern = Pattern {
+            variable: Some("path".to_owned()),
+            shortest_path: None,
+            start: NodePattern {
+                variable: Some("start".to_owned()),
+                labels: Vec::new(),
+                properties: Vec::new(),
+            },
+            chains: vec![crate::cypher::ast::PatternChain {
+                left_variable: Some("start".to_owned()),
+                relationship: RelationshipPattern {
+                    variable: None,
+                    types: Vec::new(),
+                    direction: Direction::Outgoing,
+                    variable_length: true,
+                    min_hops: 1,
+                    max_hops: None,
+                    properties: Vec::new(),
+                },
+                node: NodePattern {
+                    variable: Some("end".to_owned()),
+                    labels: Vec::new(),
+                    properties: Vec::new(),
+                },
+            }],
+        };
+
+        assert!(matches!(
+            bind_path(&storage, &mut row, &pattern),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+        assert!(!row.contains_key("path"));
+    }
+
+    #[test]
+    fn interrupts_long_in_predicate_scans() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let list = Value::List(
+            (0..(QUERY_CONTROL_COMPARISON_BATCH * 3))
+                .map(|value| Value::Integer(value as i64))
+                .collect(),
+        );
+        let expression = Expression::Literal(list.clone());
+
+        assert!(matches!(
+            evaluate_in_predicate(&expression, &Value::Integer(-1), &list, Some(&storage),),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
 }

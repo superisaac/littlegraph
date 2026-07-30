@@ -1,11 +1,42 @@
 use crate::error::{Error, Result};
-use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
+use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableSavepoint, Neo4jWritableStorage};
 use crate::storage_interface::{StorageInterface, TransactionalStorage, WritableStorage};
 
 #[derive(Debug)]
 pub(crate) enum Neo4jBackend {
     ReadOnly(Box<Neo4jStorage>),
     Writable(Box<Neo4jWritableStorage>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Neo4jBackendSavepoint {
+    ReadOnly,
+    Writable(Box<Neo4jWritableSavepoint>),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WorkspaceUsage {
+    pub(crate) bytes: usize,
+    pub(crate) records: usize,
+}
+
+impl WorkspaceUsage {
+    pub(crate) fn checked_add(self, other: Self) -> Result<Self> {
+        Ok(Self {
+            bytes: self
+                .bytes
+                .checked_add(other.bytes)
+                .ok_or(Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit,
+                ))?,
+            records: self
+                .records
+                .checked_add(other.records)
+                .ok_or(Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit,
+                ))?,
+        })
+    }
 }
 
 impl Neo4jBackend {
@@ -29,9 +60,15 @@ impl Neo4jBackend {
         matches!(self, Self::Writable(_))
     }
 
-    pub(crate) fn begin_transaction(&mut self) -> Result<()> {
+    pub(crate) fn begin_transaction(
+        &mut self,
+        max_workspace_bytes: Option<usize>,
+        max_records: Option<usize>,
+    ) -> Result<()> {
         if let Self::Writable(storage) = self {
+            storage.validate_workspace_limits(max_workspace_bytes)?;
             storage.begin_transaction()?;
+            storage.set_workspace_limits(max_workspace_bytes, max_records)?;
         }
         Ok(())
     }
@@ -53,6 +90,56 @@ impl Neo4jBackend {
     pub(crate) fn mark_transaction_failed(&mut self) {
         if let Self::Writable(storage) = self {
             storage.mark_transaction_failed();
+        }
+    }
+
+    pub(crate) fn savepoint(&self) -> Result<Neo4jBackendSavepoint> {
+        match self {
+            Self::ReadOnly(_) => Ok(Neo4jBackendSavepoint::ReadOnly),
+            Self::Writable(storage) => storage
+                .savepoint()
+                .map(Box::new)
+                .map(Neo4jBackendSavepoint::Writable),
+        }
+    }
+
+    pub(crate) fn rollback_to_savepoint(
+        &mut self,
+        savepoint: &Neo4jBackendSavepoint,
+    ) -> Result<()> {
+        match (self, savepoint) {
+            (Self::ReadOnly(_), Neo4jBackendSavepoint::ReadOnly) => Ok(()),
+            (Self::Writable(storage), Neo4jBackendSavepoint::Writable(savepoint)) => {
+                storage.rollback_to_savepoint(savepoint)
+            }
+            _ => Err(Error::Transaction(
+                crate::TransactionErrorKind::InvalidSavepoint,
+            )),
+        }
+    }
+
+    pub(crate) fn workspace_usage(&self) -> Result<WorkspaceUsage> {
+        match self {
+            Self::ReadOnly(_) => Ok(WorkspaceUsage::default()),
+            Self::Writable(storage) => storage.workspace_usage(),
+        }
+    }
+
+    pub(crate) fn set_workspace_limits(
+        &mut self,
+        max_workspace_bytes: Option<usize>,
+        max_records: Option<usize>,
+    ) -> Result<()> {
+        if let Self::Writable(storage) = self {
+            storage.set_workspace_limits(max_workspace_bytes, max_records)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn savepoint_usage(&self) -> Result<WorkspaceUsage> {
+        match self {
+            Self::ReadOnly(_) => Ok(WorkspaceUsage::default()),
+            Self::Writable(storage) => storage.savepoint_usage(),
         }
     }
 }

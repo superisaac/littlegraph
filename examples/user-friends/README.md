@@ -5,12 +5,13 @@
 From the repository root, import it into a new writable store:
 
 ```bash
-cargo run -- examples/user-friends/friends -c examples/user-friends/graph.cyp
+cargo run -- examples/user-friends/friends < examples/user-friends/graph.cyp
 ```
 
 If `examples/user-friends/friends` does not exist or is empty, littlegraph
-initializes it automatically. The command executes every Cypher statement and
-then exits.
+initializes it automatically. The script wraps the import in `:begin` and
+`:commit`, so every Cypher statement is committed atomically before the
+process exits.
 
 Open the same store in the writable console:
 
@@ -26,8 +27,6 @@ RETURN u.name, friend.name
 ORDER BY u.name, friend.name;
 ```
 
-The script can also be provided through standard input:
-
-```bash
-cargo run -- examples/user-friends/friends -c - < examples/user-friends/graph.cyp
-```
+To discard an explicit script transaction, end it with `:rollback` instead of
+`:commit`. Reaching end of input without either directive also rolls the
+transaction back and returns a failing process exit status.

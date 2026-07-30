@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -9,6 +9,8 @@ const TRANSACTION_LOG_PREFIX: &str = "neostore.transaction.db.";
 const LOG_HEADER_SIZE: usize = 128;
 const CHECKPOINT_RECORD_SIZE: usize = 232;
 const DETACHED_CHECKPOINT_TYPE: u8 = 9;
+const MIN_SUPPORTED_KERNEL_VERSION: u8 = 5;
+const MAX_SUPPORTED_KERNEL_VERSION: u8 = 30;
 
 pub(super) fn initialize_empty(database_directory: &Path) -> Result<()> {
     let transaction_directory = expected_transaction_directory(database_directory)?;
@@ -80,20 +82,29 @@ pub(super) fn validate_clean_shutdown(database_directory: &Path) -> Result<()> {
         database_directory,
     )?
     .ok_or_else(|| unsupported(database_directory, "no checkpoint log was found"))?;
-    let bytes = fs::read(&checkpoint_path).map_err(|source| Neo4jStoreError::Read {
-        path: checkpoint_path.clone(),
-        source,
-    })?;
-    let body = bytes.get(LOG_HEADER_SIZE..).ok_or_else(|| {
-        unsupported(
+    let mut checkpoint_file =
+        File::open(&checkpoint_path).map_err(|source| Neo4jStoreError::Read {
+            path: checkpoint_path.clone(),
+            source,
+        })?;
+    let checkpoint_len = checkpoint_file
+        .metadata()
+        .map_err(|source| Neo4jStoreError::Read {
+            path: checkpoint_path.clone(),
+            source,
+        })?
+        .len();
+    if checkpoint_len < LOG_HEADER_SIZE as u64 {
+        return Err(unsupported(
             database_directory,
             format!(
                 "checkpoint log {} has a truncated header",
                 checkpoint_path.display()
             ),
-        )
-    })?;
-    if body.is_empty() || body.len() % CHECKPOINT_RECORD_SIZE != 0 {
+        ));
+    }
+    let body_len = checkpoint_len - LOG_HEADER_SIZE as u64;
+    if body_len == 0 || !body_len.is_multiple_of(CHECKPOINT_RECORD_SIZE as u64) {
         return Err(unsupported(
             database_directory,
             format!(
@@ -103,7 +114,26 @@ pub(super) fn validate_clean_shutdown(database_directory: &Path) -> Result<()> {
         ));
     }
 
-    let record = &body[body.len() - CHECKPOINT_RECORD_SIZE..];
+    let record_offset = checkpoint_len - CHECKPOINT_RECORD_SIZE as u64;
+    let mut record = [0_u8; CHECKPOINT_RECORD_SIZE];
+    checkpoint_file
+        .seek(SeekFrom::Start(record_offset))
+        .and_then(|_| checkpoint_file.read_exact(&mut record))
+        .map_err(|source| Neo4jStoreError::Read {
+            path: checkpoint_path.clone(),
+            source,
+        })?;
+    let record = &record;
+    if !(MIN_SUPPORTED_KERNEL_VERSION..=MAX_SUPPORTED_KERNEL_VERSION).contains(&record[0]) {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint log {} uses unsupported kernel version {}",
+                checkpoint_path.display(),
+                record[0]
+            ),
+        ));
+    }
     if record[1] != DETACHED_CHECKPOINT_TYPE {
         return Err(unsupported(
             database_directory,
@@ -132,6 +162,14 @@ pub(super) fn validate_clean_shutdown(database_directory: &Path) -> Result<()> {
 
     let log_version = u64::from_le_bytes(record[2..10].try_into().expect("fixed log version"));
     let log_offset = u64::from_le_bytes(record[10..18].try_into().expect("fixed log offset"));
+    if log_offset < LOG_HEADER_SIZE as u64 {
+        return Err(unsupported(
+            database_directory,
+            format!(
+                "checkpoint points to byte {log_offset} of transaction log {log_version}, before the {LOG_HEADER_SIZE}-byte log header ends"
+            ),
+        ));
+    }
     let (highest_log_version, highest_log_path) = latest_versioned_file(
         &transaction_directory,
         TRANSACTION_LOG_PREFIX,
@@ -276,6 +314,27 @@ mod tests {
     }
 
     #[test]
+    fn validates_the_last_record_without_loading_a_sparse_checkpoint_log() {
+        let (home, database) = database(256);
+        let path = home.path().join("data/transactions/neo4j/checkpoint.0");
+        let bytes = fs::read(&path).unwrap();
+        let record: [u8; CHECKPOINT_RECORD_SIZE] = bytes[LOG_HEADER_SIZE..]
+            .try_into()
+            .expect("test checkpoint contains one record");
+        let record_count = (1_u64 << 40) / CHECKPOINT_RECORD_SIZE as u64;
+        let checkpoint_len = LOG_HEADER_SIZE as u64 + record_count * CHECKPOINT_RECORD_SIZE as u64;
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(checkpoint_len).unwrap();
+        file.seek(SeekFrom::Start(
+            checkpoint_len - CHECKPOINT_RECORD_SIZE as u64,
+        ))
+        .unwrap();
+        file.write_all(&record).unwrap();
+
+        validate_clean_shutdown(&database).unwrap();
+    }
+
+    #[test]
     fn rejects_transactions_after_the_checkpoint() {
         let (home, database) = database(256);
         fs::write(
@@ -293,6 +352,37 @@ mod tests {
                 ..
             }) if message.contains("recovery may be required")
         ));
+    }
+
+    #[test]
+    fn rejects_a_checkpoint_before_the_transaction_log_header_end() {
+        let (_home, database) = database(0);
+
+        let error = validate_clean_shutdown(&database).expect_err("log header must be present");
+        assert!(error
+            .to_string()
+            .contains("before the 128-byte log header ends"));
+    }
+
+    #[test]
+    fn rejects_unsupported_checkpoint_kernel_versions() {
+        for kernel_version in [
+            MIN_SUPPORTED_KERNEL_VERSION - 1,
+            MAX_SUPPORTED_KERNEL_VERSION + 1,
+        ] {
+            let (home, database) = database(256);
+            let path = home.path().join("data/transactions/neo4j/checkpoint.0");
+            let mut bytes = fs::read(&path).unwrap();
+            let record = &mut bytes[LOG_HEADER_SIZE..];
+            record[0] = kernel_version;
+            let checksum = crc32c(&record[..CHECKPOINT_RECORD_SIZE - 4]);
+            record[CHECKPOINT_RECORD_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+            fs::write(path, bytes).unwrap();
+
+            let error = validate_clean_shutdown(&database)
+                .expect_err("unsupported kernel version must be rejected");
+            assert!(error.to_string().contains("unsupported kernel version"));
+        }
     }
 
     #[test]

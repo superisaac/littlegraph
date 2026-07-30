@@ -21,13 +21,13 @@ mod token;
 mod transaction;
 mod writable;
 
-pub(crate) use writable::Neo4jWritableStorage;
+pub(crate) use writable::{Neo4jWritableSavepoint, Neo4jWritableStorage};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
 use crate::storage_interface::StorageInterface;
 
@@ -213,6 +213,233 @@ fn set_chain_next(
 }
 
 impl Neo4jStorage {
+    pub(super) fn estimated_clone_heap_bytes(&self) -> Result<usize> {
+        fn add(bytes: &mut usize, value: usize) -> Result<()> {
+            *bytes = bytes
+                .checked_add(value)
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?;
+            Ok(())
+        }
+
+        let mut bytes = std::mem::size_of::<Self>();
+        add(
+            &mut bytes,
+            std::mem::size_of::<relationship_group::RelationshipGroupCatalog>(),
+        )?;
+        add(&mut bytes, std::mem::size_of::<DeletedEntities>())?;
+        add(
+            &mut bytes,
+            self.database_directory.as_os_str().as_encoded_bytes().len(),
+        )?;
+        add(
+            &mut bytes,
+            self.query_nodes
+                .len()
+                .checked_mul(std::mem::size_of::<Node>())
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+        for node in &self.query_nodes {
+            add(&mut bytes, node.external_id.len())?;
+            add(
+                &mut bytes,
+                node.labels
+                    .len()
+                    .checked_mul(std::mem::size_of::<String>())
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+            for label in &node.labels {
+                add(&mut bytes, label.len())?;
+            }
+            add(
+                &mut bytes,
+                crate::value::estimated_properties_heap_bytes(&node.properties)
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        add(
+            &mut bytes,
+            self.query_relationships
+                .len()
+                .checked_mul(std::mem::size_of::<Relationship>())
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+        for relationship in &self.query_relationships {
+            add(&mut bytes, relationship.external_id.len())?;
+            add(&mut bytes, relationship.r#type.len())?;
+            add(
+                &mut bytes,
+                crate::value::estimated_properties_heap_bytes(&relationship.properties)
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        for adjacency in [&self.outgoing, &self.incoming] {
+            add(
+                &mut bytes,
+                adjacency
+                    .len()
+                    .checked_mul(std::mem::size_of::<Vec<RelationshipId>>())
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+            for ids in adjacency {
+                add(
+                    &mut bytes,
+                    ids.len()
+                        .checked_mul(std::mem::size_of::<RelationshipId>())
+                        .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+                )?;
+            }
+        }
+        for (label, ids) in &self.label_index {
+            add(
+                &mut bytes,
+                std::mem::size_of::<String>()
+                    + std::mem::size_of::<Vec<NodeId>>()
+                    + 3 * std::mem::size_of::<usize>(),
+            )?;
+            add(&mut bytes, label.len())?;
+            add(
+                &mut bytes,
+                ids.len()
+                    .checked_mul(std::mem::size_of::<NodeId>())
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        add(
+            &mut bytes,
+            self.deleted
+                .nodes
+                .len()
+                .checked_add(self.deleted.relationships.len())
+                .and_then(|count| {
+                    count.checked_mul(
+                        std::mem::size_of::<usize>() + 3 * std::mem::size_of::<usize>(),
+                    )
+                })
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+
+        for tokens in [
+            &self.tokens.labels,
+            &self.tokens.relationship_types,
+            &self.tokens.property_keys,
+        ] {
+            for name in tokens.values() {
+                add(
+                    &mut bytes,
+                    std::mem::size_of::<u32>()
+                        + std::mem::size_of::<String>()
+                        + 3 * std::mem::size_of::<usize>()
+                        + name.len(),
+                )?;
+            }
+        }
+        add(
+            &mut bytes,
+            self.nodes
+                .records
+                .len()
+                .checked_mul(std::mem::size_of::<node::NodeRecord>())
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+        for record in &self.nodes.records {
+            add(
+                &mut bytes,
+                record
+                    .labels
+                    .len()
+                    .checked_mul(std::mem::size_of::<String>())
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+            for label in &record.labels {
+                add(&mut bytes, label.len())?;
+            }
+            add(
+                &mut bytes,
+                crate::value::estimated_properties_heap_bytes(&record.properties)
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        for (label, ids) in &self.nodes.label_index {
+            add(
+                &mut bytes,
+                std::mem::size_of::<String>()
+                    + std::mem::size_of::<Vec<u64>>()
+                    + 3 * std::mem::size_of::<usize>()
+                    + label.len(),
+            )?;
+            add(
+                &mut bytes,
+                ids.len()
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        add(
+            &mut bytes,
+            self.relationships
+                .records
+                .len()
+                .checked_mul(std::mem::size_of::<relationship::RelationshipRecord>())
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+        for record in &self.relationships.records {
+            add(
+                &mut bytes,
+                crate::value::estimated_properties_heap_bytes(&record.properties)
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        for adjacency in [&self.relationships.outgoing, &self.relationships.incoming] {
+            for ids in adjacency.values() {
+                add(
+                    &mut bytes,
+                    std::mem::size_of::<u64>()
+                        + std::mem::size_of::<Vec<u64>>()
+                        + 3 * std::mem::size_of::<usize>(),
+                )?;
+                add(
+                    &mut bytes,
+                    ids.len()
+                        .checked_mul(std::mem::size_of::<u64>())
+                        .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+                )?;
+            }
+        }
+        add(
+            &mut bytes,
+            self.relationship_groups
+                .records
+                .len()
+                .checked_mul(std::mem::size_of::<(
+                    u64,
+                    relationship_group::RelationshipGroupRecord,
+                )>())
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+        for ids in self.relationship_groups.by_node.values() {
+            add(
+                &mut bytes,
+                std::mem::size_of::<u64>()
+                    + std::mem::size_of::<Vec<u64>>()
+                    + 3 * std::mem::size_of::<usize>(),
+            )?;
+            add(
+                &mut bytes,
+                ids.len()
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+            )?;
+        }
+        add(
+            &mut bytes,
+            self.properties
+                .estimated_heap_bytes()
+                .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?,
+        )?;
+
+        Ok(bytes)
+    }
+
     /// Initialize a writable `aligned-1.1` record store when the directory is
     /// missing or empty. Existing non-empty directories are left unchanged.
     ///
@@ -2250,6 +2477,712 @@ mod tests {
             .query("MATCH (n) RETURN n.marker", BTreeMap::new())
             .unwrap();
         assert_eq!(durable.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
+    fn transaction_savepoints_restore_workspace_and_allow_recovery() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        graph
+            .query("CREATE (:Endpoint {slot: 0})", BTreeMap::new())
+            .unwrap();
+        graph
+            .query("CREATE (:Endpoint {slot: 1})", BTreeMap::new())
+            .unwrap();
+        graph
+            .query("CREATE (:SavepointBase {marker: 1})", BTreeMap::new())
+            .unwrap();
+
+        let stale_savepoint;
+        {
+            let mut transaction = graph.transaction().unwrap();
+            let root = transaction.savepoint().unwrap();
+            let dynamic_params = BTreeMap::from([
+                ("note".to_owned(), Value::String("x".repeat(400))),
+                (
+                    "numbers".to_owned(),
+                    Value::List((0..160).map(Value::Integer).collect()),
+                ),
+            ]);
+            transaction
+                .query(
+                    "CREATE (:TransientSavepoint:S1:S2:S3:S4:S5:S6:S7 {note: $note, numbers: $numbers})",
+                    dynamic_params.clone(),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (a:Endpoint {slot: 0}), (b:Endpoint {slot: 1}) CREATE (a)-[:TRANSIENT_SAVEPOINT {note: $note}]->(b)",
+                    dynamic_params.clone(),
+                )
+                .unwrap();
+            let before_transient_delete = transaction.savepoint().unwrap();
+            transaction
+                .query(
+                    "MATCH ()-[r:TRANSIENT_SAVEPOINT]->() DELETE r",
+                    BTreeMap::new(),
+                )
+                .unwrap();
+            transaction
+                .query("MATCH (n:TransientSavepoint) DELETE n", BTreeMap::new())
+                .unwrap();
+            transaction.rollback_to(before_transient_delete).unwrap();
+            assert_eq!(
+                transaction
+                    .query(
+                        "MATCH ()-[r:TRANSIENT_SAVEPOINT]->() RETURN r",
+                        BTreeMap::new(),
+                    )
+                    .unwrap()
+                    .rows
+                    .len(),
+                1
+            );
+            assert!(matches!(
+                transaction.query("not valid Cypher", BTreeMap::new()),
+                Err(crate::Error::Parse(_))
+            ));
+            transaction.rollback_to(root).unwrap();
+            assert!(transaction
+                .query("MATCH (n:TransientSavepoint) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .is_empty());
+            assert!(transaction
+                .query(
+                    "MATCH ()-[r:TRANSIENT_SAVEPOINT]->() RETURN r",
+                    BTreeMap::new(),
+                )
+                .unwrap()
+                .rows
+                .is_empty());
+
+            let before_delete = transaction.savepoint().unwrap();
+            transaction
+                .query("MATCH (n:SavepointBase) DELETE n", BTreeMap::new())
+                .unwrap();
+            transaction.rollback_to(before_delete).unwrap();
+            let restored_after_delete = transaction
+                .query("MATCH (n:SavepointBase) RETURN n.marker", BTreeMap::new())
+                .unwrap();
+            assert_eq!(restored_after_delete.rows[0].values, [Value::Integer(1)]);
+
+            let before_partial_set = transaction.savepoint().unwrap();
+            let error = transaction
+                .query(
+                    "MATCH (n:SavepointBase) SET n.marker = 2, n.bad = $bad",
+                    BTreeMap::from([("bad".to_owned(), Value::Map(BTreeMap::new()))]),
+                )
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::UnsupportedWriteQuery(_)));
+            transaction.rollback_to(before_partial_set).unwrap();
+            let restored = transaction
+                .query("MATCH (n:SavepointBase) RETURN n.marker", BTreeMap::new())
+                .unwrap();
+            assert_eq!(restored.rows[0].values, [Value::Integer(1)]);
+
+            transaction
+                .query("MATCH (n:SavepointBase) SET n.marker = 3", BTreeMap::new())
+                .unwrap();
+            transaction
+                .query(
+                    "CREATE (:KeptSavepoint:K1:K2:K3:K4:K5:K6:K7 {note: $note, numbers: $numbers})",
+                    dynamic_params,
+                )
+                .unwrap();
+
+            let released_older = transaction.savepoint().unwrap();
+            transaction
+                .query("CREATE (:RetainedSavepoint)", BTreeMap::new())
+                .unwrap();
+            let retained = transaction.savepoint().unwrap();
+            transaction
+                .query("CREATE (:ReleasedFutureSavepoint)", BTreeMap::new())
+                .unwrap();
+            transaction.release_savepoint(released_older).unwrap();
+            transaction.rollback_to(retained).unwrap();
+            assert_eq!(
+                transaction
+                    .query("MATCH (n:RetainedSavepoint) RETURN n", BTreeMap::new())
+                    .unwrap()
+                    .rows
+                    .len(),
+                1
+            );
+            assert!(transaction
+                .query(
+                    "MATCH (n:ReleasedFutureSavepoint) RETURN n",
+                    BTreeMap::new(),
+                )
+                .unwrap()
+                .rows
+                .is_empty());
+
+            let before_future = transaction.savepoint().unwrap();
+            transaction
+                .query("CREATE (:FutureSavepoint)", BTreeMap::new())
+                .unwrap();
+            let future = transaction.savepoint().unwrap();
+            transaction
+                .query("CREATE (:LaterSavepoint)", BTreeMap::new())
+                .unwrap();
+            transaction.rollback_to(before_future).unwrap();
+            assert!(matches!(
+                transaction.rollback_to(future),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::InvalidSavepoint
+                ))
+            ));
+            transaction.release_savepoint(before_future).unwrap();
+            assert!(matches!(
+                transaction.rollback_to(before_future),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::InvalidSavepoint
+                ))
+            ));
+
+            stale_savepoint = root;
+            transaction.commit().unwrap();
+        }
+
+        {
+            let mut transaction = graph.transaction().unwrap();
+            let _ = transaction.savepoint().unwrap();
+            transaction
+                .query("CREATE (:ExplicitSavepointRollback)", BTreeMap::new())
+                .unwrap();
+            transaction.rollback().unwrap();
+        }
+        {
+            let mut transaction = graph.transaction().unwrap();
+            let _ = transaction.savepoint().unwrap();
+            transaction
+                .query("CREATE (:DroppedSavepointTransaction)", BTreeMap::new())
+                .unwrap();
+        }
+
+        {
+            let mut transaction = graph.transaction().unwrap();
+            assert!(matches!(
+                transaction.rollback_to(stale_savepoint),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::InvalidSavepoint
+                ))
+            ));
+            transaction.rollback().unwrap();
+        }
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j(&database).unwrap();
+        let durable = reopened
+            .query("MATCH (n:SavepointBase) RETURN n.marker", BTreeMap::new())
+            .unwrap();
+        assert_eq!(durable.rows[0].values, [Value::Integer(3)]);
+        assert_eq!(
+            reopened
+                .query("MATCH (n:KeptSavepoint) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        for label in [
+            "TransientSavepoint",
+            "FutureSavepoint",
+            "LaterSavepoint",
+            "ReleasedFutureSavepoint",
+            "ExplicitSavepointRollback",
+            "DroppedSavepointTransaction",
+        ] {
+            assert!(reopened
+                .query(&format!("MATCH (n:{label}) RETURN n"), BTreeMap::new())
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn first_sparse_relationship_degree_fields_reopen_as_chain_counts() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:DegreeEndpoint {slot: 0})", BTreeMap::new())
+            .unwrap();
+        graph
+            .query("CREATE (:DegreeEndpoint {slot: 1})", BTreeMap::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:DegreeEndpoint {slot: 0}), (b:DegreeEndpoint {slot: 1}) CREATE (a)-[:DEGREE_FIELD]->(b)",
+                BTreeMap::new(),
+            )
+            .unwrap();
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query("MATCH ()-[r:DEGREE_FIELD]->() RETURN r", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn read_only_transaction_can_recover_to_a_savepoint() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j(&database).unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        let savepoint = transaction.savepoint().unwrap();
+
+        assert!(matches!(
+            transaction.query("CREATE (:Rejected)", BTreeMap::new()),
+            Err(crate::Error::UnsupportedWriteQuery(_))
+        ));
+        transaction.rollback_to(savepoint).unwrap();
+        assert!(transaction
+            .query("MATCH (n) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn savepoints_recover_from_parse_plan_and_execution_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut transaction = graph.transaction().unwrap();
+
+        for query in [
+            "not valid Cypher",
+            "MATCH (n) RETURN other",
+            "RETURN 1 / 0 AS invalid",
+        ] {
+            let savepoint = transaction.savepoint().unwrap();
+            assert!(transaction.query(query, BTreeMap::new()).is_err());
+            assert!(matches!(
+                transaction.savepoint(),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::RollbackOnly
+                ))
+            ));
+            transaction.rollback_to(savepoint).unwrap();
+            transaction.release_savepoint(savepoint).unwrap();
+            transaction
+                .query("MATCH (n) RETURN n", BTreeMap::new())
+                .unwrap();
+        }
+
+        transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn savepoint_token_errors_and_release_preserve_transaction_state() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        let foreign = {
+            let mut transaction = graph.transaction().unwrap();
+            let savepoint = transaction.savepoint().unwrap();
+            transaction.rollback().unwrap();
+            savepoint
+        };
+
+        let mut transaction = graph.transaction().unwrap();
+        let recoverable = transaction.savepoint().unwrap();
+        assert!(matches!(
+            transaction.rollback_to(foreign),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::InvalidSavepoint
+            ))
+        ));
+        transaction
+            .query("CREATE (:PreservedAfterInvalidToken)", BTreeMap::new())
+            .unwrap();
+
+        let released = transaction.savepoint().unwrap();
+        transaction.release_savepoint(released).unwrap();
+        assert!(transaction
+            .query("not valid Cypher", BTreeMap::new())
+            .is_err());
+        assert!(matches!(
+            transaction.rollback_to(released),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::InvalidSavepoint
+            ))
+        ));
+        assert!(matches!(
+            transaction.query("MATCH (n) RETURN n", BTreeMap::new()),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::RollbackOnly
+            ))
+        ));
+
+        transaction.rollback_to(recoverable).unwrap();
+        assert!(transaction
+            .query(
+                "MATCH (n:PreservedAfterInvalidToken) RETURN n",
+                BTreeMap::new(),
+            )
+            .unwrap()
+            .rows
+            .is_empty());
+        transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn transaction_options_enforce_timeout_and_cancellation() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        {
+            let options = crate::TransactionOptions {
+                timeout: Some(std::time::Duration::ZERO),
+                ..crate::TransactionOptions::default()
+            };
+            let mut transaction = graph.transaction_with_options(options).unwrap();
+            assert!(matches!(
+                transaction.query("CREATE (:TimedOut)", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::TimedOut
+                ))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        {
+            let token = crate::CancellationToken::new();
+            let options = crate::TransactionOptions {
+                cancellation_token: Some(token.clone()),
+                ..crate::TransactionOptions::default()
+            };
+            let mut transaction = graph.transaction_with_options(options).unwrap();
+            transaction
+                .query("CREATE (:CancelledBeforeCommit)", BTreeMap::new())
+                .unwrap();
+            std::thread::spawn(move || token.cancel()).join().unwrap();
+            assert!(matches!(
+                transaction.commit(),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::Cancelled
+                ))
+            ));
+        }
+
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction.cancel();
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::Cancelled
+                ))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        {
+            let mut transaction = graph
+                .transaction_with_options(crate::TransactionOptions {
+                    max_records: Some(0),
+                    ..crate::TransactionOptions::default()
+                })
+                .unwrap();
+            assert!(matches!(
+                transaction.query("CREATE (:OverBudget)", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit
+                ))
+            ));
+            transaction.cancel();
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit
+                ))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        let visible = graph.query("MATCH (n) RETURN n", BTreeMap::new()).unwrap();
+        assert!(visible.rows.is_empty());
+    }
+
+    #[test]
+    fn transaction_workspace_limits_are_recoverable_at_a_savepoint() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        {
+            let mut transaction = graph
+                .transaction_with_options(crate::TransactionOptions {
+                    max_records: Some(0),
+                    ..crate::TransactionOptions::default()
+                })
+                .unwrap();
+            let root = transaction.savepoint().unwrap();
+            assert!(matches!(
+                transaction.query("CREATE (:OverBudget)", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit
+                ))
+            ));
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", BTreeMap::new()),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit
+                ))
+            ));
+            transaction.rollback_to(root).unwrap();
+            assert!(transaction
+                .query("MATCH (n) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .is_empty());
+            transaction.commit().unwrap();
+        }
+
+        {
+            assert!(matches!(
+                graph.transaction_with_options(crate::TransactionOptions {
+                    max_workspace_bytes: Some(0),
+                    ..crate::TransactionOptions::default()
+                }),
+                Err(crate::Error::Transaction(
+                    crate::TransactionErrorKind::ResourceLimit
+                ))
+            ));
+            assert!(graph
+                .query("MATCH (n) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+
+        let mut transaction = graph
+            .transaction_with_options(crate::TransactionOptions {
+                max_workspace_bytes: Some(usize::MAX),
+                max_records: Some(usize::MAX),
+                ..crate::TransactionOptions::default()
+            })
+            .unwrap();
+        transaction
+            .query("CREATE (:WithinBudget)", BTreeMap::new())
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn transaction_can_delete_new_and_reused_nodes_and_relationships() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        graph
+            .query("CREATE (:Endpoint {slot: 0})", BTreeMap::new())
+            .unwrap();
+        graph
+            .query("CREATE (:Endpoint {slot: 1})", BTreeMap::new())
+            .unwrap();
+        {
+            let mut transaction = graph.transaction().unwrap();
+            let params = BTreeMap::from([
+                ("note".to_owned(), Value::String("x".repeat(400))),
+                (
+                    "numbers".to_owned(),
+                    Value::List((0..160).map(Value::Integer).collect()),
+                ),
+            ]);
+            transaction
+                .query(
+                    "CREATE (:TransientAppend:Append1:Append2:Append3:Append4:Append5:Append6:Append7 {note: $note, numbers: $numbers})",
+                    params.clone(),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (a:Endpoint {slot: 0}), (b:Endpoint {slot: 1}) CREATE (a)-[:TRANSIENT_APPEND {note: $note, numbers: $numbers}]->(b)",
+                    params,
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH ()-[r:TRANSIENT_APPEND]->() DELETE r",
+                    BTreeMap::new(),
+                )
+                .unwrap();
+            transaction
+                .query("MATCH (n:TransientAppend) DELETE n", BTreeMap::new())
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+
+        graph
+            .query("CREATE (:ReusableNode)", BTreeMap::new())
+            .unwrap();
+        graph
+            .query("MATCH (n:ReusableNode) DELETE n", BTreeMap::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:Endpoint {slot: 0}), (b:Endpoint {slot: 1}) CREATE (a)-[:REUSABLE_REL]->(b)",
+                BTreeMap::new(),
+            )
+            .unwrap();
+        graph
+            .query("MATCH ()-[r:REUSABLE_REL]->() DELETE r", BTreeMap::new())
+            .unwrap();
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query("CREATE (:TransientReuse)", BTreeMap::new())
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (a:Endpoint {slot: 0}), (b:Endpoint {slot: 1}) CREATE (a)-[:TRANSIENT_REUSE]->(b)",
+                    BTreeMap::new(),
+                )
+                .unwrap();
+            transaction
+                .query("MATCH ()-[r:TRANSIENT_REUSE]->() DELETE r", BTreeMap::new())
+                .unwrap();
+            transaction
+                .query("MATCH (n:TransientReuse) DELETE n", BTreeMap::new())
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+
+        for query in [
+            "MATCH (n:TransientAppend) RETURN n",
+            "MATCH (n:TransientReuse) RETURN n",
+            "MATCH ()-[r:TRANSIENT_APPEND]->() RETURN r",
+            "MATCH ()-[r:TRANSIENT_REUSE]->() RETURN r",
+        ] {
+            assert!(graph.query(query, BTreeMap::new()).unwrap().rows.is_empty());
+        }
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query("MATCH (n:Endpoint) RETURN n.slot", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        assert!(reopened
+            .query("MATCH ()-[r]->() RETURN r", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+
+    #[test]
+    fn transaction_can_shrink_dynamic_records_allocated_by_an_earlier_statement() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let short_text = Value::String("s".repeat(40));
+        let long_text = Value::String("l".repeat(250));
+        let short_numbers = Value::List((0..8).map(Value::Integer).collect());
+        let long_numbers = Value::List((0..80).map(Value::Integer).collect());
+
+        graph
+            .query(
+                "CREATE (:DynamicBase {key: 1, text: $text, numbers: $numbers})",
+                BTreeMap::from([
+                    ("text".to_owned(), short_text.clone()),
+                    ("numbers".to_owned(), short_numbers.clone()),
+                ]),
+            )
+            .unwrap();
+        {
+            let mut transaction = graph.transaction().unwrap();
+            transaction
+                .query(
+                    "MATCH (n:DynamicBase) SET n.text = $text",
+                    BTreeMap::from([("text".to_owned(), long_text.clone())]),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (n:DynamicBase) SET n.numbers = $numbers",
+                    BTreeMap::from([("numbers".to_owned(), long_numbers.clone())]),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (n:DynamicBase) SET n.text = $text",
+                    BTreeMap::from([("text".to_owned(), short_text.clone())]),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (n:DynamicBase) SET n.numbers = $numbers",
+                    BTreeMap::from([("numbers".to_owned(), short_numbers.clone())]),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "CREATE (:DynamicNew:New1:New2:New3:New4:New5:New6:New7 {text: $text})",
+                    BTreeMap::from([("text".to_owned(), long_text)]),
+                )
+                .unwrap();
+            transaction
+                .query(
+                    "MATCH (n:DynamicNew) SET n.text = $text",
+                    BTreeMap::from([("text".to_owned(), Value::String("inline".to_owned()))]),
+                )
+                .unwrap();
+            transaction
+                .query("MATCH (n:DynamicNew) REMOVE n:New7", BTreeMap::new())
+                .unwrap();
+            transaction.commit().unwrap();
+        }
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j(&database).unwrap();
+        let base = reopened
+            .query(
+                "MATCH (n:DynamicBase) RETURN n.text, n.numbers",
+                BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            base.rows[0].values,
+            [short_text.clone(), short_numbers.clone()]
+        );
+        let new = reopened
+            .query("MATCH (n:DynamicNew) RETURN n.text", BTreeMap::new())
+            .unwrap();
+        assert_eq!(new.rows[0].values, [Value::String("inline".to_owned())]);
+        assert!(reopened
+            .query("MATCH (n:DynamicNew:New7) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
     }
 
     #[test]

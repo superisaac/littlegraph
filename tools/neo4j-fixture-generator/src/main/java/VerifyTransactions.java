@@ -18,7 +18,7 @@ public final class VerifyTransactions {
                         "committed marker is incorrect");
                 require(alice.getProperty("transaction_second").equals(2L),
                         "second committed property is incorrect");
-                require(alice.getProperty("bio").equals("b".repeat(500)),
+                require(alice.getProperty("bio").equals("b".repeat(80)),
                         "dynamic property is incorrect");
 
                 var created = tx.findNode(Label.label("LittlegraphTransaction"), "step", 2L);

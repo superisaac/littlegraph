@@ -96,9 +96,19 @@ pub(super) fn load(
         }
         let decoded = decode_record(&bytes);
         for (name, reference) in [
-            ("first previous", decoded.first_previous),
+            (
+                "first previous",
+                (!decoded.first_in_start_chain)
+                    .then_some(decoded.first_previous)
+                    .flatten(),
+            ),
             ("first next", decoded.first_next),
-            ("second previous", decoded.second_previous),
+            (
+                "second previous",
+                (!decoded.first_in_end_chain)
+                    .then_some(decoded.second_previous)
+                    .flatten(),
+            ),
             ("second next", decoded.second_next),
         ] {
             if let Some(target) = reference {

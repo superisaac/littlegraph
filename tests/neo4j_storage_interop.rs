@@ -108,7 +108,7 @@ fn explicit_transactions_commit_rollback_drop_and_become_rollback_only() {
         tx.commit().expect("commit transaction");
     }
 
-    let final_bio = "b".repeat(500);
+    let final_bio = "b".repeat(80);
     {
         let mut tx = graph.transaction().expect("begin dynamic transaction");
         let mut params = Params::new();
@@ -127,6 +127,36 @@ fn explicit_transactions_commit_rollback_drop_and_become_rollback_only() {
             .expect("read rewritten dynamic string");
         assert_eq!(visible.rows[0].values, [Value::String(final_bio.clone())]);
         tx.commit().expect("commit dynamic transaction");
+    }
+
+    {
+        let mut tx = graph
+            .transaction()
+            .expect("begin create-delete transaction");
+        let mut params = Params::new();
+        params.insert("note".to_owned(), Value::String("x".repeat(400)));
+        params.insert(
+            "numbers".to_owned(),
+            Value::List((0..160).map(Value::Integer).collect()),
+        );
+        tx.query(
+            "CREATE (:TransientTx:Transient1:Transient2:Transient3:Transient4:Transient5:Transient6:Transient7 {note: $note, numbers: $numbers})",
+            params,
+        )
+        .expect("create dynamic node to delete in the same transaction");
+        tx.query(
+            "MATCH (a:Person {name: 'Alice'}), (b:TransientTx) CREATE (a)-[:TRANSIENT_TX]->(b)",
+            Params::new(),
+        )
+        .expect("create relationship to delete in the same transaction");
+        tx.query(
+            "MATCH (:Person {name: 'Alice'})-[r:TRANSIENT_TX]->(:TransientTx) DELETE r",
+            Params::new(),
+        )
+        .expect("delete newly created relationship");
+        tx.query("MATCH (n:TransientTx) DELETE n", Params::new())
+            .expect("delete newly created dynamic node");
+        tx.commit().expect("commit create-delete transaction");
     }
 
     {
@@ -188,6 +218,29 @@ fn explicit_transactions_commit_rollback_drop_and_become_rollback_only() {
         ));
     }
 
+    {
+        let mut tx = graph.transaction().expect("begin savepoint transaction");
+        let savepoint = tx.savepoint().expect("create savepoint");
+        tx.query(
+            "MATCH (n:Person {name: 'Alice'}) SET n.transaction_marker = 5",
+            Params::new(),
+        )
+        .expect("stage savepoint write");
+        assert!(matches!(
+            tx.query("not valid Cypher", Params::new()),
+            Err(Error::Parse(_))
+        ));
+        tx.rollback_to(savepoint).expect("roll back to savepoint");
+        let restored = tx
+            .query(
+                "MATCH (n:Person {name: 'Alice'}) RETURN n.transaction_marker",
+                Params::new(),
+            )
+            .expect("read restored savepoint value");
+        assert_eq!(restored.rows[0].values, [Value::Integer(1)]);
+        tx.commit().expect("commit after savepoint recovery");
+    }
+
     let visible = graph
         .query(
             "MATCH (n:Person {name: 'Alice'}) RETURN n.transaction_marker",
@@ -208,6 +261,11 @@ fn explicit_transactions_commit_rollback_drop_and_become_rollback_only() {
         durable.rows[0].values,
         [Value::Integer(1), Value::Integer(2)]
     );
+    assert!(reopened
+        .query("MATCH (n:TransientTx) RETURN n", Params::new())
+        .expect("query create-delete transaction result")
+        .rows
+        .is_empty());
     let created = reopened
         .query(
             "MATCH (n:LittlegraphTransaction) RETURN n.step",

@@ -57,6 +57,27 @@ pub(super) struct PropertyCatalog {
 }
 
 impl PropertyCatalog {
+    pub(super) fn estimated_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = 0_usize;
+        for record in self.records.values() {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<u64>())?
+                .checked_add(std::mem::size_of::<PropertyRecord>())?
+                .checked_add(3 * std::mem::size_of::<usize>())?
+                .checked_add(
+                    record
+                        .blocks
+                        .len()
+                        .checked_mul(std::mem::size_of::<Block>())?,
+                )?;
+            for block in &record.blocks {
+                bytes = bytes
+                    .checked_add(block.values.len().checked_mul(std::mem::size_of::<u64>())?)?;
+            }
+        }
+        Some(bytes)
+    }
+
     pub(super) fn remove_record_for_reuse(&mut self, record_id: u64) {
         self.records.remove(&record_id);
     }

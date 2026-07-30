@@ -7,6 +7,10 @@ pub enum TransactionErrorKind {
     AlreadyActive,
     NotActive,
     RollbackOnly,
+    InvalidSavepoint,
+    TimedOut,
+    Cancelled,
+    ResourceLimit,
     StoragePoisoned,
 }
 
@@ -16,6 +20,10 @@ impl std::fmt::Display for TransactionErrorKind {
             Self::AlreadyActive => "a transaction is already active",
             Self::NotActive => "no transaction is active",
             Self::RollbackOnly => "the transaction is rollback-only",
+            Self::InvalidSavepoint => "the savepoint is not valid for this transaction",
+            Self::TimedOut => "the transaction deadline was exceeded",
+            Self::Cancelled => "the transaction was cancelled",
+            Self::ResourceLimit => "the transaction workspace resource limit was exceeded",
             Self::StoragePoisoned => "the writable storage requires recovery before reuse",
         })
     }

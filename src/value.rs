@@ -106,6 +106,83 @@ fn number_from_json(value: serde_json::Number) -> Result<Value> {
 
 pub type Properties = BTreeMap<String, Value>;
 
+const BTREE_ENTRY_OVERHEAD: usize = 3 * std::mem::size_of::<usize>();
+
+pub(crate) fn estimated_properties_heap_bytes(properties: &Properties) -> Option<usize> {
+    let mut bytes = 0_usize;
+    for (key, value) in properties {
+        bytes = bytes
+            .checked_add(std::mem::size_of::<String>())?
+            .checked_add(std::mem::size_of::<Value>())?
+            .checked_add(BTREE_ENTRY_OVERHEAD)?
+            .checked_add(key.len())?
+            .checked_add(value.estimated_heap_bytes()?)?;
+    }
+    Some(bytes)
+}
+
+impl Value {
+    pub(crate) fn estimated_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Null | Self::Boolean(_) | Self::Integer(_) | Self::Float(_) => Some(0),
+            Self::String(value) => Some(value.len()),
+            Self::List(values) => {
+                let mut bytes = values.len().checked_mul(std::mem::size_of::<Value>())?;
+                for value in values {
+                    bytes = bytes.checked_add(value.estimated_heap_bytes()?)?;
+                }
+                Some(bytes)
+            }
+            Self::Map(values) => estimated_properties_heap_bytes(values),
+            Self::Node(node) => estimated_node_value_heap_bytes(node),
+            Self::Relationship(relationship) => {
+                estimated_relationship_value_heap_bytes(relationship)
+            }
+            Self::Path(path) => {
+                let mut bytes = path
+                    .nodes
+                    .len()
+                    .checked_mul(std::mem::size_of::<NodeValue>())?
+                    .checked_add(
+                        path.relationships
+                            .len()
+                            .checked_mul(std::mem::size_of::<RelationshipValue>())?,
+                    )?;
+                for node in &path.nodes {
+                    bytes = bytes.checked_add(estimated_node_value_heap_bytes(node)?)?;
+                }
+                for relationship in &path.relationships {
+                    bytes = bytes
+                        .checked_add(estimated_relationship_value_heap_bytes(relationship)?)?;
+                }
+                Some(bytes)
+            }
+        }
+    }
+}
+
+fn estimated_node_value_heap_bytes(node: &NodeValue) -> Option<usize> {
+    let mut bytes = node.id.len().checked_add(
+        node.labels
+            .len()
+            .checked_mul(std::mem::size_of::<String>())?,
+    )?;
+    for label in &node.labels {
+        bytes = bytes.checked_add(label.len())?;
+    }
+    bytes.checked_add(estimated_properties_heap_bytes(&node.properties)?)
+}
+
+fn estimated_relationship_value_heap_bytes(relationship: &RelationshipValue) -> Option<usize> {
+    relationship
+        .id
+        .len()
+        .checked_add(relationship.start.len())?
+        .checked_add(relationship.end.len())?
+        .checked_add(relationship.r#type.len())?
+        .checked_add(estimated_properties_heap_bytes(&relationship.properties)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Value;

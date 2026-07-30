@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -19,12 +22,28 @@ use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
 use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
-use crate::neo4j_backend::Neo4jBackend;
+use crate::neo4j_backend::{Neo4jBackend, Neo4jBackendSavepoint, WorkspaceUsage};
 use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
 use crate::storage_interface::{StorageInterface, WritableStorage};
 use crate::value::{Properties, Value};
 
 pub type Params = BTreeMap<String, Value>;
+
+const QUERY_CONTROL_COMPARISON_BATCH: usize = 256;
+
+fn controlled_position<T>(
+    storage: &dyn StorageInterface,
+    values: &[T],
+    mut predicate: impl FnMut(&T) -> bool,
+) -> Result<Option<usize>> {
+    for (chunk_index, chunk) in values.chunks(QUERY_CONTROL_COMPARISON_BATCH).enumerate() {
+        storage.check_query_control()?;
+        if let Some(offset) = chunk.iter().position(&mut predicate) {
+            return Ok(Some(chunk_index * QUERY_CONTROL_COMPARISON_BATCH + offset));
+        }
+    }
+    Ok(None)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
@@ -59,6 +78,113 @@ struct CreatedPath {
 #[derive(Debug)]
 pub struct Graph {
     backend: Neo4jBackend,
+    query_control: Option<QueryControl>,
+}
+
+#[derive(Clone, Debug)]
+struct QueryControl {
+    deadline: Option<Instant>,
+    cancellation_token: Option<CancellationToken>,
+}
+
+impl QueryControl {
+    fn check(&self) -> Result<()> {
+        if self
+            .cancellation_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            Err(Error::Transaction(TransactionErrorKind::Cancelled))
+        } else if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(Error::Transaction(TransactionErrorKind::TimedOut))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct ControlledStorage<'a> {
+    storage: &'a dyn StorageInterface,
+    control: Option<&'a QueryControl>,
+}
+
+impl StorageInterface for ControlledStorage<'_> {
+    fn check_query_control(&self) -> Result<()> {
+        self.control.map_or(Ok(()), QueryControl::check)
+    }
+
+    fn node_ids(&self) -> Vec<NodeId> {
+        self.storage.node_ids()
+    }
+
+    fn node(&self, id: NodeId) -> Option<&crate::graph_model::Node> {
+        self.storage.node(id)
+    }
+
+    fn relationship(&self, id: RelationshipId) -> Option<&crate::graph_model::Relationship> {
+        self.storage.relationship(id)
+    }
+
+    fn outgoing_relationships(&self, id: NodeId) -> &[RelationshipId] {
+        self.storage.outgoing_relationships(id)
+    }
+
+    fn incoming_relationships(&self, id: NodeId) -> &[RelationshipId] {
+        self.storage.incoming_relationships(id)
+    }
+
+    fn nodes_with_label(&self, label: &str) -> &[NodeId] {
+        self.storage.nodes_with_label(label)
+    }
+
+    fn node_by_external_id(&self, external_id: &str) -> Option<NodeId> {
+        self.storage.node_by_external_id(external_id)
+    }
+
+    fn relationship_by_external_id(&self, external_id: &str) -> Option<RelationshipId> {
+        self.storage.relationship_by_external_id(external_id)
+    }
+}
+
+/// Limits and cancellation controls applied to an explicit transaction.
+#[derive(Clone, Debug, Default)]
+pub struct TransactionOptions {
+    /// Maximum duration measured from the start of the transaction.
+    pub timeout: Option<Duration>,
+    /// Absolute deadline. When both deadline and timeout are set, the earlier
+    /// instant wins.
+    pub deadline: Option<Instant>,
+    /// Maximum estimated bytes retained by the writable base snapshot, staged
+    /// record images, and savepoints.
+    pub max_workspace_bytes: Option<usize>,
+    /// Maximum number of staged records retained by the transaction and its
+    /// savepoints.
+    pub max_records: Option<usize>,
+    /// Optional token that may be cancelled from another thread.
+    pub cancellation_token: Option<CancellationToken>,
+}
+
+/// A thread-safe signal used to cancel a transaction cooperatively.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Acquire)
+    }
 }
 
 /// A graph transaction that is confined to the thread where it was created.
@@ -83,16 +209,46 @@ pub struct Graph {
 /// }
 /// ```
 #[derive(Debug)]
+#[must_use = "dropping a transaction without committing rolls it back"]
 pub struct Transaction<'graph> {
     graph: &'graph mut Graph,
     state: TransactionHandleState,
+    id: u64,
+    next_savepoint_id: u64,
+    savepoints: Vec<TransactionSavepoint>,
+    deadline: Option<Instant>,
+    cancellation_token: Option<CancellationToken>,
+    locally_cancelled: bool,
+    max_workspace_bytes: Option<usize>,
+    max_records: Option<usize>,
     not_send: PhantomData<Rc<()>>,
 }
+
+/// An opaque checkpoint created by [`Transaction::savepoint`].
+///
+/// Savepoints are bound to the transaction that created them. A token becomes
+/// invalid after it is released or discarded by rolling back to an earlier
+/// savepoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[must_use = "retain the token to roll back to or release this savepoint"]
+pub struct Savepoint {
+    transaction_id: u64,
+    id: u64,
+}
+
+#[derive(Debug)]
+struct TransactionSavepoint {
+    token: Savepoint,
+    backend: Neo4jBackendSavepoint,
+    usage: WorkspaceUsage,
+}
+
+static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransactionHandleState {
     Active,
-    Failed,
+    Failed(TransactionErrorKind),
     Completed,
 }
 
@@ -101,6 +257,7 @@ impl Graph {
     pub fn open_neo4j(database_directory: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             backend: Neo4jBackend::ReadOnly(Box::new(Neo4jStorage::open(database_directory)?)),
+            query_control: None,
         })
     }
 
@@ -113,6 +270,7 @@ impl Graph {
             backend: Neo4jBackend::Writable(Box::new(Neo4jWritableStorage::open(
                 database_directory,
             )?)),
+            query_control: None,
         })
     }
 
@@ -123,7 +281,7 @@ impl Graph {
             return self.execute_statement(statement, &params);
         }
 
-        self.backend.begin_transaction()?;
+        self.backend.begin_transaction(None, None)?;
         match self.execute_statement(statement, &params) {
             Ok(result) => {
                 self.backend.commit_transaction()?;
@@ -142,10 +300,44 @@ impl Graph {
     /// Dropping the returned handle without committing rolls the transaction
     /// back. Once a query fails, the transaction is rollback-only.
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
-        self.backend.begin_transaction()?;
+        self.transaction_with_options(TransactionOptions::default())
+    }
+
+    /// Begin a transaction with deadline, cancellation, and workspace limits.
+    pub fn transaction_with_options(
+        &mut self,
+        options: TransactionOptions,
+    ) -> Result<Transaction<'_>> {
+        let id = NEXT_TRANSACTION_ID
+            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+                id.checked_add(1)
+            })
+            .map_err(|_| Error::Execution("transaction identifier space exhausted".to_owned()))?;
+        let timeout_deadline = options
+            .timeout
+            .map(|timeout| {
+                Instant::now().checked_add(timeout).ok_or_else(|| {
+                    Error::Execution("transaction timeout exceeds the supported range".to_owned())
+                })
+            })
+            .transpose()?;
+        let deadline = match (options.deadline, timeout_deadline) {
+            (Some(deadline), Some(timeout_deadline)) => Some(deadline.min(timeout_deadline)),
+            (deadline, timeout_deadline) => deadline.or(timeout_deadline),
+        };
+        self.backend
+            .begin_transaction(options.max_workspace_bytes, options.max_records)?;
         Ok(Transaction {
             graph: self,
             state: TransactionHandleState::Active,
+            id,
+            next_savepoint_id: 1,
+            savepoints: Vec::new(),
+            deadline,
+            cancellation_token: options.cancellation_token,
+            locally_cancelled: false,
+            max_workspace_bytes: options.max_workspace_bytes,
+            max_records: options.max_records,
             not_send: PhantomData,
         })
     }
@@ -161,7 +353,7 @@ impl Graph {
         match statement {
             Statement::Single(query) => {
                 let plan = plan(query)?;
-                execute(self.read_storage(), plan, params)
+                self.execute_plan(plan, params)
             }
             Statement::Create(create) => self.execute_create(create, params),
             Statement::CreateRelationship(create) => {
@@ -173,11 +365,11 @@ impl Graph {
             Statement::Remove(remove) => self.execute_remove(remove, params),
             Statement::Merge(merge) => self.execute_merge(merge, params),
             Statement::Union { first, parts } => {
-                let mut result = execute(self.read_storage(), plan(first)?, params)?;
+                let mut result = self.execute_plan(plan(first)?, params)?;
                 let columns = result.columns.clone();
 
                 for part in parts {
-                    let mut next = execute(self.read_storage(), plan(part.query)?, params)?;
+                    let mut next = self.execute_plan(plan(part.query)?, params)?;
                     if next.columns != columns {
                         return Err(Error::Validation(format!(
                             "UNION query columns must match: expected {:?}, got {:?}",
@@ -187,7 +379,7 @@ impl Graph {
 
                     result.rows.append(&mut next.rows);
                     if !part.all {
-                        deduplicate_rows(&mut result.rows);
+                        deduplicate_rows(&self.read_storage(), &mut result.rows)?;
                     }
                 }
 
@@ -196,8 +388,38 @@ impl Graph {
         }
     }
 
-    fn read_storage(&self) -> &dyn StorageInterface {
-        self.backend.read()
+    fn read_storage(&self) -> ControlledStorage<'_> {
+        ControlledStorage {
+            storage: self.backend.read(),
+            control: self.query_control.as_ref(),
+        }
+    }
+
+    fn execute_plan(
+        &self,
+        plan: crate::cypher::planner::Plan,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        execute(&self.read_storage(), plan, params)
+    }
+
+    fn check_query_control(&self) -> Result<()> {
+        self.query_control
+            .as_ref()
+            .map_or(Ok(()), QueryControl::check)
+    }
+
+    fn execute_controlled_statement(
+        &mut self,
+        statement: Statement,
+        params: &Params,
+        control: QueryControl,
+    ) -> Result<QueryResult> {
+        debug_assert!(self.query_control.is_none());
+        self.query_control = Some(control);
+        let result = self.execute_statement(statement, params);
+        self.query_control = None;
+        result
     }
 
     fn write_storage(&mut self) -> Result<&mut dyn WritableStorage> {
@@ -206,7 +428,7 @@ impl Graph {
 
     fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
         let variable = create.node.variable.clone();
-        let properties = create_properties(&create.node, params)?;
+        let properties = create_properties(&self.read_storage(), &create.node, params)?;
         let node_id = self
             .write_storage()?
             .create_node(create.node.labels.clone(), properties)?;
@@ -216,7 +438,7 @@ impl Graph {
             .iter()
             .map(|item| {
                 project_created_item(
-                    self.read_storage(),
+                    &self.read_storage(),
                     node_id,
                     variable.as_deref(),
                     item,
@@ -243,12 +465,13 @@ impl Graph {
             create.matches.clone(),
             ReturnProjection::Items(element_id_return_items(&endpoint_variables)),
         )?;
-        let endpoint_result = execute(self.read_storage(), plan(endpoint_query)?, params)?;
+        let endpoint_result = self.execute_plan(plan(endpoint_query)?, params)?;
         let mut created_relationships = Vec::new();
 
         for row in endpoint_result.rows {
+            self.check_query_control()?;
             let ids = entity_ids_from_row(
-                self.read_storage(),
+                &self.read_storage(),
                 &endpoint_result.columns,
                 &row,
                 &BTreeSet::new(),
@@ -263,13 +486,14 @@ impl Graph {
             }
 
             for create_pattern in &create_patterns {
+                self.check_query_control()?;
                 let start = node_id_from_entities(&ids, &create_pattern.start_variable, "start")?;
                 let end = node_id_from_entities(&ids, &create_pattern.end_variable, "end")?;
                 let (start, end) =
                     relationship_write_endpoints(start, end, create_pattern.relationship.direction);
                 let relationship_type = relationship_create_type(&create_pattern.relationship)?;
                 let properties = relationship_properties_with_entities(
-                    self.read_storage(),
+                    &self.read_storage(),
                     &ids,
                     &create_pattern.relationship,
                     params,
@@ -315,7 +539,7 @@ impl Graph {
                     .iter()
                     .map(|item| {
                         project_created_relationships_item(
-                            self.read_storage(),
+                            &self.read_storage(),
                             relationship_ids,
                             item,
                             params,
@@ -345,16 +569,17 @@ impl Graph {
             .collect::<Vec<_>>();
         let target_query =
             query_from_matches(set.matches.clone(), ReturnProjection::Items(target_items))?;
-        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
+        let target_result = self.execute_plan(plan(target_query)?, params)?;
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
+            self.check_query_control()?;
             let mut ids = BTreeMap::new();
             for (index, variable) in target_result.columns.iter().enumerate() {
                 match row.values.get(index) {
                     Some(Value::String(external_id)) => {
                         let entity_id = entity_id_from_external_id(
-                            self.read_storage(),
+                            &self.read_storage(),
                             external_id,
                             relationship_variables.contains(variable),
                         )?;
@@ -373,6 +598,7 @@ impl Graph {
         }
 
         for ids in &matched_rows {
+            self.check_query_control()?;
             for item in &set.items {
                 let Some(entity_id) = ids.get(&set_item_variable(item)).copied() else {
                     continue;
@@ -388,7 +614,7 @@ impl Graph {
             .map(|ids| {
                 returns
                     .iter()
-                    .map(|item| project_set_item(self.read_storage(), ids, item, params))
+                    .map(|item| project_set_item(&self.read_storage(), ids, item, params))
                     .collect::<Result<Vec<_>>>()
                     .map(|values| Record { values })
             })
@@ -424,12 +650,13 @@ impl Graph {
             foreach.matches.clone(),
             ReturnProjection::Items(target_items),
         )?;
-        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
+        let target_result = self.execute_plan(plan(target_query)?, params)?;
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
+            self.check_query_control()?;
             let ids = entity_ids_from_row(
-                self.read_storage(),
+                &self.read_storage(),
                 &target_result.columns,
                 row,
                 &relationship_variables,
@@ -438,8 +665,9 @@ impl Graph {
         }
 
         for ids in &matched_rows {
+            self.check_query_control()?;
             let list_value = evaluate_write_expression_with_entities(
-                self.read_storage(),
+                &self.read_storage(),
                 ids,
                 &foreach.expression,
                 params,
@@ -451,6 +679,7 @@ impl Graph {
             };
 
             for value in values {
+                self.check_query_control()?;
                 for item in &foreach.items {
                     let Some(entity_id) = ids.get(&set_item_variable(item)).copied() else {
                         continue;
@@ -468,7 +697,7 @@ impl Graph {
             .map(|ids| {
                 returns
                     .iter()
-                    .map(|item| project_set_item(self.read_storage(), ids, item, params))
+                    .map(|item| project_set_item(&self.read_storage(), ids, item, params))
                     .collect::<Result<Vec<_>>>()
                     .map(|values| Record { values })
             })
@@ -491,11 +720,12 @@ impl Graph {
             delete.matches.clone(),
             ReturnProjection::Items(target_items),
         )?;
-        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
+        let target_result = self.execute_plan(plan(target_query)?, params)?;
         let mut relationship_ids = BTreeSet::new();
         let mut node_ids = BTreeSet::new();
 
         for row in &target_result.rows {
+            self.check_query_control()?;
             for (variable, value) in delete.variables.iter().zip(&row.values) {
                 let Value::String(external_id) = value else {
                     continue;
@@ -525,9 +755,11 @@ impl Graph {
         }
 
         for relationship_id in relationship_ids {
+            self.check_query_control()?;
             self.write_storage()?.delete_relationship(relationship_id)?;
         }
         for node_id in node_ids {
+            self.check_query_control()?;
             if delete.detach {
                 self.write_storage()?.detach_delete_node(node_id)?;
             } else {
@@ -559,16 +791,17 @@ impl Graph {
             remove.matches.clone(),
             ReturnProjection::Items(target_items),
         )?;
-        let target_result = execute(self.read_storage(), plan(target_query)?, params)?;
+        let target_result = self.execute_plan(plan(target_query)?, params)?;
         let mut matched_rows = Vec::<BTreeMap<String, EntityId>>::new();
 
         for row in &target_result.rows {
+            self.check_query_control()?;
             let mut ids = BTreeMap::new();
             for (index, variable) in target_result.columns.iter().enumerate() {
                 match row.values.get(index) {
                     Some(Value::String(external_id)) => {
                         let entity_id = entity_id_from_external_id(
-                            self.read_storage(),
+                            &self.read_storage(),
                             external_id,
                             relationship_variables.contains(variable),
                         )?;
@@ -587,6 +820,7 @@ impl Graph {
         }
 
         for ids in &matched_rows {
+            self.check_query_control()?;
             for item in &remove.items {
                 let Some(entity_id) = ids.get(&remove_item_variable(item)).copied() else {
                     continue;
@@ -602,7 +836,7 @@ impl Graph {
             .map(|ids| {
                 returns
                     .iter()
-                    .map(|item| project_set_item(self.read_storage(), ids, item, params))
+                    .map(|item| project_set_item(&self.read_storage(), ids, item, params))
                     .collect::<Result<Vec<_>>>()
                     .map(|values| Record { values })
             })
@@ -635,8 +869,8 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         let variable = node.variable.clone();
-        let properties = create_properties(&node, params)?;
-        let (node_id, created) = match find_merge_node(self.read_storage(), &node, &properties)? {
+        let properties = create_properties(&self.read_storage(), &node, params)?;
+        let (node_id, created) = match find_merge_node(&self.read_storage(), &node, &properties)? {
             Some(node_id) => (node_id, false),
             None => (
                 self.write_storage()?
@@ -664,7 +898,7 @@ impl Graph {
             .iter()
             .map(|item| {
                 project_created_item(
-                    self.read_storage(),
+                    &self.read_storage(),
                     node_id,
                     variable.as_deref(),
                     item,
@@ -697,13 +931,14 @@ impl Graph {
             matches,
             ReturnProjection::Items(element_id_return_items(&endpoint_variables)),
         )?;
-        let endpoint_result = execute(self.read_storage(), plan(endpoint_query)?, params)?;
+        let endpoint_result = self.execute_plan(plan(endpoint_query)?, params)?;
         let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
         let mut relationship_ids = Vec::new();
 
         for row in endpoint_result.rows {
+            self.check_query_control()?;
             let ids = entity_ids_from_row(
-                self.read_storage(),
+                &self.read_storage(),
                 &endpoint_result.columns,
                 &row,
                 &BTreeSet::new(),
@@ -713,13 +948,13 @@ impl Graph {
             let direction = merge_pattern.relationship.direction;
             let (start, end) = relationship_write_endpoints(start, end, direction);
             let properties = relationship_properties_with_entities(
-                self.read_storage(),
+                &self.read_storage(),
                 &ids,
                 &merge_pattern.relationship,
                 params,
             )?;
             let (relationship_id, created) = match find_merge_relationship(
-                self.read_storage(),
+                &self.read_storage(),
                 start,
                 end,
                 direction,
@@ -764,7 +999,7 @@ impl Graph {
                     .iter()
                     .map(|item| {
                         project_created_relationship_item(
-                            self.read_storage(),
+                            &self.read_storage(),
                             *relationship_id,
                             relationship_variable.as_deref(),
                             item,
@@ -784,25 +1019,224 @@ impl Transaction<'_> {
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
         match self.state {
             TransactionHandleState::Active => {}
-            TransactionHandleState::Failed => {
-                return Err(Error::Transaction(TransactionErrorKind::RollbackOnly));
+            TransactionHandleState::Failed(kind) => {
+                return Err(Error::Transaction(kind));
             }
             TransactionHandleState::Completed => unreachable!("completed transaction is consumed"),
         }
 
-        let result = parse_statement(query)
-            .and_then(|statement| self.graph.execute_statement(statement, &params));
-        if result.is_err() {
-            self.state = TransactionHandleState::Failed;
-            self.graph.backend.mark_transaction_failed();
+        self.check_control_state()?;
+
+        let control = QueryControl {
+            deadline: self.deadline,
+            cancellation_token: self.cancellation_token.clone(),
+        };
+        let result = parse_statement(query).and_then(|statement| {
+            self.graph
+                .execute_controlled_statement(statement, &params, control)
+        });
+        if let Err(error) = &result {
+            let kind = match error {
+                Error::Transaction(
+                    kind @ (TransactionErrorKind::ResourceLimit
+                    | TransactionErrorKind::TimedOut
+                    | TransactionErrorKind::Cancelled),
+                ) => *kind,
+                _ => TransactionErrorKind::RollbackOnly,
+            };
+            self.fail(kind);
+            return result;
         }
+        self.check_control_state()?;
+        self.check_resource_limits(WorkspaceUsage::default())?;
         result
     }
 
-    pub fn commit(mut self) -> Result<()> {
-        if self.state == TransactionHandleState::Failed {
-            return Err(Error::Transaction(TransactionErrorKind::RollbackOnly));
+    /// Cancel this transaction. Rollback remains available.
+    pub fn cancel(&mut self) {
+        self.locally_cancelled = true;
+        if self.state == TransactionHandleState::Active {
+            self.fail(TransactionErrorKind::Cancelled);
         }
+    }
+
+    /// Capture the transaction's current working state without touching disk.
+    pub fn savepoint(&mut self) -> Result<Savepoint> {
+        if let TransactionHandleState::Failed(kind) = self.state {
+            return Err(Error::Transaction(kind));
+        }
+        self.check_control_state()?;
+        let usage = self.savepoint_usage()?;
+        self.check_resource_limits(usage)?;
+        let backend = self.graph.backend.savepoint()?;
+        let token = Savepoint {
+            transaction_id: self.id,
+            id: self.next_savepoint_id,
+        };
+        self.next_savepoint_id = self
+            .next_savepoint_id
+            .checked_add(1)
+            .ok_or_else(|| Error::Execution("savepoint identifier space exhausted".to_owned()))?;
+        self.savepoints.push(TransactionSavepoint {
+            token,
+            backend,
+            usage,
+        });
+        self.sync_backend_workspace_limits()?;
+        Ok(token)
+    }
+
+    /// Restore a savepoint and discard every savepoint created after it.
+    pub fn rollback_to(&mut self, savepoint: Savepoint) -> Result<()> {
+        let index = self.savepoint_index(savepoint)?;
+        self.graph
+            .backend
+            .rollback_to_savepoint(&self.savepoints[index].backend)?;
+        self.savepoints.truncate(index + 1);
+        self.state = TransactionHandleState::Active;
+        self.sync_backend_workspace_limits()?;
+        Ok(())
+    }
+
+    /// Release a savepoint without changing the transaction's working state.
+    pub fn release_savepoint(&mut self, savepoint: Savepoint) -> Result<()> {
+        let index = self.savepoint_index(savepoint)?;
+        self.savepoints.remove(index);
+        self.sync_backend_workspace_limits()?;
+        Ok(())
+    }
+
+    fn savepoint_index(&self, savepoint: Savepoint) -> Result<usize> {
+        if savepoint.transaction_id != self.id {
+            return Err(Error::Transaction(TransactionErrorKind::InvalidSavepoint));
+        }
+        self.savepoints
+            .iter()
+            .position(|checkpoint| checkpoint.token == savepoint)
+            .ok_or(Error::Transaction(TransactionErrorKind::InvalidSavepoint))
+    }
+
+    fn check_control_state(&mut self) -> Result<()> {
+        let failure = if self.locally_cancelled
+            || self
+                .cancellation_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            Some(TransactionErrorKind::Cancelled)
+        } else if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Some(TransactionErrorKind::TimedOut)
+        } else {
+            None
+        };
+        if let Some(kind) = failure {
+            self.fail(kind);
+            Err(Error::Transaction(kind))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_resource_limits(&mut self, additional: WorkspaceUsage) -> Result<()> {
+        let usage = (|| {
+            let mut usage = self
+                .graph
+                .backend
+                .workspace_usage()?
+                .checked_add(additional)?;
+            usage = usage.checked_add(self.retained_savepoint_usage()?)?;
+            Ok::<_, Error>(usage)
+        })();
+        let usage = match usage {
+            Ok(usage) => usage,
+            Err(error) => {
+                self.fail(TransactionErrorKind::ResourceLimit);
+                return Err(error);
+            }
+        };
+        if self
+            .max_workspace_bytes
+            .is_some_and(|limit| usage.bytes > limit)
+            || self.max_records.is_some_and(|limit| usage.records > limit)
+        {
+            self.fail(TransactionErrorKind::ResourceLimit);
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn retained_savepoint_usage(&self) -> Result<WorkspaceUsage> {
+        self.savepoints
+            .iter()
+            .try_fold(WorkspaceUsage::default(), |usage, savepoint| {
+                usage.checked_add(savepoint.usage)
+            })
+    }
+
+    fn savepoint_usage(&self) -> Result<WorkspaceUsage> {
+        self.graph
+            .backend
+            .savepoint_usage()?
+            .checked_add(WorkspaceUsage {
+                bytes: std::mem::size_of::<TransactionSavepoint>(),
+                records: 0,
+            })
+    }
+
+    fn sync_backend_workspace_limits(&mut self) -> Result<()> {
+        let limits = (|| {
+            let retained = self.retained_savepoint_usage()?;
+            let max_workspace_bytes = self
+                .max_workspace_bytes
+                .map(|limit| {
+                    limit
+                        .checked_sub(retained.bytes)
+                        .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))
+                })
+                .transpose()?;
+            let max_records = self
+                .max_records
+                .map(|limit| {
+                    limit
+                        .checked_sub(retained.records)
+                        .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))
+                })
+                .transpose()?;
+            Ok::<_, Error>((max_workspace_bytes, max_records))
+        })();
+        let (max_workspace_bytes, max_records) = match limits {
+            Ok(limits) => limits,
+            Err(error) => {
+                self.fail(TransactionErrorKind::ResourceLimit);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self
+            .graph
+            .backend
+            .set_workspace_limits(max_workspace_bytes, max_records)
+        {
+            self.fail(TransactionErrorKind::ResourceLimit);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, kind: TransactionErrorKind) {
+        self.state = TransactionHandleState::Failed(kind);
+        self.graph.backend.mark_transaction_failed();
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        if let TransactionHandleState::Failed(kind) = self.state {
+            return Err(Error::Transaction(kind));
+        }
+        self.check_control_state()?;
+        self.check_resource_limits(WorkspaceUsage::default())?;
         let result = self.graph.backend.commit_transaction();
         self.state = TransactionHandleState::Completed;
         result
@@ -828,14 +1262,417 @@ fn is_write_statement(statement: &Statement) -> bool {
     !matches!(statement, Statement::Single(_) | Statement::Union { .. })
 }
 
-fn create_properties(node: &NodePattern, params: &Params) -> Result<Properties> {
+fn create_properties(
+    storage: &dyn StorageInterface,
+    node: &NodePattern,
+    params: &Params,
+) -> Result<Properties> {
+    let ids = BTreeMap::new();
     node.properties
         .iter()
         .map(|property| {
-            evaluate_create_expression(&property.expression, params)
+            evaluate_write_expression_with_entities(storage, &ids, &property.expression, params)
                 .map(|value| (property.key.clone(), value))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod transaction_option_tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct CancellingStorage {
+        checks: Cell<usize>,
+        cancel_at: usize,
+    }
+
+    impl StorageInterface for CancellingStorage {
+        fn check_query_control(&self) -> Result<()> {
+            let checks = self.checks.get() + 1;
+            self.checks.set(checks);
+            if checks >= self.cancel_at {
+                Err(Error::Transaction(TransactionErrorKind::Cancelled))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn node_ids(&self) -> Vec<NodeId> {
+            Vec::new()
+        }
+
+        fn node(&self, _id: NodeId) -> Option<&crate::graph_model::Node> {
+            None
+        }
+
+        fn relationship(&self, _id: RelationshipId) -> Option<&crate::graph_model::Relationship> {
+            None
+        }
+
+        fn outgoing_relationships(&self, _id: NodeId) -> &[RelationshipId] {
+            &[]
+        }
+
+        fn incoming_relationships(&self, _id: NodeId) -> &[RelationshipId] {
+            &[]
+        }
+
+        fn nodes_with_label(&self, _label: &str) -> &[NodeId] {
+            &[]
+        }
+
+        fn node_by_external_id(&self, _external_id: &str) -> Option<NodeId> {
+            None
+        }
+
+        fn relationship_by_external_id(&self, _external_id: &str) -> Option<RelationshipId> {
+            None
+        }
+    }
+
+    #[test]
+    fn api_comparison_scans_propagate_cancellation() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let values = (0..QUERY_CONTROL_COMPARISON_BATCH * 3).collect::<Vec<_>>();
+        assert!(matches!(
+            controlled_position(&storage, &values, |value| *value == usize::MAX),
+            Err(Error::Transaction(TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        let list = Value::List(
+            (0..QUERY_CONTROL_COMPARISON_BATCH * 3)
+                .map(|value| Value::Integer(value as i64))
+                .collect(),
+        );
+        assert!(matches!(
+            evaluate_write_in_predicate(list, Value::Integer(-1), Some(&storage)),
+            Err(Error::Transaction(TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 1,
+        };
+        let mut rows = vec![Record {
+            values: vec![Value::Integer(1)],
+        }];
+        assert!(matches!(
+            deduplicate_rows(&storage, &mut rows),
+            Err(Error::Transaction(TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 2,
+        };
+        assert!(matches!(
+            evaluate_write_range_value(
+                Value::Integer(1),
+                Value::Integer(1_000_000),
+                None,
+                Some(&storage),
+            ),
+            Err(Error::Transaction(TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 1,
+        };
+        let item = ReturnItem {
+            expression: ReturnExpression::Scalar(Expression::Literal(Value::Integer(1))),
+            alias: None,
+        };
+        assert!(matches!(
+            project_created_item(&storage, 0, None, &item, &Params::new()),
+            Err(Error::Transaction(TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn workspace_limits_accept_exact_boundaries_and_charge_savepoints() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let (base_usage, usage, savepoint_usage) = {
+            let mut transaction = graph.transaction().unwrap();
+            let base_usage = transaction.graph.backend.workspace_usage().unwrap();
+            transaction
+                .query("CREATE (:BudgetBoundary {value: 1})", Params::new())
+                .unwrap();
+            let usage = transaction.graph.backend.workspace_usage().unwrap();
+            let savepoint_usage = transaction.savepoint_usage().unwrap();
+            transaction.rollback().unwrap();
+            (base_usage, usage, savepoint_usage)
+        };
+        assert!(base_usage.bytes > 0);
+        assert_eq!(base_usage.records, 0);
+        assert!(usage.bytes > 0);
+        assert!(usage.records > 0);
+
+        graph
+            .transaction_with_options(TransactionOptions {
+                max_workspace_bytes: Some(base_usage.bytes),
+                ..TransactionOptions::default()
+            })
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert!(matches!(
+            graph.transaction_with_options(TransactionOptions {
+                max_workspace_bytes: Some(base_usage.bytes - 1),
+                ..TransactionOptions::default()
+            }),
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        ));
+
+        {
+            let mut transaction = graph
+                .transaction_with_options(TransactionOptions {
+                    max_workspace_bytes: Some(usage.bytes),
+                    max_records: Some(usage.records),
+                    ..TransactionOptions::default()
+                })
+                .unwrap();
+            transaction
+                .query("CREATE (:BudgetBoundary {value: 1})", Params::new())
+                .unwrap();
+            transaction.rollback().unwrap();
+        }
+
+        for options in [
+            TransactionOptions {
+                max_workspace_bytes: Some(usage.bytes - 1),
+                ..TransactionOptions::default()
+            },
+            TransactionOptions {
+                max_records: Some(usage.records - 1),
+                ..TransactionOptions::default()
+            },
+        ] {
+            let mut transaction = graph.transaction_with_options(options).unwrap();
+            assert!(matches!(
+                transaction.query("CREATE (:BudgetBoundary {value: 1})", Params::new()),
+                Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        let savepoint_limit = usage.checked_add(savepoint_usage).unwrap();
+        let mut transaction = graph
+            .transaction_with_options(TransactionOptions {
+                max_workspace_bytes: Some(savepoint_limit.bytes),
+                max_records: Some(savepoint_limit.records),
+                ..TransactionOptions::default()
+            })
+            .unwrap();
+        transaction
+            .query("CREATE (:BudgetBoundary {value: 1})", Params::new())
+            .unwrap();
+        let _ = transaction.savepoint().unwrap();
+        assert!(matches!(
+            transaction.savepoint(),
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        ));
+        transaction.rollback().unwrap();
+    }
+
+    #[test]
+    fn retained_savepoints_reduce_per_mutation_workspace_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let (one_node_usage, savepoint_usage) = {
+            let transaction = graph.transaction().unwrap();
+            let savepoint_usage = transaction.savepoint_usage().unwrap();
+            transaction
+                .graph
+                .write_storage()
+                .unwrap()
+                .create_node(Vec::new(), Properties::new())
+                .unwrap();
+            let one_node_usage = transaction.graph.backend.workspace_usage().unwrap();
+            transaction.rollback().unwrap();
+            (one_node_usage, savepoint_usage)
+        };
+        let limit = one_node_usage.checked_add(savepoint_usage).unwrap();
+
+        let mut transaction = graph
+            .transaction_with_options(TransactionOptions {
+                max_workspace_bytes: Some(limit.bytes),
+                ..TransactionOptions::default()
+            })
+            .unwrap();
+        let _ = transaction.savepoint().unwrap();
+        transaction
+            .graph
+            .write_storage()
+            .unwrap()
+            .create_node(Vec::new(), Properties::new())
+            .unwrap();
+        assert!(matches!(
+            transaction
+                .graph
+                .write_storage()
+                .unwrap()
+                .create_node(Vec::new(), Properties::new()),
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        ));
+        transaction.rollback().unwrap();
+    }
+
+    #[test]
+    fn savepoint_rollback_does_not_clear_deadline_or_cancellation() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        {
+            let mut transaction = graph.transaction().unwrap();
+            let savepoint = transaction.savepoint().unwrap();
+            transaction.deadline = Some(Instant::now());
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", Params::new()),
+                Err(Error::Transaction(TransactionErrorKind::TimedOut))
+            ));
+            transaction.rollback_to(savepoint).unwrap();
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", Params::new()),
+                Err(Error::Transaction(TransactionErrorKind::TimedOut))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        {
+            let token = CancellationToken::new();
+            let mut transaction = graph
+                .transaction_with_options(TransactionOptions {
+                    cancellation_token: Some(token.clone()),
+                    ..TransactionOptions::default()
+                })
+                .unwrap();
+            let savepoint = transaction.savepoint().unwrap();
+            token.cancel();
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", Params::new()),
+                Err(Error::Transaction(TransactionErrorKind::Cancelled))
+            ));
+            transaction.rollback_to(savepoint).unwrap();
+            assert!(matches!(
+                transaction.query("MATCH (n) RETURN n", Params::new()),
+                Err(Error::Transaction(TransactionErrorKind::Cancelled))
+            ));
+            transaction.rollback().unwrap();
+        }
+    }
+
+    #[test]
+    fn read_only_savepoints_charge_their_handle_state() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j(&database).unwrap();
+        let savepoint_bytes = std::mem::size_of::<TransactionSavepoint>();
+
+        {
+            let mut transaction = graph
+                .transaction_with_options(TransactionOptions {
+                    max_workspace_bytes: Some(savepoint_bytes),
+                    ..TransactionOptions::default()
+                })
+                .unwrap();
+            let _ = transaction.savepoint().unwrap();
+            assert!(matches!(
+                transaction.savepoint(),
+                Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+            ));
+            transaction.rollback().unwrap();
+        }
+
+        let mut transaction = graph
+            .transaction_with_options(TransactionOptions {
+                max_workspace_bytes: Some(savepoint_bytes - 1),
+                ..TransactionOptions::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            transaction.savepoint(),
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        ));
+        transaction.rollback().unwrap();
+    }
+
+    #[test]
+    fn controlled_executor_propagates_deadlines_and_clears_control_state() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j(&database).unwrap();
+        let statement = parse_statement("MATCH (n) RETURN n").unwrap();
+
+        assert!(matches!(
+            graph.execute_controlled_statement(
+                statement,
+                &Params::new(),
+                QueryControl {
+                    deadline: Some(Instant::now()),
+                    cancellation_token: None,
+                },
+            ),
+            Err(Error::Transaction(TransactionErrorKind::TimedOut))
+        ));
+        assert!(graph.query_control.is_none());
+        assert!(graph
+            .query("MATCH (n) RETURN n", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+
+    #[test]
+    fn controlled_write_range_observes_deadline() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let graph = Graph::open_neo4j(&database).unwrap();
+        let control = QueryControl {
+            deadline: Some(Instant::now()),
+            cancellation_token: None,
+        };
+        let storage = ControlledStorage {
+            storage: graph.backend.read(),
+            control: Some(&control),
+        };
+
+        assert!(matches!(
+            evaluate_write_range_value(
+                Value::Integer(1),
+                Value::Integer(1_000_000),
+                None,
+                Some(&storage),
+            ),
+            Err(Error::Transaction(TransactionErrorKind::TimedOut))
+        ));
+    }
 }
 
 fn find_merge_node(
@@ -844,13 +1681,20 @@ fn find_merge_node(
     properties: &Properties,
 ) -> Result<Option<NodeId>> {
     for node_id in storage.node_ids() {
+        storage.check_query_control()?;
         let node = storage
             .node(node_id)
             .ok_or_else(|| Error::Execution(format!("missing node id {node_id}")))?;
-        if pattern
-            .labels
-            .iter()
-            .all(|label| node.labels.iter().any(|node_label| node_label == label))
+        let mut labels_match = true;
+        for label in &pattern.labels {
+            if controlled_position(storage, &node.labels, |node_label| node_label == label)?
+                .is_none()
+            {
+                labels_match = false;
+                break;
+            }
+        }
+        if labels_match
             && properties
                 .iter()
                 .all(|(key, value)| node.properties.get(key) == Some(value))
@@ -871,11 +1715,17 @@ fn find_merge_relationship(
     properties: &Properties,
 ) -> Result<Option<RelationshipId>> {
     for relationship_id in storage.outgoing_relationships(start) {
+        storage.check_query_control()?;
         let relationship = storage.relationship(*relationship_id).ok_or_else(|| {
             Error::Execution(format!("missing relationship id {relationship_id}"))
         })?;
         if relationship.end == end
-            && relationship_matches_merge_properties(relationship, relationship_types, properties)
+            && relationship_matches_merge_properties(
+                storage,
+                relationship,
+                relationship_types,
+                properties,
+            )?
         {
             return Ok(Some(*relationship_id));
         }
@@ -883,15 +1733,17 @@ fn find_merge_relationship(
 
     if direction == Direction::Undirected {
         for relationship_id in storage.incoming_relationships(start) {
+            storage.check_query_control()?;
             let relationship = storage.relationship(*relationship_id).ok_or_else(|| {
                 Error::Execution(format!("missing relationship id {relationship_id}"))
             })?;
             if relationship.start == end
                 && relationship_matches_merge_properties(
+                    storage,
                     relationship,
                     relationship_types,
                     properties,
-                )
+                )?
             {
                 return Ok(Some(*relationship_id));
             }
@@ -1837,16 +2689,20 @@ fn relationship_write_endpoints(
 }
 
 fn relationship_matches_merge_properties(
+    storage: &dyn StorageInterface,
     relationship: &crate::graph_model::Relationship,
     relationship_types: &[String],
     properties: &Properties,
-) -> bool {
-    relationship_types
-        .iter()
-        .any(|relationship_type| relationship_type == &relationship.r#type)
-        && properties
-            .iter()
-            .all(|(key, value)| relationship.properties.get(key) == Some(value))
+) -> Result<bool> {
+    Ok(
+        controlled_position(storage, relationship_types, |relationship_type| {
+            relationship_type == &relationship.r#type
+        })?
+        .is_some()
+            && properties
+                .iter()
+                .all(|(key, value)| relationship.properties.get(key) == Some(value)),
+    )
 }
 
 fn apply_merge_actions(
@@ -2106,10 +2962,6 @@ fn node_id_from_entities(
     }
 }
 
-fn evaluate_create_expression(expression: &Expression, params: &Params) -> Result<Value> {
-    evaluate_write_expression(expression, params)
-}
-
 fn evaluate_write_expression(expression: &Expression, params: &Params) -> Result<Value> {
     match expression {
         Expression::Literal(value) => Ok(value.clone()),
@@ -2199,6 +3051,7 @@ fn evaluate_write_expression(expression: &Expression, params: &Params) -> Result
             step.as_ref()
                 .map(|step| evaluate_write_expression(step, params))
                 .transpose()?,
+            None,
         ),
         Expression::ListIndex { value, index } => evaluate_write_list_index_value(
             evaluate_write_expression(value, params)?,
@@ -2412,7 +3265,7 @@ fn evaluate_contextless_write_predicate(predicate: &Predicate, params: &Params) 
         Predicate::In { item, list } => {
             let item = evaluate_write_expression(item, params)?;
             let list = evaluate_write_expression(list, params)?;
-            evaluate_write_in_predicate(list, item)
+            evaluate_write_in_predicate(list, item, None)
         }
         Predicate::StringMatch {
             left,
@@ -2578,6 +3431,7 @@ fn evaluate_write_expression_with_entities(
             step.as_ref()
                 .map(|step| evaluate_write_expression_with_entities(storage, ids, step, params))
                 .transpose()?,
+            Some(storage),
         ),
         Expression::ListIndex { value, index } => evaluate_write_list_index_value(
             evaluate_write_expression_with_entities(storage, ids, value, params)?,
@@ -2970,7 +3824,10 @@ fn evaluate_write_list_comprehension_with_entities(
     };
 
     let mut output = Vec::new();
-    for value in values {
+    for (index, value) in values.into_iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
         if let Some(predicate) = predicate {
             let predicate = substitute_predicate_value(predicate, variable, &value);
             if !evaluate_write_predicate(storage, ids, &predicate, params)? {
@@ -3018,6 +3875,7 @@ fn evaluate_write_pattern_comprehension(
         Error::Execution("pattern comprehension is missing a bound endpoint".to_string())
     })?;
 
+    storage.check_query_control()?;
     let relationship_ids = match (start_id.is_some(), chain.relationship.direction) {
         (true, Direction::Outgoing) | (false, Direction::Incoming) => {
             storage.outgoing_relationships(anchor_id).to_vec()
@@ -3034,7 +3892,10 @@ fn evaluate_write_pattern_comprehension(
     };
 
     let mut values = Vec::new();
-    for relationship_id in relationship_ids {
+    for (index, relationship_id) in relationship_ids.into_iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
         let relationship = storage.relationship(relationship_id).ok_or_else(|| {
             Error::Execution(format!("relationship id {relationship_id} does not exist"))
         })?;
@@ -3128,7 +3989,10 @@ fn evaluate_write_list_predicate_with_entities(
     };
 
     let mut matches = 0usize;
-    for value in &values {
+    for (index, value) in values.iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
         let predicate = substitute_predicate_value(predicate, variable, value);
         if evaluate_write_predicate(storage, ids, &predicate, params)? {
             matches += 1;
@@ -3164,7 +4028,10 @@ fn evaluate_write_reduce_with_entities(
     };
 
     let mut accumulator_value = initial;
-    for value in values {
+    for (index, value) in values.into_iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
         let expression = substitute_expression_value(expression, accumulator, &accumulator_value);
         let expression = substitute_expression_value(&expression, variable, &value);
         accumulator_value =
@@ -3206,7 +4073,7 @@ fn evaluate_write_predicate(
         Predicate::In { item, list } => {
             let item = evaluate_write_expression_with_entities(storage, ids, item, params)?;
             let list = evaluate_write_expression_with_entities(storage, ids, list, params)?;
-            evaluate_write_in_predicate(list, item)
+            evaluate_write_in_predicate(list, item, Some(storage))
         }
         Predicate::StringMatch {
             left,
@@ -3267,6 +4134,7 @@ fn evaluate_write_pattern_predicate(
         Error::Execution("pattern predicate is missing a bound endpoint".to_string())
     })?;
 
+    storage.check_query_control()?;
     let relationship_ids = match (start_id.is_some(), chain.relationship.direction) {
         (true, Direction::Outgoing) | (false, Direction::Incoming) => {
             storage.outgoing_relationships(anchor_id).to_vec()
@@ -3282,7 +4150,10 @@ fn evaluate_write_pattern_predicate(
             .collect::<Vec<_>>(),
     };
 
-    for relationship_id in relationship_ids {
+    for (index, relationship_id) in relationship_ids.into_iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
         let relationship = storage.relationship(relationship_id).ok_or_else(|| {
             Error::Execution(format!("relationship id {relationship_id} does not exist"))
         })?;
@@ -3407,12 +4278,10 @@ fn write_node_matches(
     pattern: &NodePattern,
     params: &Params,
 ) -> Result<bool> {
-    if !pattern
-        .labels
-        .iter()
-        .all(|label| node.labels.iter().any(|node_label| node_label == label))
-    {
-        return Ok(false);
+    for label in &pattern.labels {
+        if controlled_position(storage, &node.labels, |node_label| node_label == label)?.is_none() {
+            return Ok(false);
+        }
     }
 
     write_properties_match(storage, ids, &node.properties, &pattern.properties, params)
@@ -3426,10 +4295,10 @@ fn write_relationship_matches(
     params: &Params,
 ) -> Result<bool> {
     if !pattern.types.is_empty()
-        && !pattern
-            .types
-            .iter()
-            .any(|relationship_type| relationship_type == &relationship.r#type)
+        && controlled_position(storage, &pattern.types, |relationship_type| {
+            relationship_type == &relationship.r#type
+        })?
+        .is_none()
     {
         return Ok(false);
     }
@@ -3731,7 +4600,12 @@ fn evaluate_write_tail_value(value: Value) -> Result<Value> {
     }
 }
 
-fn evaluate_write_range_value(start: Value, end: Value, step: Option<Value>) -> Result<Value> {
+fn evaluate_write_range_value(
+    start: Value,
+    end: Value,
+    step: Option<Value>,
+    storage: Option<&dyn StorageInterface>,
+) -> Result<Value> {
     if matches!(start, Value::Null)
         || matches!(end, Value::Null)
         || step
@@ -3770,6 +4644,11 @@ fn evaluate_write_range_value(start: Value, end: Value, step: Option<Value>) -> 
     let mut current = start;
     if step > 0 {
         while current <= end {
+            if values.len() % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+                if let Some(storage) = storage {
+                    storage.check_query_control()?;
+                }
+            }
             values.push(Value::Integer(current));
             let Some(next) = current.checked_add(step) else {
                 break;
@@ -3778,6 +4657,11 @@ fn evaluate_write_range_value(start: Value, end: Value, step: Option<Value>) -> 
         }
     } else {
         while current >= end {
+            if values.len() % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+                if let Some(storage) = storage {
+                    storage.check_query_control()?;
+                }
+            }
             values.push(Value::Integer(current));
             let Some(next) = current.checked_add(step) else {
                 break;
@@ -4327,16 +5211,28 @@ fn compare_write_values(left: &Value, operator: ComparisonOperator, right: &Valu
     }
 }
 
-fn evaluate_write_in_predicate(list: Value, item: Value) -> Result<bool> {
+fn evaluate_write_in_predicate(
+    list: Value,
+    item: Value,
+    storage: Option<&dyn StorageInterface>,
+) -> Result<bool> {
     let Value::List(values) = list else {
         return Err(Error::Validation(
             "IN right-hand side must be a list".to_string(),
         ));
     };
 
-    Ok(values.iter().any(|value| {
-        item == *value || numeric_write_ordering(&item, value) == Some(Ordering::Equal)
-    }))
+    for chunk in values.chunks(QUERY_CONTROL_COMPARISON_BATCH) {
+        if let Some(storage) = storage {
+            storage.check_query_control()?;
+        }
+        if chunk.iter().any(|value| {
+            item == *value || numeric_write_ordering(&item, value) == Some(Ordering::Equal)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn evaluate_write_string_predicate(
@@ -4506,6 +5402,7 @@ fn project_created_relationships_item(
     item: &ReturnItem,
     params: &Params,
 ) -> Result<Value> {
+    storage.check_query_control()?;
     match &item.expression {
         ReturnExpression::Variable(variable)
             if created
@@ -4581,7 +5478,7 @@ fn project_created_relationships_item(
             )
         }
         ReturnExpression::Scalar(expression) => {
-            evaluate_create_return_expression(expression, params)
+            evaluate_create_return_expression(storage, expression, params)
         }
         ReturnExpression::Star => Err(Error::Execution(
             "CREATE relationship RETURN * should be expanded before projection".to_string(),
@@ -4625,33 +5522,38 @@ fn created_path_value(storage: &dyn StorageInterface, path: &CreatedPath) -> Res
 }
 
 fn created_path_nodes_value(storage: &dyn StorageInterface, path: &CreatedPath) -> Result<Value> {
-    path.nodes
-        .iter()
-        .map(|node_id| {
-            let node = storage
-                .node(*node_id)
-                .ok_or_else(|| Error::Execution("created path node is missing".to_string()))?;
-            Ok(crate::NodeValue::new(
-                node.external_id.clone(),
-                node.labels.clone(),
-                node.properties.clone(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(|nodes| Value::List(nodes.into_iter().map(Value::Node).collect()))
+    let mut nodes = Vec::with_capacity(path.nodes.len());
+    for (index, node_id) in path.nodes.iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
+        let node = storage
+            .node(*node_id)
+            .ok_or_else(|| Error::Execution("created path node is missing".to_string()))?;
+        nodes.push(Value::Node(crate::NodeValue::new(
+            node.external_id.clone(),
+            node.labels.clone(),
+            node.properties.clone(),
+        )));
+    }
+    Ok(Value::List(nodes))
 }
 
 fn created_path_relationships_value(
     storage: &dyn StorageInterface,
     path: &CreatedPath,
 ) -> Result<Value> {
-    path.relationships
-        .iter()
-        .map(|relationship_id| relationship_value(storage, *relationship_id))
-        .collect::<Result<Vec<_>>>()
-        .map(|relationships| {
-            Value::List(relationships.into_iter().map(Value::Relationship).collect())
-        })
+    let mut relationships = Vec::with_capacity(path.relationships.len());
+    for (index, relationship_id) in path.relationships.iter().enumerate() {
+        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
+            storage.check_query_control()?;
+        }
+        relationships.push(Value::Relationship(relationship_value(
+            storage,
+            *relationship_id,
+        )?));
+    }
+    Ok(Value::List(relationships))
 }
 
 fn project_created_item(
@@ -4661,6 +5563,7 @@ fn project_created_item(
     item: &ReturnItem,
     params: &Params,
 ) -> Result<Value> {
+    storage.check_query_control()?;
     match &item.expression {
         ReturnExpression::Variable(variable) if Some(variable.as_str()) == created_variable => {
             let node = storage
@@ -4713,7 +5616,7 @@ fn project_created_item(
                 let ids = BTreeMap::from([(variable.to_string(), EntityId::Node(node_id))]);
                 evaluate_write_expression_with_entities(storage, &ids, expression, params)
             } else {
-                evaluate_create_return_expression(expression, params)
+                evaluate_create_return_expression(storage, expression, params)
             }
         }
         ReturnExpression::Star => Err(Error::Execution(
@@ -4732,6 +5635,7 @@ fn project_created_relationship_item(
     item: &ReturnItem,
     params: &Params,
 ) -> Result<Value> {
+    storage.check_query_control()?;
     let relationship = storage
         .relationship(relationship_id)
         .ok_or_else(|| Error::Execution("created relationship is missing".to_string()))?;
@@ -4781,7 +5685,7 @@ fn project_created_relationship_item(
             Ok(Value::String(relationship.external_id.clone()))
         }
         ReturnExpression::Scalar(expression) => {
-            evaluate_create_return_expression(expression, params)
+            evaluate_create_return_expression(storage, expression, params)
         }
         ReturnExpression::Star => Err(Error::Execution(
             "CREATE relationship RETURN * should be expanded before projection".to_string(),
@@ -4814,6 +5718,7 @@ fn project_set_item(
     item: &ReturnItem,
     params: &Params,
 ) -> Result<Value> {
+    storage.check_query_control()?;
     match &item.expression {
         ReturnExpression::Variable(variable) => match set_entity_id(ids, variable)? {
             EntityId::Node(node_id) => {
@@ -4965,8 +5870,12 @@ fn relationship_value(
     ))
 }
 
-fn evaluate_create_return_expression(expression: &Expression, params: &Params) -> Result<Value> {
-    evaluate_write_expression(expression, params)
+fn evaluate_create_return_expression(
+    storage: &dyn StorageInterface,
+    expression: &Expression,
+    params: &Params,
+) -> Result<Value> {
+    evaluate_write_expression_with_entities(storage, &BTreeMap::new(), expression, params)
 }
 
 fn create_return_column(item: &ReturnItem) -> String {
@@ -4983,16 +5892,18 @@ fn create_return_column(item: &ReturnItem) -> String {
         })
 }
 
-fn deduplicate_rows(rows: &mut Vec<Record>) {
+fn deduplicate_rows(storage: &dyn StorageInterface, rows: &mut Vec<Record>) -> Result<()> {
     let mut seen = Vec::<Record>::new();
-    rows.retain(|row| {
-        if seen.iter().any(|seen_row| seen_row == row) {
-            false
-        } else {
+    let mut distinct = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        storage.check_query_control()?;
+        if controlled_position(storage, &seen, |seen_row| seen_row == &row)?.is_none() {
             seen.push(row.clone());
-            true
+            distinct.push(row);
         }
-    });
+    }
+    *rows = distinct;
+    Ok(())
 }
 
 fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> Result<Query> {

@@ -3,15 +3,8 @@ use std::collections::BTreeMap;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
+use crate::shell::{parse_shell_command, ShellCommand};
 use crate::{Error, Graph, Params, QueryResult, Result, Transaction, TransactionErrorKind, Value};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShellCommand {
-    Begin,
-    Commit,
-    Rollback,
-    Exit,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReplInput {
@@ -258,16 +251,6 @@ fn read_input(editor: &mut impl LineEditor, buffer: &mut String) -> Result<ReplI
             }
             Err(error) => return Err(Error::Console(error.to_string())),
         }
-    }
-}
-
-fn parse_shell_command(input: &str) -> Option<ShellCommand> {
-    match input {
-        ":begin" => Some(ShellCommand::Begin),
-        ":commit" => Some(ShellCommand::Commit),
-        ":rollback" => Some(ShellCommand::Rollback),
-        ":exit" | ":quit" | ".exit" | ".quit" => Some(ShellCommand::Exit),
-        _ => None,
     }
 }
 

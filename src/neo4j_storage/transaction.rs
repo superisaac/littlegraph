@@ -1089,6 +1089,12 @@ fn decode(
     };
     let patch_count = cursor.u32()? as usize;
     validate_patch_count(patch_count, journal_path)?;
+    validate_patch_count_fits_content(
+        patch_count,
+        cursor.remaining().len(),
+        version,
+        journal_path,
+    )?;
     let mut patches = Vec::new();
     patches.try_reserve_exact(patch_count).map_err(|error| {
         invalid_journal(
@@ -1138,6 +1144,34 @@ fn decode(
     };
     change_set.validate()?;
     Ok((change_set, committed))
+}
+
+fn validate_patch_count_fits_content(
+    patch_count: usize,
+    remaining_bytes: usize,
+    version: u32,
+    journal_path: &Path,
+) -> Result<()> {
+    // Every valid path and after-image contains at least one byte. Legacy
+    // journals also contain an equally sized before-image.
+    let minimum_patch_bytes = size_of::<u16>()
+        + 1
+        + size_of::<u64>() * 2
+        + size_of::<u32>()
+        + if version == LEGACY_VERSION {
+            2
+        } else {
+            size_of::<u32>() + 1
+        };
+    if patch_count > remaining_bytes / minimum_patch_bytes {
+        return Err(invalid_journal(
+            journal_path,
+            format!(
+                "journal patch count {patch_count} cannot fit in the remaining {remaining_bytes} bytes"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_patch_shape(
@@ -2336,6 +2370,22 @@ mod tests {
         let error = recover(directory.path()).unwrap_err();
         assert!(error.to_string().contains("journal patch count"));
         assert!(error.to_string().contains("exceeds limit"));
+        assert!(journal_path.exists());
+        assert_eq!(
+            fs::read(directory.path().join("records.db")).unwrap(),
+            b"abcdefghij"
+        );
+
+        let mut bytes = encode(&change_set).unwrap();
+        bytes[28..32].copy_from_slice(&(MAX_PATCH_COUNT as u32).to_be_bytes());
+        let checksum_offset = bytes.len() - size_of::<u64>();
+        let updated_checksum = checksum(&bytes[..checksum_offset]);
+        bytes[checksum_offset..].copy_from_slice(&updated_checksum.to_be_bytes());
+        fs::write(&journal_path, bytes).unwrap();
+
+        let error = recover(directory.path()).unwrap_err();
+        assert!(error.to_string().contains("journal patch count"));
+        assert!(error.to_string().contains("cannot fit"));
         assert!(journal_path.exists());
         assert_eq!(
             fs::read(directory.path().join("records.db")).unwrap(),

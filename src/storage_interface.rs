@@ -4,6 +4,10 @@ use crate::value::{Properties, Value};
 
 /// Read-only storage operations required to execute a query plan.
 pub(crate) trait StorageInterface {
+    fn check_query_control(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn node_ids(&self) -> Vec<NodeId>;
 
     fn node(&self, id: NodeId) -> Option<&Node>;

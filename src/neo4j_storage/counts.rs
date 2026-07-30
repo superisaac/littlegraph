@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{Neo4jStoreError, Result};
@@ -89,45 +90,9 @@ struct TreeState {
 }
 
 pub(super) fn locate_node_count(path: &Path, label_id: i32) -> Result<CountEntry> {
-    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    validate_metadata(path, &bytes)?;
-    let state_a = read_state(path, &bytes, STATE_PAGE_IDS[0])?;
-    let state_b = read_state(path, &bytes, STATE_PAGE_IDS[1])?;
-    let state = select_state(path, state_a, state_b)?;
-    let root_id = usize::try_from(state.root_id)
-        .map_err(|_| invalid(path, 0, "counts tree root page ID exceeds usize"))?;
-    let root_offset = root_id
-        .checked_mul(PAGE_SIZE)
-        .ok_or_else(|| invalid(path, 0, "counts tree root page offset overflow"))?;
-    let root = bytes
-        .get(root_offset..root_offset + PAGE_SIZE)
-        .ok_or_else(|| invalid(path, root_offset, "counts tree root page is truncated"))?;
-    if root[0] != TREE_NODE || root[1] & 0x0f != LEAF_NODE || (root[1] >> 4) & 0x0f != DATA_LAYER {
-        return Err(invalid(
-            path,
-            root_offset,
-            "counts tree root is not a single data leaf",
-        ));
-    }
-    let root_generation = read_u32(root, 2) as u64;
-    if root_generation != state.root_generation {
-        return Err(invalid(
-            path,
-            root_offset + 2,
-            "counts tree root generation does not match the selected state",
-        ));
-    }
-    let key_count = read_u32(root, 6) as usize;
-    if key_count > MAX_KEY_COUNT {
-        return Err(invalid(
-            path,
-            root_offset + 6,
-            "counts leaf key count exceeds fixed-size page capacity",
-        ));
-    }
+    let (_, state, root_offset, root) = read_tree(path)?;
+    validate_root(path, root_offset, &root, state.root_generation)?;
+    let key_count = read_u32(&root, 6) as usize;
     let target_first = label_id as i64 as u64;
     for position in 0..key_count {
         let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
@@ -137,7 +102,7 @@ pub(super) fn locate_node_count(path: &Path, label_id: i32) -> Result<CountEntry
             && read_u32(key, 9) == 0
         {
             let value_in_page = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE + position * VALUE_SIZE;
-            let count = read_u64(root, value_in_page);
+            let count = read_u64(&root, value_in_page);
             return Ok(CountEntry {
                 value_offset: (root_offset + value_in_page) as u64,
                 count,
@@ -152,39 +117,23 @@ pub(super) fn locate_node_count(path: &Path, label_id: i32) -> Result<CountEntry
 }
 
 pub(super) fn validate_relationship_group_degrees(path: &Path) -> Result<()> {
-    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    validate_metadata(path, &bytes)?;
-    let selected = select_state(
-        path,
-        read_state(path, &bytes, STATE_PAGE_IDS[0])?,
-        read_state(path, &bytes, STATE_PAGE_IDS[1])?,
-    )?;
-    let root_offset = usize::try_from(selected.root_id)
-        .ok()
-        .and_then(|id| id.checked_mul(PAGE_SIZE))
-        .ok_or_else(|| invalid(path, 0, "degree tree root page offset overflow"))?;
-    let root = bytes
-        .get(root_offset..root_offset + PAGE_SIZE)
-        .ok_or_else(|| invalid(path, root_offset, "degree tree root page is truncated"))?;
-    validate_root(path, root_offset, root, selected.root_generation)?;
-    let key_count = read_u32(root, 6) as usize;
+    let (_, selected, root_offset, root) = read_tree(path)?;
+    validate_root(path, root_offset, &root, selected.root_generation)?;
+    let key_count = read_u32(&root, 6) as usize;
     for position in 0..key_count {
         let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
         let key = &root[key_offset..key_offset + KEY_SIZE];
         if key[0] != RELATIONSHIP_GROUP_DEGREE_KEY_TYPE || read_u32(key, 9) != 0 {
             return Err(invalid(
                 path,
-                key_offset,
+                root_offset + key_offset,
                 "relationship group degree tree contains an invalid key",
             ));
         }
         if read_u64(key, 1) & 3 > 2 {
             return Err(invalid(
                 path,
-                key_offset,
+                root_offset + key_offset,
                 "relationship group degree key has an invalid direction",
             ));
         }
@@ -279,14 +228,7 @@ pub(super) fn prepare_counts_changes(
             "counts increments contain a duplicate key",
         ));
     }
-    let bytes = fs::read(path).map_err(|source| Neo4jStoreError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    validate_metadata(path, &bytes)?;
-    let state_a = read_state(path, &bytes, STATE_PAGE_IDS[0])?;
-    let state_b = read_state(path, &bytes, STATE_PAGE_IDS[1])?;
-    let selected = select_state(path, state_a, state_b)?;
+    let (file_len, selected, root_offset, mut new_root) = read_tree(path)?;
     let expected_pages = selected
         .last_id
         .checked_add(1)
@@ -294,21 +236,13 @@ pub(super) fn prepare_counts_changes(
     let expected_length = expected_pages
         .checked_mul(PAGE_SIZE as u64)
         .ok_or_else(|| invalid(path, 0, "counts tree file length overflow"))?;
-    if bytes.len() as u64 != expected_length {
+    if file_len != expected_length {
         return Err(invalid(
             path,
             0,
             "counts tree file length does not end at its last allocated page",
         ));
     }
-    let root_offset = usize::try_from(selected.root_id)
-        .ok()
-        .and_then(|id| id.checked_mul(PAGE_SIZE))
-        .ok_or_else(|| invalid(path, 0, "counts tree root page offset overflow"))?;
-    let mut new_root = bytes
-        .get(root_offset..root_offset + PAGE_SIZE)
-        .ok_or_else(|| invalid(path, root_offset, "counts tree root page is truncated"))?
-        .to_vec();
     validate_root(path, root_offset, &new_root, selected.root_generation)?;
     let key_count = read_u32(&new_root, 6) as usize;
     let mut entries = (0..key_count)
@@ -436,6 +370,98 @@ fn compare_keys(left: &[u8; KEY_SIZE], right: &[u8; KEY_SIZE]) -> std::cmp::Orde
         .then_with(|| (read_u32(left, 9) as i32).cmp(&(read_u32(right, 9) as i32)))
 }
 
+fn read_tree(path: &Path) -> Result<(u64, TreeState, usize, Vec<u8>)> {
+    let mut file = File::open(path).map_err(|source| Neo4jStoreError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| Neo4jStoreError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let metadata = read_region(
+        &mut file,
+        path,
+        0,
+        PAGE_SIZE,
+        0,
+        "counts tree metadata page is truncated",
+    )?;
+    validate_metadata(path, &metadata)?;
+
+    let mut states = Vec::with_capacity(STATE_PAGE_IDS.len());
+    for page_id in STATE_PAGE_IDS {
+        let offset = page_id
+            .checked_mul(PAGE_SIZE)
+            .ok_or_else(|| invalid(path, 0, "counts tree state page offset overflow"))?;
+        let page = read_region(
+            &mut file,
+            path,
+            offset as u64,
+            STATE_SIZE,
+            offset,
+            "counts tree state page is truncated",
+        )?;
+        states.push(read_state(&page, page_id));
+    }
+    let selected = select_state(path, states[0], states[1])?;
+    if selected.root_id > selected.last_id {
+        return Err(invalid(
+            path,
+            selected.page_id * PAGE_SIZE + 8,
+            "counts tree root page ID is beyond the last allocated page",
+        ));
+    }
+    let root_offset = usize::try_from(selected.root_id)
+        .ok()
+        .and_then(|id| id.checked_mul(PAGE_SIZE))
+        .ok_or_else(|| invalid(path, 0, "counts tree root page offset overflow"))?;
+    let root = read_region(
+        &mut file,
+        path,
+        root_offset as u64,
+        PAGE_SIZE,
+        root_offset,
+        "counts tree root page is truncated",
+    )?;
+    Ok((file_len, selected, root_offset, root))
+}
+
+fn read_region(
+    file: &mut File,
+    path: &Path,
+    offset: u64,
+    len: usize,
+    invalid_offset: usize,
+    truncated_message: &str,
+) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|source| Neo4jStoreError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut bytes = vec![0_u8; len];
+    let mut actual = 0;
+    while actual < len {
+        match file.read(&mut bytes[actual..]) {
+            Ok(0) => return Err(invalid(path, invalid_offset, truncated_message)),
+            Ok(count) => actual += count,
+            Err(source) if source.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(source) => {
+                return Err(Neo4jStoreError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 fn validate_root(path: &Path, root_offset: usize, root: &[u8], root_generation: u64) -> Result<()> {
     if root[0] != TREE_NODE || root[1] & 0x0f != LEAF_NODE || (root[1] >> 4) & 0x0f != DATA_LAYER {
         return Err(invalid(
@@ -459,6 +485,21 @@ fn validate_root(path: &Path, root_offset: usize, root: &[u8], root_generation: 
             "counts leaf key count exceeds fixed-size page capacity",
         ));
     }
+    let mut previous_key = None;
+    for position in 0..key_count {
+        let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+        let key: &[u8; KEY_SIZE] = root[key_offset..key_offset + KEY_SIZE]
+            .try_into()
+            .expect("validated fixed-size counts key");
+        if previous_key.is_some_and(|previous| compare_keys(&previous, key).is_ge()) {
+            return Err(invalid(
+                path,
+                root_offset + key_offset,
+                "counts leaf keys are not strictly increasing",
+            ));
+        }
+        previous_key = Some(*key);
+    }
     Ok(())
 }
 
@@ -475,14 +516,10 @@ fn validate_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_state(path: &Path, bytes: &[u8], page_id: usize) -> Result<TreeState> {
-    let offset = page_id * PAGE_SIZE;
-    let state = bytes
-        .get(offset..offset + STATE_SIZE)
-        .ok_or_else(|| invalid(path, offset, "counts tree state page is truncated"))?;
+fn read_state(state: &[u8], page_id: usize) -> TreeState {
     let fields = &state[..STATE_FIELDS_SIZE];
     let checksum = &state[STATE_FIELDS_SIZE..];
-    Ok(TreeState {
+    TreeState {
         page_id,
         stable_generation: read_u32(fields, 0),
         unstable_generation: read_u32(fields, 4),
@@ -491,7 +528,7 @@ fn read_state(path: &Path, bytes: &[u8], page_id: usize) -> Result<TreeState> {
         last_id: read_u64(fields, 24),
         clean: fields[56] == 1,
         valid: fields == checksum && fields[..56].iter().any(|byte| *byte != 0),
-    })
+    }
 }
 
 fn select_state(path: &Path, a: TreeState, b: TreeState) -> Result<TreeState> {
@@ -557,6 +594,8 @@ fn invalid(path: &Path, offset: usize, message: impl Into<String>) -> crate::Err
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn write_state(bytes: &mut [u8], page_id: usize, unstable: u32, clean: bool) {
@@ -604,6 +643,29 @@ mod tests {
         assert_eq!(total.count, 62);
         assert_eq!(total.value_offset, (5 * PAGE_SIZE + 5100) as u64);
         assert_eq!(locate_node_count(&path, 0).unwrap().count, 1);
+    }
+
+    #[test]
+    fn reads_and_updates_a_sparse_counts_tree_without_loading_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        let sparse_len = 1_u64 << 40;
+        let last_id = sparse_len / PAGE_SIZE as u64 - 1;
+        let mut bytes = counts_file(&[(-1, 62)]);
+        for page_id in STATE_PAGE_IDS {
+            let state_offset = page_id * PAGE_SIZE;
+            for copy_offset in [0, STATE_FIELDS_SIZE] {
+                bytes[state_offset + copy_offset + 24..state_offset + copy_offset + 32]
+                    .copy_from_slice(&last_id.to_be_bytes());
+            }
+        }
+        fs::write(&path, bytes).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(sparse_len).unwrap();
+
+        assert_eq!(locate_node_count(&path, -1).unwrap().count, 62);
+        let update = prepare_node_count_increment(&path, -1, 1).unwrap();
+        assert_eq!(read_u64(&update.root_page, 5100), 63);
     }
 
     #[test]
@@ -742,6 +804,37 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no node-count entry"));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_descending_persisted_count_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+
+        for entries in [vec![(-1, 1), (-1, 2)], vec![(1, 1), (0, 2)]] {
+            fs::write(&path, counts_file(&entries)).unwrap();
+            let error = locate_node_count(&path, -1).unwrap_err();
+            assert!(error.to_string().contains("not strictly increasing"));
+        }
+    }
+
+    #[test]
+    fn rejects_a_root_page_beyond_the_last_allocated_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("neostore.counts.db");
+        let mut bytes = counts_file(&[(-1, 1)]);
+        bytes.resize(PAGE_SIZE * 7, 0);
+        for page_id in STATE_PAGE_IDS {
+            let state_offset = page_id * PAGE_SIZE;
+            for copy_offset in [0, STATE_FIELDS_SIZE] {
+                bytes[state_offset + copy_offset + 8..state_offset + copy_offset + 16]
+                    .copy_from_slice(&6_u64.to_be_bytes());
+            }
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let error = locate_node_count(&path, -1).unwrap_err();
+        assert!(error.to_string().contains("last allocated page"));
     }
 
     #[test]
