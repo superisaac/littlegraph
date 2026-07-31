@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -17,6 +18,15 @@ const PREVIOUS_VERSION: u32 = 2;
 const LEGACY_VERSION: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 1 << 30;
 const MAX_PATCH_COUNT: usize = 1_000_000;
+const JOURNAL_FIXED_BYTES: u64 = (MAGIC.len()
+    + size_of::<u32>()
+    + size_of::<u64>()
+    + size_of::<u64>()
+    + size_of::<u32>()
+    + size_of::<u64>()
+    + COMMIT_MARKER.len()) as u64;
+const PATCH_FIXED_BYTES: u64 =
+    (size_of::<u16>() + size_of::<u64>() * 2 + size_of::<u32>() * 2) as u64;
 static TRANSACTION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,33 +127,74 @@ impl DatabaseLock {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+enum PatchData {
+    Memory(Vec<u8>),
+    Backed { offset: u64, len: usize },
+}
+
+impl PatchData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            Self::Backed { len, .. } => *len,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct FilePatch {
     relative_path: PathBuf,
     original_len: u64,
     offset: u64,
-    before: Vec<u8>,
-    after: Vec<u8>,
+    before: PatchData,
+    after: PatchData,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct ChangeSet {
     database_directory: PathBuf,
     store_identity: u64,
     transaction_id: u64,
     patches: Vec<FilePatch>,
+    max_journal_bytes: Option<u64>,
+    durable_bytes: u64,
+    backing: Option<Mutex<File>>,
 }
 
 #[allow(dead_code)]
 impl ChangeSet {
     pub(super) fn new(database_directory: impl AsRef<Path>) -> Result<Self> {
+        Self::new_with_limit(database_directory, None)
+    }
+
+    pub(super) fn new_with_limit(
+        database_directory: impl AsRef<Path>,
+        max_journal_bytes: Option<u64>,
+    ) -> Result<Self> {
+        if max_journal_bytes.is_some_and(|limit| JOURNAL_FIXED_BYTES > limit) {
+            return Err(resource_limit());
+        }
         let database_directory = database_directory.as_ref().to_path_buf();
         let store_identity = store_identity(&database_directory)?;
+        let backing = tempfile::tempfile_in(&database_directory).map_err(|source| {
+            Neo4jStoreError::Write {
+                path: database_directory.join(".littlegraph-changeset"),
+                source,
+            }
+        })?;
         Ok(Self {
             database_directory,
             store_identity,
             transaction_id: next_transaction_id(store_identity),
             patches: Vec::new(),
+            max_journal_bytes,
+            durable_bytes: JOURNAL_FIXED_BYTES,
+            backing: Some(Mutex::new(backing)),
         })
     }
 
@@ -188,10 +239,14 @@ impl ChangeSet {
                 ),
             ));
         }
+        let projected_bytes =
+            self.projected_journal_bytes(&relative_path, after.len(), after.len())?;
         let mut before = journal_buffer(after.len(), &self.journal_path())?;
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(&mut before))
             .map_err(|source| Neo4jStoreError::Read { path, source })?;
+        let before = self.stage_image(before)?;
+        let after = self.stage_image(after)?;
         self.patches.push(FilePatch {
             relative_path,
             original_len,
@@ -199,6 +254,7 @@ impl ChangeSet {
             before,
             after,
         });
+        self.durable_bytes = projected_bytes;
         Ok(())
     }
 
@@ -225,14 +281,149 @@ impl ChangeSet {
                 source,
             })?
             .len();
+        let projected_bytes = self.projected_journal_bytes(&relative_path, 0, after.len())?;
+        let after = self.stage_image(after)?;
         self.patches.push(FilePatch {
             relative_path,
             original_len,
             offset: original_len,
-            before: Vec::new(),
+            before: PatchData::Memory(Vec::new()),
             after,
         });
+        self.durable_bytes = projected_bytes;
         Ok(original_len)
+    }
+
+    fn projected_journal_bytes(
+        &self,
+        relative_path: &Path,
+        before_len: usize,
+        after_len: usize,
+    ) -> Result<u64> {
+        let patch_count =
+            self.patches.len().checked_add(1).ok_or_else(|| {
+                invalid_journal(self.journal_path(), "journal patch count overflow")
+            })?;
+        validate_patch_count(patch_count, &self.journal_path())?;
+        let path = relative_path
+            .to_str()
+            .ok_or_else(|| invalid_journal(self.journal_path(), "journal path is not UTF-8"))?;
+        u16::try_from(path.len())
+            .map_err(|_| invalid_journal(self.journal_path(), "journal path is too long"))?;
+        u32::try_from(before_len)
+            .map_err(|_| invalid_journal(self.journal_path(), "journal patch is too large"))?;
+        u32::try_from(after_len)
+            .map_err(|_| invalid_journal(self.journal_path(), "journal patch is too large"))?;
+        let projected = self
+            .durable_bytes
+            .checked_add(PATCH_FIXED_BYTES)
+            .and_then(|bytes| bytes.checked_add(path.len() as u64))
+            .and_then(|bytes| bytes.checked_add(before_len as u64))
+            .and_then(|bytes| bytes.checked_add(after_len as u64))
+            .ok_or_else(|| invalid_journal(self.journal_path(), "journal size overflow"))?;
+        if projected > MAX_JOURNAL_BYTES {
+            return Err(invalid_journal(
+                self.journal_path(),
+                format!("journal size {projected} exceeds limit {MAX_JOURNAL_BYTES}"),
+            ));
+        }
+        if self
+            .max_journal_bytes
+            .is_some_and(|limit| projected > limit)
+        {
+            return Err(resource_limit());
+        }
+        Ok(projected)
+    }
+
+    fn stage_image(&self, bytes: Vec<u8>) -> Result<PatchData> {
+        let Some(backing) = &self.backing else {
+            return Ok(PatchData::Memory(bytes));
+        };
+        let mut backing = backing.lock().map_err(|_| {
+            invalid_journal(self.journal_path(), "change-set backing lock poisoned")
+        })?;
+        let offset = backing
+            .seek(SeekFrom::End(0))
+            .map_err(|source| Neo4jStoreError::Write {
+                path: self.database_directory.join(".littlegraph-changeset"),
+                source,
+            })?;
+        backing
+            .write_all(&bytes)
+            .map_err(|source| Neo4jStoreError::Write {
+                path: self.database_directory.join(".littlegraph-changeset"),
+                source,
+            })?;
+        Ok(PatchData::Backed {
+            offset,
+            len: bytes.len(),
+        })
+    }
+
+    fn read_image(&self, image: &PatchData) -> Result<Vec<u8>> {
+        match image {
+            PatchData::Memory(bytes) => Ok(bytes.clone()),
+            PatchData::Backed { offset, len } => {
+                let backing = self.backing.as_ref().ok_or_else(|| {
+                    invalid_journal(self.journal_path(), "change-set backing file is missing")
+                })?;
+                let mut backing = backing.lock().map_err(|_| {
+                    invalid_journal(self.journal_path(), "change-set backing lock poisoned")
+                })?;
+                let mut bytes = journal_buffer(*len, &self.journal_path())?;
+                backing
+                    .seek(SeekFrom::Start(*offset))
+                    .and_then(|_| backing.read_exact(&mut bytes))
+                    .map_err(|source| Neo4jStoreError::Read {
+                        path: self.database_directory.join(".littlegraph-changeset"),
+                        source,
+                    })?;
+                Ok(bytes)
+            }
+        }
+    }
+
+    fn rebase_images_to_journal(&mut self) -> Result<()> {
+        let journal_path = self.journal_path();
+        let journal = File::open(&journal_path).map_err(|source| Neo4jStoreError::Read {
+            path: journal_path.clone(),
+            source,
+        })?;
+        let mut offset = (MAGIC.len()
+            + size_of::<u32>()
+            + size_of::<u64>()
+            + size_of::<u64>()
+            + size_of::<u32>()) as u64;
+        for patch in &mut self.patches {
+            let path_len = patch
+                .relative_path
+                .to_str()
+                .expect("journal validation checked UTF-8 paths")
+                .len() as u64;
+            offset = offset
+                .checked_add(PATCH_FIXED_BYTES)
+                .and_then(|value| value.checked_add(path_len))
+                .ok_or_else(|| invalid_journal(&journal_path, "journal image offset overflow"))?;
+            let before_len = patch.before.len();
+            let after_len = patch.after.len();
+            patch.before = PatchData::Backed {
+                offset,
+                len: before_len,
+            };
+            offset = offset
+                .checked_add(before_len as u64)
+                .ok_or_else(|| invalid_journal(&journal_path, "journal image offset overflow"))?;
+            patch.after = PatchData::Backed {
+                offset,
+                len: after_len,
+            };
+            offset = offset
+                .checked_add(after_len as u64)
+                .ok_or_else(|| invalid_journal(&journal_path, "journal image offset overflow"))?;
+        }
+        self.backing = Some(Mutex::new(journal));
+        Ok(())
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -287,7 +478,14 @@ impl ChangeSet {
 }
 
 #[allow(dead_code)]
-pub(super) fn commit(mut change_set: ChangeSet) -> Result<DurableCommitOutcome> {
+pub(super) fn commit(change_set: ChangeSet) -> Result<DurableCommitOutcome> {
+    commit_with_limit(change_set, None)
+}
+
+pub(super) fn commit_with_limit(
+    mut change_set: ChangeSet,
+    max_journal_bytes: Option<u64>,
+) -> Result<DurableCommitOutcome> {
     change_set.validate()?;
     let journal_path = change_set.journal_path();
     let temporary_journal_path = change_set.temporary_journal_path();
@@ -304,7 +502,12 @@ pub(super) fn commit(mut change_set: ChangeSet) -> Result<DurableCommitOutcome> 
     change_set.patches.sort_by(|left, right| {
         (&left.relative_path, left.offset).cmp(&(&right.relative_path, right.offset))
     });
-    let encoded = encode(&change_set)?;
+    let encoded_len = encoded_journal_len(&change_set, MAX_JOURNAL_BYTES)?;
+    if max_journal_bytes.is_some_and(|limit| encoded_len as u64 > limit) {
+        return Err(crate::Error::Transaction(
+            crate::TransactionErrorKind::ResourceLimit,
+        ));
+    }
     let mut journal = match OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -325,12 +528,16 @@ pub(super) fn commit(mut change_set: ChangeSet) -> Result<DurableCommitOutcome> 
         drop(journal);
         return cleanup_unpublished_journal(&change_set, commit_error);
     }
-    if let Err(source) = journal.write_all(&encoded) {
-        let commit_error: crate::Error = Neo4jStoreError::Write {
+    let write_result: Result<()> = (|| {
+        let mut buffered = BufWriter::with_capacity(64 * 1024, &mut journal);
+        write_encoded(&change_set, &mut buffered)?;
+        buffered.flush().map_err(|source| Neo4jStoreError::Write {
             path: temporary_journal_path.clone(),
             source,
-        }
-        .into();
+        })?;
+        Ok(())
+    })();
+    if let Err(commit_error) = write_result {
         drop(journal);
         return cleanup_unpublished_journal(&change_set, commit_error);
     }
@@ -369,6 +576,9 @@ pub(super) fn commit(mut change_set: ChangeSet) -> Result<DurableCommitOutcome> 
     }
     if let Err(commit_error) = commit_checkpoint(&change_set, CommitCheckpoint::AfterDirectorySync)
     {
+        return recover_failed_commit(&change_set, commit_error, false);
+    }
+    if let Err(commit_error) = change_set.rebase_images_to_journal() {
         return recover_failed_commit(&change_set, commit_error, false);
     }
 
@@ -426,6 +636,7 @@ pub(super) fn commit(mut change_set: ChangeSet) -> Result<DurableCommitOutcome> 
         return recover_failed_commit(&change_set, commit_error, true);
     }
     drop(journal);
+    change_set.backing = None;
     if let Err(commit_error) = commit_checkpoint(&change_set, CommitCheckpoint::BeforeJournalRemove)
     {
         return recover_failed_commit(&change_set, commit_error, true);
@@ -614,6 +825,29 @@ fn recover_failed_commit(
         };
     }
     if marker_durable {
+        if change_set.backing.is_none() {
+            return match recover(&change_set.database_directory) {
+                Ok(outcome)
+                    if outcome.transaction == RecoveredTransaction::Committed
+                        && outcome.journal_cleaned =>
+                {
+                    Ok(DurableCommitOutcome::Committed)
+                }
+                Ok(outcome) => Ok(DurableCommitOutcome::CommittedStoragePoisoned(
+                    commit_recovery_error(
+                        change_set,
+                        commit_error,
+                        invalid_journal(
+                            change_set.journal_path(),
+                            format!("unexpected durable recovery outcome {outcome:?}"),
+                        ),
+                    ),
+                )),
+                Err(recovery_error) => Ok(DurableCommitOutcome::CommittedStoragePoisoned(
+                    commit_recovery_error(change_set, commit_error, recovery_error),
+                )),
+            };
+        }
         return match verify_patches(change_set, PatchImage::After).and_then(|()| {
             remove_journal(&change_set.database_directory, &change_set.journal_path())
         }) {
@@ -736,22 +970,23 @@ fn apply_overwrite_patch(
     file: &mut File,
     image: PatchImage,
 ) -> Result<()> {
-    let expected = match image {
-        PatchImage::Before => &patch.after,
-        PatchImage::After => &patch.before,
+    let (expected_image, replacement_image) = match image {
+        PatchImage::Before => (&patch.after, &patch.before),
+        PatchImage::After => (&patch.before, &patch.after),
     };
-    let replacement = match image {
-        PatchImage::Before => &patch.before,
-        PatchImage::After => &patch.after,
-    };
-    let mut current = journal_buffer(expected.len(), &change_set.journal_path())?;
+    let mut current = journal_buffer(expected_image.len(), &change_set.journal_path())?;
     file.seek(SeekFrom::Start(patch.offset))
         .and_then(|_| file.read_exact(&mut current))
         .map_err(|source| Neo4jStoreError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-    if current != *expected && current != *replacement {
+    let matches_expected = {
+        let expected = change_set.read_image(expected_image)?;
+        current == expected
+    };
+    let replacement = change_set.read_image(replacement_image)?;
+    if !matches_expected && current != replacement {
         return Err(invalid_journal(
             change_set.journal_path(),
             format!(
@@ -762,7 +997,7 @@ fn apply_overwrite_patch(
         ));
     }
     file.seek(SeekFrom::Start(patch.offset))
-        .and_then(|_| file.write_all(replacement))
+        .and_then(|_| file.write_all(&replacement))
         .map_err(|source| Neo4jStoreError::Write {
             path: path.to_path_buf(),
             source,
@@ -804,6 +1039,7 @@ fn verify_append_patch(
         ));
     }
     if matches!(image, PatchImage::After) {
+        let after = change_set.read_image(&patch.after)?;
         let mut current = journal_buffer(patch.after.len(), &change_set.journal_path())?;
         file.seek(SeekFrom::Start(patch.offset))
             .and_then(|_| file.read_exact(&mut current))
@@ -811,7 +1047,7 @@ fn verify_append_patch(
                 path: path.to_path_buf(),
                 source,
             })?;
-        if current != patch.after {
+        if current != after {
             return Err(invalid_journal(
                 change_set.journal_path(),
                 format!(
@@ -831,6 +1067,7 @@ fn apply_append_patch(
     file: &mut File,
     image: PatchImage,
 ) -> Result<()> {
+    let after = change_set.read_image(&patch.after)?;
     let appended_len = patch
         .original_len
         .checked_add(patch.after.len() as u64)
@@ -859,7 +1096,7 @@ fn apply_append_patch(
                 path: path.to_path_buf(),
                 source,
             })?;
-        if current != patch.after {
+        if current != after {
             return Err(invalid_journal(
                 change_set.journal_path(),
                 format!(
@@ -873,7 +1110,7 @@ fn apply_append_patch(
         PatchImage::Before => file.set_len(patch.original_len),
         PatchImage::After if current_len == patch.original_len => file
             .seek(SeekFrom::Start(patch.offset))
-            .and_then(|_| file.write_all(&patch.after)),
+            .and_then(|_| file.write_all(&after)),
         PatchImage::After => Ok(()),
     }
     .map_err(|source| Neo4jStoreError::Write {
@@ -909,10 +1146,10 @@ fn verify_patches(change_set: &ChangeSet, image: PatchImage) -> Result<()> {
                 verify_append_patch(change_set, patch, &path, image)?;
                 continue;
             }
-            let expected = match image {
+            let expected = change_set.read_image(match image {
                 PatchImage::Before => &patch.before,
                 PatchImage::After => &patch.after,
-            };
+            })?;
             let mut file = File::open(&path).map_err(|source| Neo4jStoreError::Read {
                 path: path.clone(),
                 source,
@@ -924,7 +1161,7 @@ fn verify_patches(change_set: &ChangeSet, image: PatchImage) -> Result<()> {
                     path: path.clone(),
                     source,
                 })?;
-            if current != *expected {
+            if current != expected {
                 return Err(invalid_journal(
                     change_set.journal_path(),
                     format!(
@@ -966,6 +1203,7 @@ fn validate_store_length(
     Ok(())
 }
 
+#[cfg(test)]
 fn encode(change_set: &ChangeSet) -> Result<Vec<u8>> {
     let encoded_len = encoded_journal_len(change_set, MAX_JOURNAL_BYTES)?;
     let content_len = encoded_len - COMMIT_MARKER.len();
@@ -976,37 +1214,91 @@ fn encode(change_set: &ChangeSet) -> Result<Vec<u8>> {
             format!("cannot allocate journal buffer: {error}"),
         )
     })?;
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&VERSION.to_be_bytes());
-    bytes.extend_from_slice(&change_set.store_identity.to_be_bytes());
-    bytes.extend_from_slice(&change_set.transaction_id.to_be_bytes());
-    let patch_count = validate_patch_count(change_set.patches.len(), &change_set.journal_path())?;
-    bytes.extend_from_slice(&patch_count.to_be_bytes());
-    for patch in &change_set.patches {
-        let path = patch.relative_path.to_str().ok_or_else(|| {
-            invalid_journal(change_set.journal_path(), "journal path is not UTF-8")
-        })?;
-        let path_len = u16::try_from(path.len())
-            .map_err(|_| invalid_journal(change_set.journal_path(), "journal path is too long"))?;
-        let before_len = u32::try_from(patch.before.len()).map_err(|_| {
-            invalid_journal(change_set.journal_path(), "journal patch is too large")
-        })?;
-        let after_len = u32::try_from(patch.after.len()).map_err(|_| {
-            invalid_journal(change_set.journal_path(), "journal patch is too large")
-        })?;
-        bytes.extend_from_slice(&path_len.to_be_bytes());
-        bytes.extend_from_slice(path.as_bytes());
-        bytes.extend_from_slice(&patch.original_len.to_be_bytes());
-        bytes.extend_from_slice(&patch.offset.to_be_bytes());
-        bytes.extend_from_slice(&before_len.to_be_bytes());
-        bytes.extend_from_slice(&after_len.to_be_bytes());
-        bytes.extend_from_slice(&patch.before);
-        bytes.extend_from_slice(&patch.after);
-    }
-    let checksum = checksum(&bytes);
-    bytes.extend_from_slice(&checksum.to_be_bytes());
+    write_encoded(change_set, &mut bytes)?;
     debug_assert_eq!(bytes.len(), content_len);
     Ok(bytes)
+}
+
+fn write_encoded(change_set: &ChangeSet, writer: &mut impl Write) -> Result<()> {
+    let mut checksum = 0xcbf2_9ce4_8422_2325_u64;
+    write_checksummed(change_set, writer, &mut checksum, MAGIC)?;
+    write_checksummed(change_set, writer, &mut checksum, &VERSION.to_be_bytes())?;
+    write_checksummed(
+        change_set,
+        writer,
+        &mut checksum,
+        &change_set.store_identity.to_be_bytes(),
+    )?;
+    write_checksummed(
+        change_set,
+        writer,
+        &mut checksum,
+        &change_set.transaction_id.to_be_bytes(),
+    )?;
+    let patch_count = u32::try_from(change_set.patches.len())
+        .expect("journal length validation checked the patch count");
+    write_checksummed(
+        change_set,
+        writer,
+        &mut checksum,
+        &patch_count.to_be_bytes(),
+    )?;
+    for patch in &change_set.patches {
+        let path = patch
+            .relative_path
+            .to_str()
+            .expect("journal length validation checked UTF-8 paths");
+        let path_len =
+            u16::try_from(path.len()).expect("journal length validation checked path lengths");
+        let before_len = u32::try_from(patch.before.len())
+            .expect("journal length validation checked patch lengths");
+        let after_len = u32::try_from(patch.after.len())
+            .expect("journal length validation checked patch lengths");
+        write_checksummed(change_set, writer, &mut checksum, &path_len.to_be_bytes())?;
+        write_checksummed(change_set, writer, &mut checksum, path.as_bytes())?;
+        write_checksummed(
+            change_set,
+            writer,
+            &mut checksum,
+            &patch.original_len.to_be_bytes(),
+        )?;
+        write_checksummed(
+            change_set,
+            writer,
+            &mut checksum,
+            &patch.offset.to_be_bytes(),
+        )?;
+        write_checksummed(change_set, writer, &mut checksum, &before_len.to_be_bytes())?;
+        write_checksummed(change_set, writer, &mut checksum, &after_len.to_be_bytes())?;
+        let before = change_set.read_image(&patch.before)?;
+        write_checksummed(change_set, writer, &mut checksum, &before)?;
+        drop(before);
+        let after = change_set.read_image(&patch.after)?;
+        write_checksummed(change_set, writer, &mut checksum, &after)?;
+    }
+    writer
+        .write_all(&checksum.to_be_bytes())
+        .map_err(|source| Neo4jStoreError::Write {
+            path: change_set.temporary_journal_path(),
+            source,
+        })?;
+    Ok(())
+}
+
+fn write_checksummed(
+    change_set: &ChangeSet,
+    writer: &mut impl Write,
+    checksum: &mut u64,
+    bytes: &[u8],
+) -> Result<()> {
+    writer
+        .write_all(bytes)
+        .map_err(|source| Neo4jStoreError::Write {
+            path: change_set.temporary_journal_path(),
+            source,
+        })?;
+    *checksum = extend_checksum(*checksum, bytes);
+    Ok(())
 }
 
 fn encoded_journal_len(change_set: &ChangeSet, max_journal_bytes: u64) -> Result<usize> {
@@ -1129,8 +1421,8 @@ fn decode(
             relative_path,
             original_len,
             offset,
-            before,
-            after,
+            before: PatchData::Memory(before),
+            after: PatchData::Memory(after),
         });
     }
     if !cursor.remaining().is_empty() {
@@ -1141,6 +1433,9 @@ fn decode(
         store_identity,
         transaction_id,
         patches,
+        max_journal_bytes: None,
+        durable_bytes: JOURNAL_FIXED_BYTES,
+        backing: None,
     };
     change_set.validate()?;
     Ok((change_set, committed))
@@ -1438,6 +1733,10 @@ fn invalid_journal(path: impl AsRef<Path>, message: impl Into<String>) -> crate:
     .into()
 }
 
+fn resource_limit() -> crate::Error {
+    crate::Error::Transaction(crate::TransactionErrorKind::ResourceLimit)
+}
+
 fn path_entry_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1505,6 +1804,7 @@ fn read_journal(journal_path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::process::Command;
 
     fn database() -> tempfile::TempDir {
@@ -1554,8 +1854,8 @@ mod tests {
             bytes.extend_from_slice(&patch.original_len.to_be_bytes());
             bytes.extend_from_slice(&patch.offset.to_be_bytes());
             bytes.extend_from_slice(&(patch.before.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(&patch.before);
-            bytes.extend_from_slice(&patch.after);
+            bytes.extend_from_slice(&change_set.read_image(&patch.before).unwrap());
+            bytes.extend_from_slice(&change_set.read_image(&patch.after).unwrap());
         }
         let checksum = checksum(&bytes);
         bytes.extend_from_slice(&checksum.to_be_bytes());
@@ -2410,6 +2710,150 @@ mod tests {
     }
 
     #[test]
+    fn configurable_journal_limit_accepts_the_exact_durable_size() {
+        let exact_len = JOURNAL_FIXED_BYTES + PATCH_FIXED_BYTES + "records.db".len() as u64 + 2 * 3;
+        let exact_directory = database();
+        let mut exact_change_set =
+            ChangeSet::new_with_limit(exact_directory.path(), Some(exact_len)).unwrap();
+        exact_change_set
+            .overwrite("records.db", 2, b"XYZ".to_vec())
+            .unwrap();
+        assert_eq!(exact_change_set.durable_bytes, exact_len);
+        assert!(matches!(
+            commit_with_limit(exact_change_set, Some(exact_len)).unwrap(),
+            DurableCommitOutcome::Committed
+        ));
+
+        let limited_directory = database();
+        let mut limited_change_set =
+            ChangeSet::new_with_limit(limited_directory.path(), Some(exact_len - 1)).unwrap();
+        assert!(matches!(
+            limited_change_set.overwrite("records.db", 2, b"XYZ".to_vec()),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit
+            ))
+        ));
+        assert!(limited_change_set.patches.is_empty());
+        assert_eq!(limited_change_set.durable_bytes, JOURNAL_FIXED_BYTES);
+        assert_eq!(
+            limited_change_set
+                .backing
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            fs::read(limited_directory.path().join("records.db")).unwrap(),
+            b"abcdefghij"
+        );
+        assert!(!limited_directory.path().join(JOURNAL_NAME).exists());
+        assert!(!limited_directory.path().join(JOURNAL_TEMP_NAME).exists());
+    }
+
+    #[test]
+    fn new_change_sets_stage_patch_images_in_their_backing_file() {
+        let directory = database();
+        let mut change_set = ChangeSet::new(directory.path()).unwrap();
+        change_set
+            .overwrite("records.db", 2, b"XYZ".to_vec())
+            .unwrap();
+
+        let patch = &change_set.patches[0];
+        assert!(matches!(patch.before, PatchData::Backed { len: 3, .. }));
+        assert!(matches!(patch.after, PatchData::Backed { len: 3, .. }));
+        assert_eq!(change_set.read_image(&patch.before).unwrap(), b"cde");
+        assert_eq!(change_set.read_image(&patch.after).unwrap(), b"XYZ");
+        assert_eq!(
+            change_set
+                .backing
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len(),
+            6
+        );
+
+        persist_journal(&change_set, false);
+        let journal_len = fs::metadata(change_set.journal_path()).unwrap().len();
+        change_set.rebase_images_to_journal().unwrap();
+        let patch = &change_set.patches[0];
+        assert!(matches!(
+            patch.before,
+            PatchData::Backed { offset: 68, len: 3 }
+        ));
+        assert!(matches!(
+            patch.after,
+            PatchData::Backed { offset: 71, len: 3 }
+        ));
+        assert_eq!(change_set.read_image(&patch.before).unwrap(), b"cde");
+        assert_eq!(change_set.read_image(&patch.after).unwrap(), b"XYZ");
+        assert_eq!(
+            change_set
+                .backing
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len(),
+            journal_len
+        );
+    }
+
+    #[test]
+    fn change_set_backing_does_not_create_a_named_database_artifact() {
+        let directory = database();
+        let entries_before = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>();
+
+        let mut change_set = ChangeSet::new(directory.path()).unwrap();
+        change_set
+            .overwrite("records.db", 2, b"XYZ".to_vec())
+            .unwrap();
+
+        let entries_after = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(entries_after, entries_before);
+    }
+
+    #[test]
+    fn truncated_change_set_backing_rolls_back_and_removes_the_temporary_journal() {
+        let directory = database();
+        let change_set = change_set(directory.path());
+        change_set
+            .backing
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .set_len(4)
+            .unwrap();
+
+        let outcome = commit(change_set).unwrap();
+
+        assert!(matches!(outcome, DurableCommitOutcome::RolledBack(_)));
+        assert_eq!(
+            fs::read(directory.path().join("records.db")).unwrap(),
+            b"abcdefghij"
+        );
+        assert!(!directory.path().join(JOURNAL_NAME).exists());
+        assert!(!directory.path().join(JOURNAL_TEMP_NAME).exists());
+    }
+
+    #[test]
     fn change_set_rejects_unsafe_paths_and_overlapping_patches() {
         let directory = database();
         let mut change_set = ChangeSet::new(directory.path()).unwrap();
@@ -2432,8 +2876,8 @@ mod tests {
             relative_path: PathBuf::from("records.db"),
             original_len: 10,
             offset: 0,
-            before: Vec::new(),
-            after: Vec::new(),
+            before: PatchData::Memory(Vec::new()),
+            after: PatchData::Memory(Vec::new()),
         });
         assert!(decoded_shape
             .validate()

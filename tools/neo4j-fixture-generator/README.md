@@ -44,3 +44,20 @@ littlegraph access deliberately rejects every active schema rule.
 
 Use `standard` as both the output suffix and second generator argument to test
 the standard record format.
+
+To generate capacity for the workspace-spill benchmark, pass the number of
+nodes and dynamic string bytes per node. By default the generator commits and
+then deletes these nodes through Neo4j. A fifth `true` argument retains them so
+the benchmark can update existing dynamic chains without depending on ID
+reuse:
+
+```bash
+mvn compile exec:java \
+  -Dexec.mainClass=GenerateFixture \
+  -Dexec.args="/tmp/neo4j-spill-aligned aligned 200 4096 true"
+
+cargo run --release --example workspace-spill-benchmark -- \
+  --fixture /tmp/neo4j-spill-aligned/data/databases/neo4j \
+  --update-existing --nodes 200 --payload-bytes 4096 \
+  --spill-threshold-bytes 262144
+```

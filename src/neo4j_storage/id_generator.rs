@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,13 @@ const VALUE_AREA_OFFSET: usize = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE;
 const ID_RANGE_LAYOUT_IDENTIFIER: u64 = 3_735_929_054 + EXPECTED_IDS_PER_ENTRY as u64;
 const TREE_NODE: u8 = 1;
 const LEAF_NODE: u8 = 1;
+const INTERNAL_NODE: u8 = 0;
 const DATA_LAYER: u8 = 0;
+const PAGE_REFERENCE_SIZE: usize = 24;
+const GENERATION_SAFE_POINTER_SIZE: usize = 12;
+const INTERNAL_MAX_KEY_COUNT: usize =
+    (PAGE_SIZE - BASE_HEADER_SIZE - PAGE_REFERENCE_SIZE) / (KEY_SIZE + PAGE_REFERENCE_SIZE);
+const INTERNAL_CHILDREN_OFFSET: usize = BASE_HEADER_SIZE + INTERNAL_MAX_KEY_COUNT * KEY_SIZE;
 const BITSET_COMMIT: usize = 0;
 const BITSET_REUSE: usize = 1;
 const BITSET_RESERVED: usize = 2;
@@ -174,25 +181,7 @@ pub(super) fn validate_writable(
     } else if header.highest_written_id >= header.high_id {
         return Err(invalid(&path, 0, "highest-written ID is not below high ID"));
     }
-    let root_offset = usize::try_from(selected.root_id)
-        .ok()
-        .and_then(|id| id.checked_mul(PAGE_SIZE))
-        .ok_or_else(|| invalid(&path, 0, "ID range root page offset overflow"))?;
-    let root = read_region(
-        &mut file,
-        &path,
-        root_offset as u64,
-        PAGE_SIZE,
-        root_offset,
-        "ID range root page is truncated",
-    )?;
-    let persisted_unused_ids = validate_range_root(
-        &path,
-        root_offset,
-        &root,
-        selected.root_generation,
-        header.high_id,
-    )?;
+    let persisted_unused_ids = validate_range_tree(&mut file, &path, selected, header.high_id)?;
     validate_unused_id_count(&path, selected.page_id, header, persisted_unused_ids)?;
     Ok(header)
 }
@@ -786,6 +775,210 @@ fn validate_range_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate_range_tree(
+    file: &mut File,
+    path: &Path,
+    selected: TreeState,
+    high_id: u64,
+) -> Result<u64> {
+    let mut visited = BTreeSet::new();
+    let mut previous_leaf_key = None;
+    validate_range_subtree(
+        file,
+        path,
+        selected.root_id,
+        selected.root_generation,
+        selected,
+        high_id,
+        &mut visited,
+        &mut previous_leaf_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_range_subtree(
+    file: &mut File,
+    path: &Path,
+    page_id: u64,
+    expected_generation: u64,
+    selected: TreeState,
+    high_id: u64,
+    visited: &mut BTreeSet<u64>,
+    previous_leaf_key: &mut Option<u64>,
+) -> Result<u64> {
+    if page_id < 3 || page_id > selected.last_id {
+        return Err(invalid(
+            path,
+            0,
+            format!("ID range child page ID {page_id} is outside the allocated tree pages"),
+        ));
+    }
+    if !visited.insert(page_id) {
+        return Err(invalid(
+            path,
+            0,
+            format!("ID range tree contains a cycle or duplicate child page {page_id}"),
+        ));
+    }
+    let page_offset = usize::try_from(page_id)
+        .ok()
+        .and_then(|id| id.checked_mul(PAGE_SIZE))
+        .ok_or_else(|| invalid(path, 0, "ID range page offset overflow"))?;
+    let page = read_region(
+        file,
+        path,
+        page_offset as u64,
+        PAGE_SIZE,
+        page_offset,
+        "ID range tree page is truncated",
+    )?;
+    if page[0] != TREE_NODE || (page[1] >> 4) & 0x0f != DATA_LAYER {
+        return Err(invalid(
+            path,
+            page_offset,
+            "ID range tree page is not a data-layer tree node",
+        ));
+    }
+    if read_u32_from(&page, 2) as u64 != expected_generation {
+        return Err(invalid(
+            path,
+            page_offset + 2,
+            "ID range page generation does not match its parent pointer",
+        ));
+    }
+    match page[1] & 0x0f {
+        LEAF_NODE => validate_range_leaf(path, page_offset, &page, high_id, previous_leaf_key),
+        INTERNAL_NODE => {
+            let key_count = read_u32_from(&page, 6) as usize;
+            if key_count > INTERNAL_MAX_KEY_COUNT {
+                return Err(invalid(
+                    path,
+                    page_offset + 6,
+                    "ID range internal key count exceeds capacity",
+                ));
+            }
+            let mut previous_key = None;
+            for position in 0..key_count {
+                let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+                let key = read_u64_from(&page, key_offset);
+                i64::try_from(key).map_err(|_| {
+                    invalid(
+                        path,
+                        page_offset + key_offset,
+                        "ID range internal contains a negative key",
+                    )
+                })?;
+                if previous_key.is_some_and(|previous| previous >= key) {
+                    return Err(invalid(
+                        path,
+                        page_offset + key_offset,
+                        "ID range internal keys are not strictly increasing",
+                    ));
+                }
+                previous_key = Some(key);
+            }
+            let mut unused_ids = 0_u64;
+            for position in 0..=key_count {
+                let pointer_offset = INTERNAL_CHILDREN_OFFSET + position * PAGE_REFERENCE_SIZE;
+                let (child_id, child_generation) = read_generation_safe_pointer_pair(
+                    path,
+                    page_offset + pointer_offset,
+                    &page[pointer_offset..pointer_offset + PAGE_REFERENCE_SIZE],
+                    selected.stable_generation as u64,
+                    selected.unstable_generation as u64,
+                )?;
+                unused_ids = unused_ids
+                    .checked_add(validate_range_subtree(
+                        file,
+                        path,
+                        child_id,
+                        child_generation,
+                        selected,
+                        high_id,
+                        visited,
+                        previous_leaf_key,
+                    )?)
+                    .ok_or_else(|| invalid(path, page_offset, "unused ID count overflow"))?;
+            }
+            Ok(unused_ids)
+        }
+        _ => Err(invalid(
+            path,
+            page_offset + 1,
+            "ID range page has an unsupported tree-node type",
+        )),
+    }
+}
+
+fn read_generation_safe_pointer_pair(
+    path: &Path,
+    offset: usize,
+    bytes: &[u8],
+    stable_generation: u64,
+    unstable_generation: u64,
+) -> Result<(u64, u64)> {
+    let candidates = [0, GENERATION_SAFE_POINTER_SIZE].map(|slot| {
+        let generation = read_u32_from(bytes, slot) as u64;
+        let pointer = read_six_byte_u64(&bytes[slot + 4..slot + 10]);
+        let stored_checksum = u16::from_be_bytes(bytes[slot + 10..slot + 12].try_into().unwrap());
+        let checksum_valid = stored_checksum == generation_pointer_checksum(generation, pointer);
+        let state = if generation == 0 && pointer == 0 {
+            PointerState::Empty
+        } else if !checksum_valid || generation == 0 {
+            PointerState::Broken
+        } else if generation <= stable_generation {
+            PointerState::Stable
+        } else if generation == unstable_generation {
+            PointerState::Unstable
+        } else {
+            PointerState::Crash
+        };
+        (generation, pointer, state)
+    });
+    let [a, b] = candidates;
+    let selected = match (a.2, b.2) {
+        (PointerState::Unstable, PointerState::Stable | PointerState::Empty) => Some(a),
+        (PointerState::Stable | PointerState::Empty, PointerState::Unstable) => Some(b),
+        (PointerState::Stable, PointerState::Stable) if a.0 > b.0 => Some(a),
+        (PointerState::Stable, PointerState::Stable) if b.0 > a.0 => Some(b),
+        (PointerState::Stable, _) => Some(a),
+        (_, PointerState::Stable) => Some(b),
+        _ => None,
+    };
+    selected
+        .map(|(generation, pointer, _)| (pointer, generation))
+        .ok_or_else(|| {
+            invalid(
+                path,
+                offset,
+                "ID range child pointer pair has no readable slot",
+            )
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerState {
+    Stable,
+    Unstable,
+    Crash,
+    Broken,
+    Empty,
+}
+
+fn read_six_byte_u64(bytes: &[u8]) -> u64 {
+    let mut value = [0_u8; 8];
+    value[2..].copy_from_slice(bytes);
+    u64::from_be_bytes(value)
+}
+
+fn generation_pointer_checksum(generation: u64, pointer: u64) -> u16 {
+    generation as u16
+        ^ (generation >> 16) as u16
+        ^ pointer as u16
+        ^ (pointer >> 16) as u16
+        ^ (pointer >> 32) as u16
+}
+
 fn validate_range_root(
     path: &Path,
     root_offset: usize,
@@ -816,22 +1009,40 @@ fn validate_range_root(
         ));
     }
     let mut previous_key = None;
+    validate_range_leaf(path, root_offset, root, high_id, &mut previous_key)
+}
+
+fn validate_range_leaf(
+    path: &Path,
+    page_offset: usize,
+    page: &[u8],
+    high_id: u64,
+    previous_key: &mut Option<u64>,
+) -> Result<u64> {
+    let key_count = read_u32_from(page, 6) as usize;
+    if key_count > MAX_KEY_COUNT {
+        return Err(invalid(
+            path,
+            page_offset + 6,
+            "ID range leaf key count exceeds capacity",
+        ));
+    }
     let mut persisted_unused_ids = 0_u64;
     for position in 0..key_count {
         let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
-        let key = read_u64_from(root, key_offset);
+        let key = read_u64_from(page, key_offset);
         i64::try_from(key).map_err(|_| {
             invalid(
                 path,
-                root_offset + key_offset,
+                page_offset + key_offset,
                 "ID range leaf contains a negative range key",
             )
         })?;
         if previous_key.is_some_and(|previous| previous >= key) {
             return Err(invalid(
                 path,
-                root_offset + key_offset,
-                "ID range leaf keys are not strictly increasing",
+                page_offset + key_offset,
+                "ID range leaf keys are not strictly increasing globally",
             ));
         }
         let range_start = key
@@ -839,20 +1050,20 @@ fn validate_range_root(
             .ok_or_else(|| {
                 invalid(
                     path,
-                    root_offset + key_offset,
+                    page_offset + key_offset,
                     "ID range leaf key overflows the ID space",
                 )
             })?;
         if range_start >= high_id {
             return Err(invalid(
                 path,
-                root_offset + key_offset,
+                page_offset + key_offset,
                 "ID range leaf key starts at or above the high ID",
             ));
         }
         let valid_ids = (high_id - range_start).min(EXPECTED_IDS_PER_ENTRY as u64) as usize;
         let value_offset = VALUE_AREA_OFFSET + position * VALUE_SIZE;
-        let value = &root[value_offset..value_offset + VALUE_SIZE];
+        let value = &page[value_offset..value_offset + VALUE_SIZE];
         for long_index in 0..LONGS_PER_ENTRY {
             let valid_bits = valid_ids
                 .saturating_sub(long_index * u64::BITS as usize)
@@ -866,7 +1077,7 @@ fn validate_range_root(
                 if read_bitset_long(value, bitset, long_index) & !valid_mask != 0 {
                     return Err(invalid(
                         path,
-                        root_offset + value_offset + bitset_offset(bitset, long_index),
+                        page_offset + value_offset + bitset_offset(bitset, long_index),
                         "ID range leaf contains bits at or above the high ID",
                     ));
                 }
@@ -874,7 +1085,7 @@ fn validate_range_root(
             persisted_unused_ids +=
                 read_bitset_long(value, BITSET_COMMIT, long_index).count_ones() as u64;
         }
-        previous_key = Some(key);
+        *previous_key = Some(key);
     }
     Ok(persisted_unused_ids)
 }
@@ -1078,6 +1289,56 @@ mod tests {
         bytes
     }
 
+    fn write_generation_safe_pointer(bytes: &mut [u8], generation: u32, pointer: u64) {
+        bytes[..4].copy_from_slice(&generation.to_be_bytes());
+        bytes[4..10].copy_from_slice(&pointer.to_be_bytes()[2..]);
+        bytes[10..12].copy_from_slice(
+            &generation_pointer_checksum(generation as u64, pointer).to_be_bytes(),
+        );
+    }
+
+    fn two_leaf_id_range_file() -> Vec<u8> {
+        let mut bytes = id_range_file(&[]);
+        bytes.resize(PAGE_SIZE * 6, 0);
+        for page_id in [1, 2] {
+            let state_offset = PAGE_SIZE * page_id;
+            for copy in [0, STATE_FIELDS_SIZE] {
+                bytes[state_offset + copy + 8..state_offset + copy + 16]
+                    .copy_from_slice(&5_u64.to_be_bytes());
+                bytes[state_offset + copy + 16..state_offset + copy + 24]
+                    .copy_from_slice(&3_u64.to_be_bytes());
+                bytes[state_offset + copy + 24..state_offset + copy + 32]
+                    .copy_from_slice(&5_u64.to_be_bytes());
+            }
+        }
+
+        for (page_id, key) in [(3, 0_u64), (4, 1_u64)] {
+            let leaf = &mut bytes[page_id * PAGE_SIZE..(page_id + 1) * PAGE_SIZE];
+            leaf[0] = TREE_NODE;
+            leaf[1] = LEAF_NODE;
+            leaf[2..6].copy_from_slice(&3_u32.to_be_bytes());
+            leaf[6..10].copy_from_slice(&1_u32.to_be_bytes());
+            leaf[BASE_HEADER_SIZE..BASE_HEADER_SIZE + KEY_SIZE].copy_from_slice(&key.to_be_bytes());
+            leaf[VALUE_AREA_OFFSET..VALUE_AREA_OFFSET + 8].copy_from_slice(&2_u64.to_be_bytes());
+        }
+
+        let root = &mut bytes[5 * PAGE_SIZE..6 * PAGE_SIZE];
+        root[0] = TREE_NODE;
+        root[1] = INTERNAL_NODE;
+        root[2..6].copy_from_slice(&3_u32.to_be_bytes());
+        root[6..10].copy_from_slice(&1_u32.to_be_bytes());
+        root[BASE_HEADER_SIZE..BASE_HEADER_SIZE + KEY_SIZE].copy_from_slice(&1_u64.to_be_bytes());
+        for (position, child_id) in [3_u64, 4].into_iter().enumerate() {
+            let pointer_offset = INTERNAL_CHILDREN_OFFSET + position * PAGE_REFERENCE_SIZE;
+            write_generation_safe_pointer(
+                &mut root[pointer_offset..pointer_offset + GENERATION_SAFE_POINTER_SIZE],
+                3,
+                child_id,
+            );
+        }
+        bytes
+    }
+
     fn set_num_unused_ids(bytes: &mut [u8], count: u64) {
         for page_id in [1, 2] {
             let offset = state_header_offset(PAGE_SIZE, page_id) + 28;
@@ -1134,7 +1395,56 @@ mod tests {
         fs::write(&path, id_range_file(&[(0, value), (0, value)])).unwrap();
 
         let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
-        assert!(error.to_string().contains("not strictly increasing"));
+        assert!(
+            error.to_string().contains("not strictly increasing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validates_a_two_leaf_range_tree_but_keeps_mutation_leaf_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.db.id");
+        let bytes = two_leaf_id_range_file();
+        fs::write(&path, &bytes).unwrap();
+
+        let header = validate_writable(directory.path(), "records.db", 133).unwrap();
+        assert_eq!(header.high_id, 133);
+
+        let error = prepare_take_free_ids(&path, 1).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("ID range tree root is not a single data leaf"));
+
+        let mut duplicate_child = bytes.clone();
+        let second_pointer = 5 * PAGE_SIZE + INTERNAL_CHILDREN_OFFSET + PAGE_REFERENCE_SIZE;
+        write_generation_safe_pointer(
+            &mut duplicate_child[second_pointer..second_pointer + GENERATION_SAFE_POINTER_SIZE],
+            3,
+            3,
+        );
+        fs::write(&path, duplicate_child).unwrap();
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(error.to_string().contains("cycle or duplicate"), "{error}");
+
+        let mut unordered = bytes.clone();
+        let second_leaf_key = 4 * PAGE_SIZE + BASE_HEADER_SIZE;
+        unordered[second_leaf_key..second_leaf_key + KEY_SIZE]
+            .copy_from_slice(&0_u64.to_be_bytes());
+        fs::write(&path, unordered).unwrap();
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not strictly increasing globally"),
+            "{error}"
+        );
+
+        let mut corrupt = bytes;
+        corrupt[5 * PAGE_SIZE + INTERNAL_CHILDREN_OFFSET + 10] ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        let error = validate_writable(directory.path(), "records.db", 133).unwrap_err();
+        assert!(error.to_string().contains("no readable slot"), "{error}");
     }
 
     #[test]

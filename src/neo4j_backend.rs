@@ -64,9 +64,19 @@ impl Neo4jBackend {
         &mut self,
         max_workspace_bytes: Option<usize>,
         max_records: Option<usize>,
+        spill_threshold_bytes: Option<usize>,
+        max_spill_bytes: Option<u64>,
+        max_journal_bytes: Option<u64>,
+        transaction_id: Option<u64>,
     ) -> Result<()> {
         if let Self::Writable(storage) = self {
             storage.validate_workspace_limits(max_workspace_bytes)?;
+            storage.configure_workspace_spill(
+                spill_threshold_bytes,
+                max_spill_bytes,
+                max_journal_bytes,
+                transaction_id,
+            );
             storage.begin_transaction()?;
             storage.set_workspace_limits(max_workspace_bytes, max_records)?;
         }

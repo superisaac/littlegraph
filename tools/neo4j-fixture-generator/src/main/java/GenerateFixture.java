@@ -9,6 +9,13 @@ public final class GenerateFixture {
     public static void main(String[] args) {
         var home = Path.of(args[0]);
         var format = args[1];
+        var spillCapacityNodes = args.length >= 3 ? Integer.parseInt(args[2]) : 0;
+        var spillPayloadBytes = args.length >= 4 ? Integer.parseInt(args[3]) : 4096;
+        var retainSpillCapacityNodes = args.length >= 5 && Boolean.parseBoolean(args[4]);
+        if (spillCapacityNodes < 0 || spillPayloadBytes <= 27) {
+            throw new IllegalArgumentException(
+                    "spill capacity nodes must be non-negative and payload bytes must exceed 27");
+        }
         var management = new DatabaseManagementServiceBuilder(home)
                 .setConfig(GraphDatabaseSettings.db_format, format)
                 .build();
@@ -19,6 +26,26 @@ public final class GenerateFixture {
                     index.drop();
                 }
                 tx.commit();
+            }
+            if (spillCapacityNodes > 0) {
+                var payload = "x".repeat(spillPayloadBytes);
+                try (var tx = database.beginTx()) {
+                    for (int i = 0; i < spillCapacityNodes; i++) {
+                        var node = tx.createNode(Label.label("LittlegraphSpillCapacity"));
+                        node.setProperty("ordinal", i);
+                        node.setProperty("payload", payload);
+                    }
+                    tx.commit();
+                }
+                if (!retainSpillCapacityNodes) {
+                    try (var tx = database.beginTx();
+                            var nodes = tx.findNodes(Label.label("LittlegraphSpillCapacity"))) {
+                        while (nodes.hasNext()) {
+                            nodes.next().delete();
+                        }
+                        tx.commit();
+                    }
+                }
             }
             try (var tx = database.beginTx()) {
                 var alice = tx.createNode(Label.label("Person"), Label.label("Admin"));

@@ -163,6 +163,14 @@ pub struct TransactionOptions {
     /// Maximum number of staged records retained by the transaction and its
     /// savepoints.
     pub max_records: Option<usize>,
+    /// Spill staged record images to a private temporary file when their
+    /// estimated in-memory payload exceeds this threshold.
+    pub spill_threshold_bytes: Option<usize>,
+    /// Maximum size of the append-only temporary spill file.
+    pub max_spill_bytes: Option<u64>,
+    /// Maximum encoded commit-journal size, including the durable marker.
+    /// This can only tighten the internal 1 GiB recovery limit.
+    pub max_journal_bytes: Option<u64>,
     /// Optional token that may be cancelled from another thread.
     pub cancellation_token: Option<CancellationToken>,
 }
@@ -281,7 +289,8 @@ impl Graph {
             return self.execute_statement(statement, &params);
         }
 
-        self.backend.begin_transaction(None, None)?;
+        self.backend
+            .begin_transaction(None, None, None, None, None, None)?;
         match self.execute_statement(statement, &params) {
             Ok(result) => {
                 self.backend.commit_transaction()?;
@@ -325,8 +334,14 @@ impl Graph {
             (Some(deadline), Some(timeout_deadline)) => Some(deadline.min(timeout_deadline)),
             (deadline, timeout_deadline) => deadline.or(timeout_deadline),
         };
-        self.backend
-            .begin_transaction(options.max_workspace_bytes, options.max_records)?;
+        self.backend.begin_transaction(
+            options.max_workspace_bytes,
+            options.max_records,
+            options.spill_threshold_bytes,
+            options.max_spill_bytes,
+            options.max_journal_bytes,
+            Some(id),
+        )?;
         Ok(Transaction {
             graph: self,
             state: TransactionHandleState::Active,

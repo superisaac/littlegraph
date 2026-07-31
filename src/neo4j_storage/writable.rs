@@ -10,6 +10,7 @@ use crate::value::{Properties, Value};
 
 use super::page::PageLayout;
 use super::transaction::{self, ChangeSet, DatabaseLock};
+use super::workspace_spill::{SpillFile, SpillMap};
 use super::Neo4jStorage;
 
 const PROPERTY_STORE: &str = "neostore.propertystore.db";
@@ -81,20 +82,22 @@ struct TransactionWorkspace {
     state: TransactionState,
     max_workspace_bytes: Option<usize>,
     max_records: Option<usize>,
+    spill_threshold_bytes: Option<usize>,
+    max_journal_bytes: Option<u64>,
     base_snapshot: Neo4jStorage,
-    property_records: BTreeMap<u64, [u8; PROPERTY_RECORD_SIZE]>,
-    node_records: BTreeMap<u64, [u8; NODE_RECORD_SIZE]>,
-    node_label_records: BTreeMap<u64, Vec<u8>>,
-    relationship_records: BTreeMap<u64, [u8; RELATIONSHIP_RECORD_SIZE]>,
-    relationship_group_records: BTreeMap<u64, [u8; RELATIONSHIP_GROUP_RECORD_SIZE]>,
-    string_records: BTreeMap<u64, Vec<u8>>,
-    array_records: BTreeMap<u64, Vec<u8>>,
-    property_key_token_records: BTreeMap<u64, [u8; PROPERTY_KEY_TOKEN_RECORD_SIZE]>,
-    property_key_name_records: BTreeMap<u64, Vec<u8>>,
-    label_token_records: BTreeMap<u64, [u8; LABEL_TOKEN_RECORD_SIZE]>,
-    label_name_records: BTreeMap<u64, Vec<u8>>,
-    relationship_type_token_records: BTreeMap<u64, [u8; LABEL_TOKEN_RECORD_SIZE]>,
-    relationship_type_name_records: BTreeMap<u64, Vec<u8>>,
+    property_records: SpillMap<[u8; PROPERTY_RECORD_SIZE]>,
+    node_records: SpillMap<[u8; NODE_RECORD_SIZE]>,
+    node_label_records: SpillMap<Vec<u8>>,
+    relationship_records: SpillMap<[u8; RELATIONSHIP_RECORD_SIZE]>,
+    relationship_group_records: SpillMap<[u8; RELATIONSHIP_GROUP_RECORD_SIZE]>,
+    string_records: SpillMap<Vec<u8>>,
+    array_records: SpillMap<Vec<u8>>,
+    property_key_token_records: SpillMap<[u8; PROPERTY_KEY_TOKEN_RECORD_SIZE]>,
+    property_key_name_records: SpillMap<Vec<u8>>,
+    label_token_records: SpillMap<[u8; LABEL_TOKEN_RECORD_SIZE]>,
+    label_name_records: SpillMap<Vec<u8>>,
+    relationship_type_token_records: SpillMap<[u8; LABEL_TOKEN_RECORD_SIZE]>,
+    relationship_type_name_records: SpillMap<Vec<u8>>,
     string_chain_ids: BTreeMap<u64, Vec<u64>>,
     array_chain_ids: BTreeMap<u64, Vec<u64>>,
     node_label_chain_ids: BTreeMap<u64, Vec<u64>>,
@@ -146,6 +149,10 @@ pub(crate) struct Neo4jWritableStorage {
     _lock: DatabaseLock,
     transaction: Option<TransactionWorkspace>,
     poisoned: bool,
+    next_spill_threshold_bytes: Option<usize>,
+    next_max_spill_bytes: Option<u64>,
+    next_max_journal_bytes: Option<u64>,
+    next_spill_transaction_id: Option<u64>,
     property_id_header: super::id_generator::IdGeneratorHeader,
     property_record_capacity: u64,
     string_id_header: super::id_generator::IdGeneratorHeader,
@@ -211,6 +218,19 @@ fn stage_id_lifecycle_changes(
 }
 
 impl Neo4jWritableStorage {
+    pub(crate) fn configure_workspace_spill(
+        &mut self,
+        threshold_bytes: Option<usize>,
+        max_spill_bytes: Option<u64>,
+        max_journal_bytes: Option<u64>,
+        transaction_id: Option<u64>,
+    ) {
+        self.next_spill_threshold_bytes = threshold_bytes;
+        self.next_max_spill_bytes = max_spill_bytes;
+        self.next_max_journal_bytes = max_journal_bytes;
+        self.next_spill_transaction_id = transaction_id;
+    }
+
     pub(crate) fn workspace_usage(&self) -> Result<crate::neo4j_backend::WorkspaceUsage> {
         let Some(transaction) = &self.transaction else {
             return Ok(crate::neo4j_backend::WorkspaceUsage::default());
@@ -292,13 +312,26 @@ impl Neo4jWritableStorage {
     }
 
     fn finish_mutation<T>(&mut self, value: T) -> Result<T> {
+        self.spill_workspace_if_needed()?;
         self.enforce_workspace_limits()?;
         Ok(value)
+    }
+
+    fn spill_workspace_if_needed(&mut self) -> Result<()> {
+        let transaction = self.active_transaction_mut()?;
+        let Some(threshold) = transaction.spill_threshold_bytes else {
+            return Ok(());
+        };
+        if transaction.hot_record_bytes()? <= threshold {
+            return Ok(());
+        }
+        transaction.spill_record_maps()
     }
 
     pub(crate) fn open(database_directory: impl AsRef<Path>) -> Result<Self> {
         let database_directory = database_directory.as_ref();
         let database_lock = DatabaseLock::acquire(database_directory)?;
+        super::workspace_spill::cleanup_stale(database_directory)?;
         transaction::recover(database_directory)?;
         super::checkpoint::validate_clean_shutdown(database_directory)?;
         let storage = Neo4jStorage::open_unlocked(database_directory)?;
@@ -474,6 +507,10 @@ impl Neo4jWritableStorage {
             _lock: database_lock,
             transaction: None,
             poisoned: false,
+            next_spill_threshold_bytes: None,
+            next_max_spill_bytes: None,
+            next_max_journal_bytes: None,
+            next_spill_transaction_id: None,
             property_id_header,
             property_record_capacity,
             string_id_header,
@@ -563,13 +600,13 @@ impl Neo4jWritableStorage {
         };
         let mut deletions = Vec::with_capacity(record_ids.len());
         for record_id in record_ids {
-            if let Some(bytes) = pending_records.get(record_id) {
+            if let Some(bytes) = pending_records.get(record_id)? {
                 if bytes.first().is_none_or(|byte| byte & 0x10 == 0) {
                     return Err(Error::Validation(format!(
                         "{context}: pending {record_type} record {record_id} is not in use"
                     )));
                 }
-                let mut bytes = bytes.clone();
+                let mut bytes = bytes;
                 bytes[0] &= !0x10;
                 deletions.push((*record_id, bytes));
             } else {
@@ -1235,7 +1272,7 @@ impl Neo4jWritableStorage {
         let database_directory = self.storage.database_directory().to_path_buf();
         let format = self.storage.format();
         let transaction = self.active_transaction_mut()?;
-        if let Some(bytes) = transaction.node_records.get_mut(&record_id) {
+        if let Some(bytes) = transaction.node_records.get_mut(&record_id)? {
             super::node::set_next_property(bytes, new_head);
         } else {
             let bytes = super::node::read_with_next_property(
@@ -1253,7 +1290,7 @@ impl Neo4jWritableStorage {
         let database_directory = self.storage.database_directory().to_path_buf();
         let format = self.storage.format();
         let transaction = self.active_transaction_mut()?;
-        if let Some(bytes) = transaction.node_records.get_mut(&record_id) {
+        if let Some(bytes) = transaction.node_records.get_mut(&record_id)? {
             super::node::set_next_relationship(bytes, new_head);
         } else {
             let bytes = super::node::read_with_next_relationship(
@@ -1276,7 +1313,7 @@ impl Neo4jWritableStorage {
         let database_directory = self.storage.database_directory().to_path_buf();
         let format = self.storage.format();
         let transaction = self.active_transaction_mut()?;
-        if let Some(bytes) = transaction.node_records.get_mut(&record_id) {
+        if let Some(bytes) = transaction.node_records.get_mut(&record_id)? {
             super::node::set_dense_relationship_head(bytes, relationship_group_id)
                 .map_err(Error::UnsupportedWriteQuery)?;
         } else {
@@ -1329,7 +1366,7 @@ impl Neo4jWritableStorage {
         let database_directory = self.storage.database_directory().to_path_buf();
         let format = self.storage.format();
         let transaction = self.active_transaction_mut()?;
-        if let Some(bytes) = transaction.relationship_records.get_mut(&record_id) {
+        if let Some(bytes) = transaction.relationship_records.get_mut(&record_id)? {
             super::relationship::set_next_property(bytes, new_head);
         } else {
             let bytes = super::relationship::read_with_next_property(
@@ -1600,8 +1637,8 @@ impl Neo4jWritableStorage {
         label_ids: &[u32],
     ) -> Result<NodeLabelUpdate> {
         let transaction = self.active_transaction()?;
-        let mut node_record = if let Some(bytes) = transaction.node_records.get(&record_id) {
-            *bytes
+        let mut node_record = if let Some(bytes) = transaction.node_records.get(&record_id)? {
+            bytes
         } else {
             super::node::read_record(
                 self.storage.database_directory(),
@@ -2054,6 +2091,45 @@ impl Neo4jWritableStorage {
 }
 
 impl TransactionWorkspace {
+    fn hot_record_bytes(&self) -> Result<usize> {
+        let maps = [
+            self.property_records.hot_bytes()?,
+            self.node_records.hot_bytes()?,
+            self.node_label_records.hot_bytes()?,
+            self.relationship_records.hot_bytes()?,
+            self.relationship_group_records.hot_bytes()?,
+            self.string_records.hot_bytes()?,
+            self.array_records.hot_bytes()?,
+            self.property_key_token_records.hot_bytes()?,
+            self.property_key_name_records.hot_bytes()?,
+            self.label_token_records.hot_bytes()?,
+            self.label_name_records.hot_bytes()?,
+            self.relationship_type_token_records.hot_bytes()?,
+            self.relationship_type_name_records.hot_bytes()?,
+        ];
+        maps.into_iter().try_fold(0usize, |total, bytes| {
+            total.checked_add(bytes).ok_or(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit,
+            ))
+        })
+    }
+
+    fn spill_record_maps(&mut self) -> Result<()> {
+        self.property_records.spill()?;
+        self.node_records.spill()?;
+        self.node_label_records.spill()?;
+        self.relationship_records.spill()?;
+        self.relationship_group_records.spill()?;
+        self.string_records.spill()?;
+        self.array_records.spill()?;
+        self.property_key_token_records.spill()?;
+        self.property_key_name_records.spill()?;
+        self.label_token_records.spill()?;
+        self.label_name_records.spill()?;
+        self.relationship_type_token_records.spill()?;
+        self.relationship_type_name_records.spill()
+    }
+
     fn has_changes(&self) -> bool {
         !self.property_records.is_empty()
             || !self.node_records.is_empty()
@@ -2138,22 +2214,30 @@ impl TransactionWorkspace {
                     &mut bytes,
                     &mut records,
                     self.$field.len(),
-                    std::mem::size_of::<u64>() + $value_size + BTREE_ENTRY_OVERHEAD,
+                    std::mem::size_of::<u64>() + BTREE_ENTRY_OVERHEAD,
                 )?;
+                bytes = bytes
+                    .checked_add(self.$field.total_bytes()?)
+                    .ok_or(Error::Transaction(
+                        crate::TransactionErrorKind::ResourceLimit,
+                    ))?;
             };
         }
         macro_rules! dynamic_map {
             ($field:ident) => {
-                for value in self.$field.values() {
-                    let entry_bytes = std::mem::size_of::<u64>()
-                        .checked_add(std::mem::size_of::<Vec<u8>>())
-                        .and_then(|bytes| bytes.checked_add(value.len()))
-                        .and_then(|bytes| bytes.checked_add(BTREE_ENTRY_OVERHEAD))
-                        .ok_or(Error::Transaction(
-                            crate::TransactionErrorKind::ResourceLimit,
-                        ))?;
-                    add(&mut bytes, &mut records, 1, entry_bytes)?;
-                }
+                add(
+                    &mut bytes,
+                    &mut records,
+                    self.$field.len(),
+                    std::mem::size_of::<u64>()
+                        + std::mem::size_of::<Vec<u8>>()
+                        + BTREE_ENTRY_OVERHEAD,
+                )?;
+                bytes = bytes
+                    .checked_add(self.$field.total_bytes()?)
+                    .ok_or(Error::Transaction(
+                        crate::TransactionErrorKind::ResourceLimit,
+                    ))?;
             };
         }
         macro_rules! id_chain_map {
@@ -2380,24 +2464,39 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 crate::TransactionErrorKind::AlreadyActive,
             ));
         }
+        let spill_threshold_bytes = self.next_spill_threshold_bytes.take();
+        let max_spill_bytes = self.next_max_spill_bytes.take();
+        let max_journal_bytes = self.next_max_journal_bytes.take();
+        let spill_transaction_id = self.next_spill_transaction_id.take();
+        let spill = spill_threshold_bytes
+            .map(|_| {
+                SpillFile::create(
+                    self.storage.database_directory(),
+                    max_spill_bytes,
+                    spill_transaction_id,
+                )
+            })
+            .transpose()?;
         self.transaction = Some(TransactionWorkspace {
             state: TransactionState::Active,
             max_workspace_bytes: None,
             max_records: None,
+            spill_threshold_bytes,
+            max_journal_bytes,
             base_snapshot: self.storage.clone(),
-            property_records: BTreeMap::new(),
-            node_records: BTreeMap::new(),
-            node_label_records: BTreeMap::new(),
-            relationship_records: BTreeMap::new(),
-            relationship_group_records: BTreeMap::new(),
-            string_records: BTreeMap::new(),
-            array_records: BTreeMap::new(),
-            property_key_token_records: BTreeMap::new(),
-            property_key_name_records: BTreeMap::new(),
-            label_token_records: BTreeMap::new(),
-            label_name_records: BTreeMap::new(),
-            relationship_type_token_records: BTreeMap::new(),
-            relationship_type_name_records: BTreeMap::new(),
+            property_records: SpillMap::new(1, spill.clone()),
+            node_records: SpillMap::new(2, spill.clone()),
+            node_label_records: SpillMap::new(3, spill.clone()),
+            relationship_records: SpillMap::new(4, spill.clone()),
+            relationship_group_records: SpillMap::new(5, spill.clone()),
+            string_records: SpillMap::new(6, spill.clone()),
+            array_records: SpillMap::new(7, spill.clone()),
+            property_key_token_records: SpillMap::new(8, spill.clone()),
+            property_key_name_records: SpillMap::new(9, spill.clone()),
+            label_token_records: SpillMap::new(10, spill.clone()),
+            label_name_records: SpillMap::new(11, spill.clone()),
+            relationship_type_token_records: SpillMap::new(12, spill.clone()),
+            relationship_type_name_records: SpillMap::new(13, spill),
             string_chain_ids: BTreeMap::new(),
             array_chain_ids: BTreeMap::new(),
             node_label_chain_ids: BTreeMap::new(),
@@ -2441,7 +2540,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
 
     fn commit_transaction(&mut self) -> Result<()> {
         self.require_active_transaction()?;
-        let transaction = self
+        let mut transaction = self
             .transaction
             .take()
             .ok_or(Error::Transaction(crate::TransactionErrorKind::NotActive))?;
@@ -2454,109 +2553,133 @@ impl TransactionalStorage for Neo4jWritableStorage {
             let property_path = database_directory.join(PROPERTY_STORE);
             let layout =
                 PageLayout::new(&property_path, self.storage.format(), PROPERTY_RECORD_SIZE)?;
-            let mut change_set = ChangeSet::new(&database_directory)?;
-            for (record_id, bytes) in transaction.property_records {
-                let offset = layout.offset(record_id, &property_path)?;
-                change_set.overwrite(PROPERTY_STORE, offset, bytes.to_vec())?;
-            }
+            let mut change_set =
+                ChangeSet::new_with_limit(&database_directory, transaction.max_journal_bytes)?;
+            transaction
+                .property_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = layout.offset(record_id, &property_path)?;
+                    change_set.overwrite(PROPERTY_STORE, offset, bytes.to_vec())
+                })?;
             let node_path = database_directory.join(NODE_STORE);
             let node_layout = PageLayout::new(&node_path, self.storage.format(), NODE_RECORD_SIZE)?;
-            for (record_id, bytes) in transaction.node_records {
-                let offset = node_layout.offset(record_id, &node_path)?;
-                change_set.overwrite(NODE_STORE, offset, bytes.to_vec())?;
-            }
+            transaction
+                .node_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = node_layout.offset(record_id, &node_path)?;
+                    change_set.overwrite(NODE_STORE, offset, bytes.to_vec())
+                })?;
             let node_label_path = database_directory.join(NODE_LABEL_STORE);
             let node_label_layout = PageLayout::new(
                 &node_label_path,
                 self.storage.format(),
                 self.node_label_layout.record_size,
             )?;
-            for (record_id, bytes) in transaction.node_label_records {
-                let offset = node_label_layout.offset(record_id, &node_label_path)?;
-                change_set.overwrite(NODE_LABEL_STORE, offset, bytes)?;
-            }
+            transaction
+                .node_label_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = node_label_layout.offset(record_id, &node_label_path)?;
+                    change_set.overwrite(NODE_LABEL_STORE, offset, bytes)
+                })?;
             let relationship_path = database_directory.join(RELATIONSHIP_STORE);
             let relationship_layout = PageLayout::new(
                 &relationship_path,
                 self.storage.format(),
                 RELATIONSHIP_RECORD_SIZE,
             )?;
-            for (record_id, bytes) in transaction.relationship_records {
-                let offset = relationship_layout.offset(record_id, &relationship_path)?;
-                change_set.overwrite(RELATIONSHIP_STORE, offset, bytes.to_vec())?;
-            }
+            transaction
+                .relationship_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = relationship_layout.offset(record_id, &relationship_path)?;
+                    change_set.overwrite(RELATIONSHIP_STORE, offset, bytes.to_vec())
+                })?;
             let relationship_group_path = database_directory.join(RELATIONSHIP_GROUP_STORE);
             let relationship_group_layout = PageLayout::new(
                 &relationship_group_path,
                 self.storage.format(),
                 RELATIONSHIP_GROUP_RECORD_SIZE,
             )?;
-            for (record_id, bytes) in transaction.relationship_group_records {
-                let offset =
-                    relationship_group_layout.offset(record_id, &relationship_group_path)?;
-                change_set.overwrite(RELATIONSHIP_GROUP_STORE, offset, bytes.to_vec())?;
-            }
+            transaction
+                .relationship_group_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset =
+                        relationship_group_layout.offset(record_id, &relationship_group_path)?;
+                    change_set.overwrite(RELATIONSHIP_GROUP_STORE, offset, bytes.to_vec())
+                })?;
             let string_path = database_directory.join(STRING_STORE);
             let string_layout = PageLayout::new(
                 &string_path,
                 self.storage.format(),
                 self.string_layout.record_size,
             )?;
-            for (record_id, bytes) in transaction.string_records {
-                let offset = string_layout.offset(record_id, &string_path)?;
-                change_set.overwrite(STRING_STORE, offset, bytes)?;
-            }
+            transaction
+                .string_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = string_layout.offset(record_id, &string_path)?;
+                    change_set.overwrite(STRING_STORE, offset, bytes)
+                })?;
             let array_path = database_directory.join(ARRAY_STORE);
             let array_layout = PageLayout::new(
                 &array_path,
                 self.storage.format(),
                 self.array_layout.record_size,
             )?;
-            for (record_id, bytes) in transaction.array_records {
-                let offset = array_layout.offset(record_id, &array_path)?;
-                change_set.overwrite(ARRAY_STORE, offset, bytes)?;
-            }
+            transaction
+                .array_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = array_layout.offset(record_id, &array_path)?;
+                    change_set.overwrite(ARRAY_STORE, offset, bytes)
+                })?;
             let property_key_token_path = database_directory.join(PROPERTY_KEY_TOKEN_STORE);
             let property_key_token_layout = PageLayout::new(
                 &property_key_token_path,
                 self.storage.format(),
                 PROPERTY_KEY_TOKEN_RECORD_SIZE,
             )?;
-            for (record_id, bytes) in transaction.property_key_token_records {
-                let offset =
-                    property_key_token_layout.offset(record_id, &property_key_token_path)?;
-                change_set.overwrite(PROPERTY_KEY_TOKEN_STORE, offset, bytes.to_vec())?;
-            }
+            transaction
+                .property_key_token_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset =
+                        property_key_token_layout.offset(record_id, &property_key_token_path)?;
+                    change_set.overwrite(PROPERTY_KEY_TOKEN_STORE, offset, bytes.to_vec())
+                })?;
             let property_key_name_path = database_directory.join(PROPERTY_KEY_NAME_STORE);
             let property_key_name_layout = PageLayout::new(
                 &property_key_name_path,
                 self.storage.format(),
                 self.property_key_name_layout.record_size,
             )?;
-            for (record_id, bytes) in transaction.property_key_name_records {
-                let offset = property_key_name_layout.offset(record_id, &property_key_name_path)?;
-                change_set.overwrite(PROPERTY_KEY_NAME_STORE, offset, bytes)?;
-            }
+            transaction
+                .property_key_name_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset =
+                        property_key_name_layout.offset(record_id, &property_key_name_path)?;
+                    change_set.overwrite(PROPERTY_KEY_NAME_STORE, offset, bytes)
+                })?;
             let label_token_path = database_directory.join(LABEL_TOKEN_STORE);
             let label_token_layout = PageLayout::new(
                 &label_token_path,
                 self.storage.format(),
                 LABEL_TOKEN_RECORD_SIZE,
             )?;
-            for (record_id, bytes) in transaction.label_token_records {
-                let offset = label_token_layout.offset(record_id, &label_token_path)?;
-                change_set.overwrite(LABEL_TOKEN_STORE, offset, bytes.to_vec())?;
-            }
+            transaction
+                .label_token_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = label_token_layout.offset(record_id, &label_token_path)?;
+                    change_set.overwrite(LABEL_TOKEN_STORE, offset, bytes.to_vec())
+                })?;
             let label_name_path = database_directory.join(LABEL_NAME_STORE);
             let label_name_layout = PageLayout::new(
                 &label_name_path,
                 self.storage.format(),
                 self.label_name_layout.record_size,
             )?;
-            for (record_id, bytes) in transaction.label_name_records {
-                let offset = label_name_layout.offset(record_id, &label_name_path)?;
-                change_set.overwrite(LABEL_NAME_STORE, offset, bytes)?;
-            }
+            transaction
+                .label_name_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = label_name_layout.offset(record_id, &label_name_path)?;
+                    change_set.overwrite(LABEL_NAME_STORE, offset, bytes)
+                })?;
             let relationship_type_token_path =
                 database_directory.join(RELATIONSHIP_TYPE_TOKEN_STORE);
             let relationship_type_token_layout = PageLayout::new(
@@ -2564,22 +2687,26 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 self.storage.format(),
                 LABEL_TOKEN_RECORD_SIZE,
             )?;
-            for (record_id, bytes) in transaction.relationship_type_token_records {
-                let offset = relationship_type_token_layout
-                    .offset(record_id, &relationship_type_token_path)?;
-                change_set.overwrite(RELATIONSHIP_TYPE_TOKEN_STORE, offset, bytes.to_vec())?;
-            }
+            transaction
+                .relationship_type_token_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = relationship_type_token_layout
+                        .offset(record_id, &relationship_type_token_path)?;
+                    change_set.overwrite(RELATIONSHIP_TYPE_TOKEN_STORE, offset, bytes.to_vec())
+                })?;
             let relationship_type_name_path = database_directory.join(RELATIONSHIP_TYPE_NAME_STORE);
             let relationship_type_name_layout = PageLayout::new(
                 &relationship_type_name_path,
                 self.storage.format(),
                 self.relationship_type_name_layout.record_size,
             )?;
-            for (record_id, bytes) in transaction.relationship_type_name_records {
-                let offset = relationship_type_name_layout
-                    .offset(record_id, &relationship_type_name_path)?;
-                change_set.overwrite(RELATIONSHIP_TYPE_NAME_STORE, offset, bytes)?;
-            }
+            transaction
+                .relationship_type_name_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = relationship_type_name_layout
+                        .offset(record_id, &relationship_type_name_path)?;
+                    change_set.overwrite(RELATIONSHIP_TYPE_NAME_STORE, offset, bytes)
+                })?;
             if transaction.allocated_property_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
                     self.property_id_header,
@@ -2922,7 +3049,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 &transaction.reused_node_label_records,
                 &transaction.freed_node_label_records,
             )?;
-            match transaction::commit(change_set)? {
+            match transaction::commit_with_limit(change_set, transaction.max_journal_bytes)? {
                 transaction::DurableCommitOutcome::Committed => Ok(()),
                 transaction::DurableCommitOutcome::CommittedStoragePoisoned(_error) => {
                     committed_storage_poisoned = true;
@@ -3685,19 +3812,16 @@ impl WritableStorage for Neo4jWritableStorage {
             .records
             .get(id)
             .and_then(|node| node.next_property);
-        let mut bytes = if let Some(bytes) = self
-            .transaction
-            .as_ref()
-            .and_then(|transaction| transaction.node_records.get(&neo4j_id))
-        {
-            *bytes
-        } else {
-            super::node::read_record(
-                self.storage.database_directory(),
-                self.storage.format(),
-                neo4j_id,
-            )?
-        };
+        let mut bytes =
+            if let Some(bytes) = self.active_transaction()?.node_records.get(&neo4j_id)? {
+                bytes
+            } else {
+                super::node::read_record(
+                    self.storage.database_directory(),
+                    self.storage.format(),
+                    neo4j_id,
+                )?
+            };
         let dynamic_label_records = if super::node::label_field(&bytes) & DYNAMIC_LABEL_FLAG != 0 {
             let first_id = super::node::label_field(&bytes) & MAX_DYNAMIC_LABEL_REFERENCE;
             let records = self.prepare_workspace_dynamic_chain_deletion(
@@ -3866,6 +3990,67 @@ mod tests {
             after_lifecycle.bytes - before_lifecycle.bytes,
             2 * std::mem::size_of::<u64>() + 3 * std::mem::size_of::<usize>()
         );
+        writable.rollback_transaction().unwrap();
+    }
+
+    #[test]
+    fn spilling_preserves_total_workspace_usage_and_releases_record_payloads() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+        writable.configure_workspace_spill(Some(0), Some(1024 * 1024), None, Some(99));
+        writable.begin_transaction().unwrap();
+
+        let transaction = writable.transaction.as_mut().unwrap();
+        transaction.node_records.insert(1, [7; NODE_RECORD_SIZE]);
+        transaction.string_records.insert(2, vec![8; 4096]);
+        let before = transaction.workspace_usage().unwrap();
+        assert_eq!(
+            transaction.hot_record_bytes().unwrap(),
+            4096 + NODE_RECORD_SIZE
+        );
+
+        transaction.spill_record_maps().unwrap();
+
+        assert_eq!(transaction.hot_record_bytes().unwrap(), 0);
+        let after = transaction.workspace_usage().unwrap();
+        assert_eq!(after.bytes, before.bytes);
+        assert_eq!(after.records, before.records);
+        assert_eq!(
+            transaction.node_records.get(&1).unwrap(),
+            Some([7; NODE_RECORD_SIZE])
+        );
+        assert_eq!(
+            transaction.string_records.get(&2).unwrap(),
+            Some(vec![8; 4096])
+        );
+        writable.rollback_transaction().unwrap();
+    }
+
+    #[test]
+    fn failed_spill_setup_does_not_leak_options_into_the_next_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+        writable.configure_workspace_spill(Some(0), Some(7), None, Some(99));
+
+        assert!(matches!(
+            writable.begin_transaction(),
+            Err(Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit
+            ))
+        ));
+        assert!(writable.transaction.is_none());
+
+        writable.begin_transaction().unwrap();
+        assert!(writable
+            .transaction
+            .as_ref()
+            .unwrap()
+            .spill_threshold_bytes
+            .is_none());
         writable.rollback_transaction().unwrap();
     }
 

@@ -19,6 +19,7 @@ mod relationship_group;
 mod schema;
 mod token;
 mod transaction;
+mod workspace_spill;
 mod writable;
 
 pub(crate) use writable::{Neo4jWritableSavepoint, Neo4jWritableStorage};
@@ -2989,6 +2990,94 @@ mod tests {
             .query("CREATE (:WithinBudget)", BTreeMap::new())
             .unwrap();
         transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn transaction_workspace_spills_and_preserves_savepoint_semantics() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        {
+            let mut transaction = graph
+                .transaction_with_options(crate::TransactionOptions {
+                    spill_threshold_bytes: Some(0),
+                    max_spill_bytes: Some(1024 * 1024),
+                    ..crate::TransactionOptions::default()
+                })
+                .unwrap();
+            transaction
+                .query("CREATE (:Spilled {value: 1})", BTreeMap::new())
+                .unwrap();
+            let savepoint = transaction.savepoint().unwrap();
+            transaction
+                .query("MATCH (n:Spilled) SET n.value = 2", BTreeMap::new())
+                .unwrap();
+            transaction.rollback_to(savepoint).unwrap();
+            let result = transaction
+                .query("MATCH (n:Spilled) RETURN n.value", BTreeMap::new())
+                .unwrap();
+            assert_eq!(result.rows[0].values, vec![Value::Integer(1)]);
+            transaction.commit().unwrap();
+        }
+
+        let result = graph
+            .query("MATCH (n:Spilled) RETURN n.value", BTreeMap::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values, vec![Value::Integer(1)]);
+        let spill_directory = database.join(".littlegraph-transactions");
+        assert_eq!(std::fs::read_dir(spill_directory).unwrap().count(), 0);
+
+        let mut transaction = graph
+            .transaction_with_options(crate::TransactionOptions {
+                spill_threshold_bytes: Some(0),
+                max_spill_bytes: Some(8),
+                ..crate::TransactionOptions::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            transaction.query("CREATE (:TooLarge)", BTreeMap::new()),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit
+            ))
+        ));
+        transaction.rollback().unwrap();
+    }
+
+    #[test]
+    fn transaction_journal_limit_fails_before_publication_and_preserves_storage() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+
+        let mut transaction = graph
+            .transaction_with_options(crate::TransactionOptions {
+                max_journal_bytes: Some(0),
+                ..crate::TransactionOptions::default()
+            })
+            .unwrap();
+        transaction
+            .query("CREATE (:OverJournalBudget)", BTreeMap::new())
+            .unwrap();
+        assert!(matches!(
+            transaction.commit(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::ResourceLimit
+            ))
+        ));
+
+        assert!(!database.join(".littlegraph-write-journal").exists());
+        assert!(!database.join(".littlegraph-write-journal.tmp").exists());
+        assert!(graph
+            .query("MATCH (n) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        graph
+            .query("CREATE (:AfterJournalLimit)", BTreeMap::new())
+            .unwrap();
     }
 
     #[test]

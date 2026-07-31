@@ -66,7 +66,12 @@ writable-storage 限制仍不属于事务生命周期问题。
 - workspace 预算计量 staged payload、writable transaction base snapshot 和 savepoint copies，
   包含 tree-backed collection 的保守 per-entry overhead，但不包含 spare capacity 或 allocator
   bookkeeping；
-- workspace 只驻留内存，不支持大事务 spill；
+- staged record map 支持可配置 threshold 的 checksum-protected workspace spill；working graph
+  view、生命周期集合、count delta 与有序 spill index 仍驻留内存；
+- commit journal 使用固定大小 buffer 增量编码并计算 checksum，不再额外物化完整 journal byte vector；
+- commit 按 key 顺序消费 record map，将 before/after image 写入同目录匿名 ChangeSet backing，并随
+  遍历释放 resident value 与 spill index；journal 发布并完成目录 sync 后，ChangeSet 重绑定到
+  durable journal offset，apply/verify 每次只读取一个 record/page image；
 - 不生成 Neo4j 原生 transaction log，不支持 replication、CDC、online backup；
 - 独占数据库锁覆盖整个 writable graph 生命周期，不支持多 reader/MVCC/多 writer。
 
@@ -80,7 +85,10 @@ writable-storage 限制仍不属于事务生命周期问题。
 3. **P1（已完成）：statement savepoint 与失败恢复。** 保留当前默认 rollback-only 语义，只在调用方明确
    创建 savepoint 后允许恢复。
 4. **P1（已完成）：deadline、取消和资源预算。** 先做确定性的内存上限，再评估 spill。
-5. **P2：workspace spill。** 只有真实 workload 证明内存工作集是瓶颈后才交付。
+5. **P2（已实现，保持 opt-in）：workspace spill。** record image 支持有序临时文件冷层、独立大小
+   上限、savepoint 和崩溃遗留清理，并提供独立进程的 RSS/spill-size benchmark harness。200 个
+   4 KiB dynamic-chain 更新的 aligned fixture 数据表明 256 KiB threshold 以约 27.9% 总耗时换取
+   约 7.8% RSS delta 降幅，因此不默认启用；生产 workload 仍需单独测量。
 6. **研究项：Neo4j 原生日志与并发。** 必须先通过独立设计评审，不能直接扩展当前 journal。
 
 真正的嵌套事务不实现。需要组合调用时，用 savepoint 表达内层回滚边界。transaction 仍不跨
@@ -258,7 +266,8 @@ release、无效 ID、rollback 后继续读写、最终 commit/rollback/Drop。�
 
 ## 6. 阶段 D：deadline、取消与资源预算
 
-状态：已完成。`TransactionOptions` 支持 timeout、deadline、workspace bytes/records 与可跨线程触发的
+状态：已完成。`TransactionOptions` 支持 timeout、deadline、workspace bytes/records、独立 spill/journal
+上限与可跨线程触发的
 `CancellationToken`，handle 也支持直接 `cancel`。控制在 query 前后、executor 有界批次和 commit
 进入 durable path 前检查；workspace 在每个 writable mutation、query、savepoint copy 与 commit 前
 检查。超过限制保持明确错误类型并进入 rollback-only，resource failure 可通过更早的 savepoint
@@ -272,6 +281,7 @@ release、无效 ID、rollback 后继续读写、最终 commit/rollback/Drop。�
 - `deadline` 或 `timeout`；
 - `max_workspace_bytes`；
 - `max_records`/`max_patches`。
+- `max_spill_bytes` 与 `max_journal_bytes`。
 
 增加明确的 `TransactionErrorKind::{TimedOut, Cancelled, ResourceLimit}`。达到任一条件后 transaction
 进入 rollback-only；检查必须发生在 query 开始、executor 的有界批次、mutation helper 分配前和
@@ -295,13 +305,16 @@ commit marker 竞态不会产生模糊结果。
 
 ## 7. 阶段 E：可选的大事务 spill
 
-仅当 benchmark 证明增量预算不足以满足目标 workload 时实施：
+状态：已实现并保持 opt-in。workspace record map spill 与 journal-backed ChangeSet 分别限制 mutation
+阶段和 commit 阶段的 resident record image；working graph view、lifecycle/count 集合及有序 spill
+index 仍驻留内存。
 
 - record map 使用有序、校验和保护的临时 workspace file 保存冷数据，热 working view 仍能提供
   read-your-writes；
 - spill file 必须位于数据库私有 transaction 目录，以 transaction ID 命名并用 `create_new` 创建；
 - spill 不是 commit journal，不能在 store patch 前被解释为已提交状态；
-- commit 将内存与 spill 内容流式归一化为一个 journal，仍只有一个 durable commit marker；
+- commit 将内存与 spill 内容流式归一化为一个 journal，before/after image 先进入同目录匿名 backing，
+  journal 发布并完成目录 sync 后重绑定到 journal offset，仍只有一个 durable commit marker；
 - rollback/Drop 尽力删除 spill；进程崩溃遗留的 spill 在拿到 database lock 后按严格命名和 header
   校验清理，不能跟随 symlink 或删除未知文件；
 - 为 spill 大小、总 workspace 大小和 journal 大小分别设置上限。

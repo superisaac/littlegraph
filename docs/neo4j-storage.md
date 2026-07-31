@@ -195,6 +195,9 @@ let options = TransactionOptions {
     timeout: Some(Duration::from_secs(5)),
     max_workspace_bytes: Some(8 * 1024 * 1024),
     max_records: Some(10_000),
+    spill_threshold_bytes: Some(2 * 1024 * 1024),
+    max_spill_bytes: Some(64 * 1024 * 1024),
+    max_journal_bytes: Some(128 * 1024 * 1024),
     cancellation_token: Some(cancellation.clone()),
     ..TransactionOptions::default()
 };
@@ -231,9 +234,60 @@ base snapshot. The estimate includes conservative per-entry overhead for
 tree-backed collections, but not spare container capacity or allocator
 bookkeeping. `max_records` counts staged entries rather than graph entities.
 
+When `spill_threshold_bytes` is set, staged Neo4j record images are moved from
+their in-memory maps to a checksum-protected file in the database's private
+`.littlegraph-transactions` directory after a mutation crosses the threshold.
+The ordered disk index preserves read-your-writes and savepoint behavior.
+`max_workspace_bytes` continues to count spilled payload, while
+`max_spill_bytes` independently caps physical spill-file growth, including
+superseded entry versions. `max_journal_bytes` separately caps the exact
+encoded commit journal, including its durable marker, and can only tighten the
+internal 1 GiB recovery limit. The journal ledger checks every staged patch
+before allocating its before-image buffer, rather than waiting until the full
+change set has accumulated. A partial spill failure keeps the current and
+unwritten entries in memory, so the logical workspace remains readable for
+savepoint recovery. Commit still produces the normal single durable journal;
+its before/after images are first staged in an anonymous same-directory backing
+file, and its checksum-protected content is written incrementally through a
+fixed-size buffer rather than materialized as another complete journal image.
+After the temporary journal is synchronized, atomically published, and covered
+by a directory sync, the change set is rebased to image offsets in that durable
+journal. Store apply and verification then read at most one record/page image at
+a time. Commit also consumes staged record maps in key order, moving resident
+values directly into the backing file and releasing traversed spill-index
+entries. Spill files are
+never interpreted as committed state and are removed after the transaction and
+any retained savepoint references are dropped. A writable reopen removes only
+regular files with the strict workspace filename and a valid spill header.
+Cleanup also verifies that the opened file and removal path still identify the
+same regular file before unlinking it.
+
+For a repeatable RSS and spill-size comparison, run the benchmark in separate
+processes so allocator high-water marks do not cross-contaminate configurations:
+
+```bash
+cargo run --release --example workspace-spill-benchmark -- \
+  --nodes 40 --payload-bytes 24 --spill-threshold-bytes none
+cargo run --release --example workspace-spill-benchmark -- \
+  --nodes 40 --payload-bytes 24 --spill-threshold-bytes 512
+```
+
+Each run creates and removes an isolated temporary database and prints one JSON
+object containing baseline/peak RSS, RSS delta, peak spill bytes, mutation time,
+commit time, and total time. RSS sampling currently requires Linux `/proc`;
+other platforms report zero RSS while retaining timing and spill metrics.
+The self-initialized store is only a small smoke workload with finite initial
+record capacity and supports inline strings up to 27 bytes. For a large
+transaction or dynamic records, pass a normally closed, capacity-bearing Neo4j database with
+`--fixture <home>/data/databases/<name>`; the harness copies both the database
+and its transaction-log directory before writing, so the fixture is unchanged.
+Fixtures generated with retained `LittlegraphSpillCapacity` nodes can be tested
+with `--update-existing`, avoiding dependence on immediately reusable dynamic
+IDs while still accumulating distinct record patches in one transaction.
+
 The transaction handle exclusively borrows its `Graph`, is not `Send`, and
-does not support nesting. Savepoints are explicit full in-memory working-state
-checkpoints; queries do not create them automatically. In the interactive
+does not support nesting. Savepoints are explicit working-state checkpoints;
+queries do not create them automatically. In the interactive
 console and stdin scripts, `:begin` starts an explicit transaction and
 subsequent statements remain in it until `:commit` or `:rollback`. Savepoints
 are currently available only through the Rust API. In the console, `:exit`
@@ -243,9 +297,11 @@ explicit transaction remain auto-committed.
 One explicit transaction produces one littlegraph before/after-image journal.
 The complete journal is first written and synchronized under a temporary name,
 then atomically published and followed by a database-directory sync before any
-store file is changed. A crash with only the temporary journal is therefore a
-definite rollback. Affected stores are applied and synchronized in stable
-path/offset order, and the durable commit marker is written last. Failure
+store file is changed. Patch images use anonymous staging while that journal is
+being encoded; after publication they are read back from the durable journal
+itself. A crash with only the temporary journal is therefore a definite
+rollback. Affected stores are applied and synchronized in stable path/offset
+order, and the durable commit marker is written last. Failure
 before that marker restores all before images and reports a definite rollback.
 Once the marker is complete, cleanup failure is recovered as committed rather
 than reported as an ambiguous error.
