@@ -15,7 +15,7 @@ comparison, not an application workload or a general performance claim.
   copy. The table contains medians.
 
 ```bash
-cargo run --release --example workspace-spill-benchmark -- \
+cargo run --release -p littlegraph-core --example workspace-spill-benchmark -- \
   --fixture /tmp/neo4j-spill-aligned/data/databases/neo4j \
   --update-existing --nodes 200 --payload-bytes 4096 \
   --spill-threshold-bytes <none|262144|65536> \

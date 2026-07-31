@@ -56,7 +56,7 @@ mvn compile exec:java \
   -Dexec.mainClass=GenerateFixture \
   -Dexec.args="/tmp/neo4j-spill-aligned aligned 200 4096 true"
 
-cargo run --release --example workspace-spill-benchmark -- \
+cargo run --release -p littlegraph-core --example workspace-spill-benchmark -- \
   --fixture /tmp/neo4j-spill-aligned/data/databases/neo4j \
   --update-existing --nodes 200 --payload-bytes 4096 \
   --spill-threshold-bytes 262144

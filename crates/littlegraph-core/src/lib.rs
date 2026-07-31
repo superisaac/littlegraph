@@ -6,10 +6,7 @@ mod neo4j_storage;
 mod storage_interface;
 mod value;
 
-pub mod console;
 mod cypher;
-#[doc(hidden)]
-pub mod shell;
 
 pub use api::{
     CancellationToken, Graph, Params, QueryResult, Record, Savepoint, Transaction,

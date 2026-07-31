@@ -198,7 +198,7 @@ impl CancellationToken {
 /// A graph transaction that is confined to the thread where it was created.
 ///
 /// ```compile_fail
-/// use littlegraph::Transaction;
+/// use littlegraph_core::Transaction;
 ///
 /// fn require_send<T: Send>() {}
 /// require_send::<Transaction<'static>>();
@@ -208,7 +208,7 @@ impl CancellationToken {
 /// bypass the transaction handle:
 ///
 /// ```compile_fail
-/// use littlegraph::{Graph, Params};
+/// use littlegraph_core::{Graph, Params};
 ///
 /// fn bypass_transaction(graph: &mut Graph) {
 ///     let transaction = graph.transaction().unwrap();

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use littlegraph::{Error, Graph, Params, TransactionErrorKind, Value};
+use littlegraph_core::{Error, Graph, Params, TransactionErrorKind, Value};
 
 fn copy_directory(source: &Path, target: &Path) {
     fs::create_dir_all(target).unwrap();

@@ -1,10 +1,11 @@
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-use littlegraph::{Graph, Params, Value};
+use littlegraph_core::{Graph, Params, Value};
 
 fn run_script(database: &std::path::Path, script: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
+        .arg("load")
         .arg(database)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,10 +1,28 @@
 use std::env;
-use std::io::{self, IsTerminal, Read};
+use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use littlegraph::shell::{parse_shell_command, ShellCommand};
-use littlegraph::{Error, Graph, Neo4jStorage, Params};
+use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
+
+use crate::shell::{parse_shell_command, ShellCommand};
+
+mod console;
+mod shell;
+
+const USAGE: &str = "usage:\n  littlegraph repl <neo4j-database-dir>\n  littlegraph load <neo4j-database-dir> [<cypher-file|->]";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CliCommand {
+    Repl {
+        database_path: PathBuf,
+    },
+    Load {
+        database_path: PathBuf,
+        cypher_path: Option<PathBuf>,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ScriptItem {
@@ -28,13 +46,18 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> littlegraph::Result<ExitCode> {
+fn run() -> Result<ExitCode> {
     let args = env::args().collect::<Vec<_>>();
-    let Some(database_path) = cli_args(&args) else {
-        eprintln!("usage: littlegraph <neo4j-database-dir>");
+    let Some(command) = cli_args(&args) else {
+        eprintln!("{USAGE}");
         return Ok(ExitCode::FAILURE);
     };
 
+    let database_path = match &command {
+        CliCommand::Repl { database_path } | CliCommand::Load { database_path, .. } => {
+            database_path
+        }
+    };
     if Neo4jStorage::initialize_if_empty(&database_path)? {
         eprintln!(
             "initialized empty Neo4j store at {}",
@@ -42,29 +65,47 @@ fn run() -> littlegraph::Result<ExitCode> {
         );
     }
     let mut graph = Graph::open_neo4j_writable(&database_path)?;
-    let stdin = io::stdin();
-    if stdin.is_terminal() {
-        littlegraph::console::run_repl(&mut graph)?;
-    } else {
-        let mut input = String::new();
-        stdin.lock().read_to_string(&mut input)?;
-        if input.is_empty() {
-            littlegraph::console::run_repl(&mut graph)?;
-        } else {
-            execute_cypher_script(&mut graph, "stdin", &input)?;
+    match command {
+        CliCommand::Repl { .. } => console::run_repl(&mut graph)?,
+        CliCommand::Load { cypher_path, .. } => {
+            let (source, input) = read_cypher(cypher_path.as_ref())?;
+            execute_cypher_script(&mut graph, &source, &input)?;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn cli_args(args: &[String]) -> Option<PathBuf> {
+fn cli_args(args: &[String]) -> Option<CliCommand> {
     match args {
-        [_, database] => Some(PathBuf::from(database)),
+        [_, command, database] if command == "repl" => Some(CliCommand::Repl {
+            database_path: PathBuf::from(database),
+        }),
+        [_, command, database] if command == "load" => Some(CliCommand::Load {
+            database_path: PathBuf::from(database),
+            cypher_path: None,
+        }),
+        [_, command, database, cypher] if command == "load" => Some(CliCommand::Load {
+            database_path: PathBuf::from(database),
+            cypher_path: Some(PathBuf::from(cypher)),
+        }),
         _ => None,
     }
 }
 
-fn execute_cypher_script(graph: &mut Graph, source: &str, input: &str) -> littlegraph::Result<()> {
+fn read_cypher(path: Option<&PathBuf>) -> Result<(String, String)> {
+    match path {
+        Some(path) if path.as_os_str() != "-" => {
+            Ok((path.display().to_string(), fs::read_to_string(path)?))
+        }
+        _ => {
+            let mut input = String::new();
+            io::stdin().lock().read_to_string(&mut input)?;
+            Ok(("stdin".to_owned(), input))
+        }
+    }
+}
+
+fn execute_cypher_script(graph: &mut Graph, source: &str, input: &str) -> Result<()> {
     let items = parse_cypher_script(input);
     let mut item_index = 0;
     let mut query_number = 0;
@@ -91,7 +132,7 @@ fn execute_cypher_script(graph: &mut Graph, source: &str, input: &str) -> little
                 return Err(script_command_error(
                     source,
                     item.line,
-                    Error::Transaction(littlegraph::TransactionErrorKind::NotActive),
+                    Error::Transaction(TransactionErrorKind::NotActive),
                 ));
             }
             ScriptItemKind::Command(ShellCommand::Exit) => {
@@ -111,7 +152,7 @@ fn execute_transaction_block(
     items: &[ScriptItem],
     begin_index: usize,
     query_number: &mut usize,
-) -> littlegraph::Result<usize> {
+) -> Result<usize> {
     let begin_line = items[begin_index].line;
     let mut transaction = graph
         .transaction()
@@ -130,7 +171,7 @@ fn execute_transaction_block(
                 return Err(script_command_error(
                     source,
                     item.line,
-                    Error::Transaction(littlegraph::TransactionErrorKind::AlreadyActive),
+                    Error::Transaction(TransactionErrorKind::AlreadyActive),
                 ));
             }
             ScriptItemKind::Command(ShellCommand::Commit) => {
@@ -279,7 +320,7 @@ fn parse_cypher_script(input: &str) -> Vec<ScriptItem> {
 
 #[cfg(test)]
 mod tests {
-    use littlegraph::{Graph, Neo4jStorage, Params, Value};
+    use littlegraph_core::{Graph, Neo4jStorage, Params, Value};
 
     fn query_texts(input: &str) -> Vec<String> {
         super::parse_cypher_script(input)
@@ -292,24 +333,49 @@ mod tests {
     }
 
     #[test]
-    fn resolves_database_directory_argument() {
-        let args = super::cli_args(&["littlegraph".to_string(), "/data/graph".to_string()])
-            .expect("graph directory argument");
+    fn resolves_repl_database_directory() {
+        let args = super::cli_args(&[
+            "littlegraph".to_string(),
+            "repl".to_string(),
+            "/data/graph".to_string(),
+        ]);
 
-        assert_eq!(args, std::path::PathBuf::from("/data/graph"));
+        assert_eq!(
+            args,
+            Some(super::CliCommand::Repl {
+                database_path: std::path::PathBuf::from("/data/graph")
+            })
+        );
     }
 
     #[test]
-    fn rejects_removed_cypher_options() {
-        for flag in ["--cypher", "-c"] {
-            assert!(super::cli_args(&[
-                "littlegraph".to_string(),
-                "/data/graph".to_string(),
-                flag.to_string(),
-                "-".to_string(),
-            ])
-            .is_none());
-        }
+    fn resolves_load_from_stdin_or_file() {
+        let stdin = super::cli_args(&[
+            "littlegraph".to_string(),
+            "load".to_string(),
+            "/data/graph".to_string(),
+        ]);
+        assert_eq!(
+            stdin,
+            Some(super::CliCommand::Load {
+                database_path: std::path::PathBuf::from("/data/graph"),
+                cypher_path: None,
+            })
+        );
+
+        let file = super::cli_args(&[
+            "littlegraph".to_string(),
+            "load".to_string(),
+            "/data/graph".to_string(),
+            "fixture.cypher".to_string(),
+        ]);
+        assert_eq!(
+            file,
+            Some(super::CliCommand::Load {
+                database_path: std::path::PathBuf::from("/data/graph"),
+                cypher_path: Some(std::path::PathBuf::from("fixture.cypher")),
+            })
+        );
     }
 
     #[test]
@@ -317,6 +383,7 @@ mod tests {
         assert!(super::cli_args(&["littlegraph".to_string()]).is_none());
         assert!(super::cli_args(&[
             "littlegraph".to_string(),
+            "repl".to_string(),
             "database-dir".to_string(),
             "extra".to_string(),
         ])
@@ -395,7 +462,7 @@ mod tests {
         assert_eq!(items[0].line, 1);
         assert_eq!(
             items[0].kind,
-            super::ScriptItemKind::Command(littlegraph::shell::ShellCommand::Begin)
+            super::ScriptItemKind::Command(crate::shell::ShellCommand::Begin)
         );
         assert_eq!(items[1].line, 2);
         assert_eq!(
@@ -407,7 +474,7 @@ mod tests {
         assert_eq!(items[3].line, 5);
         assert_eq!(
             items[3].kind,
-            super::ScriptItemKind::Command(littlegraph::shell::ShellCommand::Commit)
+            super::ScriptItemKind::Command(crate::shell::ShellCommand::Commit)
         );
     }
 
@@ -425,13 +492,13 @@ mod tests {
         assert_eq!(items[0].line, 3);
         assert_eq!(
             items[0].kind,
-            super::ScriptItemKind::Command(littlegraph::shell::ShellCommand::Begin)
+            super::ScriptItemKind::Command(crate::shell::ShellCommand::Begin)
         );
         assert_eq!(items[1].line, 4);
         assert_eq!(items[2].line, 5);
         assert_eq!(
             items[2].kind,
-            super::ScriptItemKind::Command(littlegraph::shell::ShellCommand::Commit)
+            super::ScriptItemKind::Command(crate::shell::ShellCommand::Commit)
         );
     }
 

@@ -8,11 +8,11 @@ choose an explicit read-only or writable Neo4j open mode.
 read-only littlegraph graph:
 
 ```rust,no_run
-use littlegraph::{Graph, Params};
+use littlegraph_core::{Graph, Params};
 
 let mut graph = Graph::open_neo4j("/var/lib/neo4j/data/databases/example.db")?;
 let result = graph.query("MATCH (n)-[r]->(m) RETURN n, r, m", Params::new())?;
-# Ok::<(), littlegraph::Error>(())
+# Ok::<(), littlegraph_core::Error>(())
 ```
 
 The console opens a database in writable offline mode and accepts the Neo4j
@@ -153,9 +153,9 @@ fits the writable rules above. Relationship `MERGE` remains unsupported.
 multiple reads and writes with the Rust transaction API:
 
 ```rust,no_run
-use littlegraph::{Graph, Params};
+use littlegraph_core::{Graph, Params};
 
-# fn update(mut graph: Graph) -> littlegraph::Result<()> {
+# fn update(mut graph: Graph) -> littlegraph_core::Result<()> {
 let mut tx = graph.transaction()?;
 let savepoint = tx.savepoint()?;
 tx.query("CREATE (n:Person {name: 'Alice'})", Params::new())?;
@@ -187,9 +187,9 @@ deadline, cooperative cancellation, and deterministic workspace caps:
 
 ```rust,no_run
 use std::time::Duration;
-use littlegraph::{CancellationToken, Graph, Params, TransactionOptions};
+use littlegraph_core::{CancellationToken, Graph, Params, TransactionOptions};
 
-# fn update(mut graph: Graph) -> littlegraph::Result<()> {
+# fn update(mut graph: Graph) -> littlegraph_core::Result<()> {
 let cancellation = CancellationToken::new();
 let options = TransactionOptions {
     timeout: Some(Duration::from_secs(5)),
@@ -266,9 +266,9 @@ For a repeatable RSS and spill-size comparison, run the benchmark in separate
 processes so allocator high-water marks do not cross-contaminate configurations:
 
 ```bash
-cargo run --release --example workspace-spill-benchmark -- \
+cargo run --release -p littlegraph-core --example workspace-spill-benchmark -- \
   --nodes 40 --payload-bytes 24 --spill-threshold-bytes none
-cargo run --release --example workspace-spill-benchmark -- \
+cargo run --release -p littlegraph-core --example workspace-spill-benchmark -- \
   --nodes 40 --payload-bytes 24 --spill-threshold-bytes 512
 ```
 

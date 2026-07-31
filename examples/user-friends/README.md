@@ -5,7 +5,7 @@
 From the repository root, import it into a new writable store:
 
 ```bash
-cargo run -- examples/user-friends/friends < examples/user-friends/graph.cyp
+cargo run -p littlegraph -- load examples/user-friends/friends examples/user-friends/graph.cyp
 ```
 
 If `examples/user-friends/friends` does not exist or is empty, littlegraph
@@ -16,7 +16,7 @@ process exits.
 Open the same store in the writable console:
 
 ```bash
-cargo run -- examples/user-friends/friends
+cargo run -p littlegraph -- repl examples/user-friends/friends
 ```
 
 Example query:

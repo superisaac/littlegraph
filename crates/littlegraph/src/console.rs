@@ -4,7 +4,9 @@ use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
 use crate::shell::{parse_shell_command, ShellCommand};
-use crate::{Error, Graph, Params, QueryResult, Result, Transaction, TransactionErrorKind, Value};
+use littlegraph_core::{
+    Error, Graph, Params, QueryResult, Result, Transaction, TransactionErrorKind, Value,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReplInput {
@@ -130,6 +132,7 @@ pub fn format_value(value: &Value) -> String {
             }
             parts.join("-")
         }
+        _ => format!("{value:?}"),
     }
 }
 
@@ -304,7 +307,7 @@ mod tests {
 
     use rustyline::error::ReadlineError;
 
-    use crate::{
+    use littlegraph_core::{
         Graph, Neo4jStorage, NodeValue, Params, QueryResult, Record, RelationshipValue, Value,
     };
 

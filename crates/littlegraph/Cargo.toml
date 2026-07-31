@@ -1,0 +1,13 @@
+[package]
+name = "littlegraph"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+littlegraph-core = { path = "../littlegraph-core" }
+rustyline = "14.0"
+serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+
+[dev-dependencies]
+tempfile = "3.10"
+

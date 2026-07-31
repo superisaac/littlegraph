@@ -1,12 +1,4 @@
-[package]
-name = "littlegraph"
-version = "0.1.0"
-edition = "2021"
+[workspace]
+members = ["crates/littlegraph-core", "crates/littlegraph"]
+resolver = "2"
 
-[dependencies]
-cypher-rs = { git = "https://github.com/superisaac/cypher-rs.git", tag = "1.0.0" }
-regex = "1.10"
-serde_json = { version = "1.0", features = ["arbitrary_precision"] }
-rustyline = "14.0"
-thiserror = "1.0"
-tempfile = "3.10"

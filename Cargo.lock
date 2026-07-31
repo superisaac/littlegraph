@@ -129,9 +129,18 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "littlegraph"
 version = "0.1.0"
 dependencies = [
+ "littlegraph-core",
+ "rustyline",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "littlegraph-core"
+version = "0.1.0"
+dependencies = [
  "cypher-rs",
  "regex",
- "rustyline",
  "serde_json",
  "tempfile",
  "thiserror",

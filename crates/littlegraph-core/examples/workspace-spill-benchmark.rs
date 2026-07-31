@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use littlegraph::{Graph, Neo4jStorage, TransactionOptions, Value};
+use littlegraph_core::{Graph, Neo4jStorage, TransactionOptions, Value};
 
 #[derive(Debug)]
 struct Options {
