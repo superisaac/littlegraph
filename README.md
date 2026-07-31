@@ -1,0 +1,187 @@
+# littlegraph
+
+littlegraph is an embedded graph database written in Rust. It reads and writes
+Neo4j Record Storage Engine database files directly and provides graph queries
+and updates through openCypher.
+
+The project is in an early stage of development. Its API, Cypher surface, and
+storage compatibility may change. Do not open a database directory while Neo4j
+is using it, and keep a backup before using writable mode.
+
+## Features
+
+- Uses Neo4j record storage directly, without a custom persistence format.
+- Provides explicit read-only and offline writable open modes.
+- Supports nodes, relationships, labels, relationship types, and properties.
+- Supports common openCypher queries and restricted `CREATE`, node `MERGE`,
+  `SET`, `REMOVE`, and `DELETE` updates.
+- Provides auto-commit transactions, explicit transactions, savepoints,
+  timeouts, cancellation, and workspace limits.
+- Includes an embeddable Rust library, an interactive REPL, and a Cypher script
+  loader.
+
+## Quick Start
+
+littlegraph requires a Rust 2021-compatible toolchain and Cargo. The first build
+must fetch the `cypher-rs` Git dependency.
+
+Build the workspace from the repository root:
+
+```bash
+cargo build --workspace
+```
+
+Load the included user-friends example:
+
+```bash
+cargo run -p littlegraph -- load \
+  examples/user-friends/friends \
+  examples/user-friends/graph.cyp
+```
+
+When the target directory is missing or empty, the command initializes an
+`aligned-1.1` Neo4j record store. Open the interactive console on the same
+store:
+
+```bash
+cargo run -p littlegraph -- repl examples/user-friends/friends
+```
+
+Enter a query in the REPL and terminate it with a semicolon:
+
+```cypher
+MATCH (u:User)-[:FRIEND]->(friend:User)
+RETURN u.name, friend.name
+ORDER BY u.name, friend.name;
+```
+
+Use `:exit`, `:quit`, or EOF to leave the console.
+
+## Command Line
+
+```text
+littlegraph repl <neo4j-database-dir>
+littlegraph load <neo4j-database-dir> [<cypher-file|->]
+```
+
+`load` reads the named script. When the file is omitted or is `-`, it reads
+standard input:
+
+```bash
+printf 'CREATE (:Person {name: "Alice"});' | \
+  cargo run -p littlegraph -- load ./data/example -
+```
+
+Statements outside an explicit transaction are auto-committed. A script can
+use shell commands on separate lines to define a transaction:
+
+```text
+:begin
+CREATE (:Person {name: 'Alice'});
+CREATE (:Person {name: 'Bob'});
+:commit
+```
+
+The supported transaction commands are `:begin`, `:commit`, and `:rollback`.
+If a script reaches EOF with an active transaction, littlegraph rolls it back
+and exits with a failure status.
+
+## Rust API
+
+The `littlegraph-core` crate exposes the embedded API. Open an existing Neo4j
+database in read-only mode:
+
+```rust,no_run
+use littlegraph_core::{Graph, Params};
+
+fn main() -> littlegraph_core::Result<()> {
+    let mut graph = Graph::open_neo4j("/path/to/neo4j/data/databases/example")?;
+    let result = graph.query(
+        "MATCH (n:Person) RETURN n.name ORDER BY n.name",
+        Params::new(),
+    )?;
+
+    println!("columns: {:?}", result.columns);
+    for row in result.rows {
+        println!("{:?}", row.values);
+    }
+    Ok(())
+}
+```
+
+Use `Graph::open_neo4j_writable` when updates are required. Multiple operations
+can be grouped in one transaction:
+
+```rust,no_run
+use littlegraph_core::{Graph, Params};
+
+fn add_people(mut graph: Graph) -> littlegraph_core::Result<()> {
+    let mut tx = graph.transaction()?;
+    tx.query("CREATE (:Person {name: 'Alice'})", Params::new())?;
+    tx.query("CREATE (:Person {name: 'Bob'})", Params::new())?;
+    tx.commit()
+}
+```
+
+Dropping an uncommitted `Transaction` rolls it back. Transactions also provide
+`savepoint`, `rollback_to`, and `release_savepoint`. `TransactionOptions` adds
+timeouts, cancellation, spill controls, and deterministic workspace limits.
+
+## Storage Compatibility
+
+littlegraph supports only the Neo4j Record Storage Engine formats:
+
+- `standard-1.1`
+- `aligned-1.1`
+
+Read-only mode requires a normally closed database and never performs
+recovery. Writable mode is offline-only, holds the Neo4j database lock for the
+lifetime of the `Graph`, and requires a valid shutdown checkpoint with no
+active schema indexes or constraints. The writer also has restrictions around
+property encoding, dynamic record reclamation, and some graph updates.
+
+See [docs/neo4j-storage.md](docs/neo4j-storage.md) for the complete storage
+rules and limitations.
+
+## openCypher Support
+
+The current query interface covers common uses of:
+
+- `MATCH`, `OPTIONAL MATCH`, `WHERE`, and `WITH`
+- `RETURN`, aliases, `DISTINCT`, aggregation, and common functions
+- `ORDER BY`, `SKIP`, and `LIMIT`
+- node and relationship patterns, literals, lists, maps, and parameters
+- `UNWIND`
+- restricted `CREATE`, node `MERGE`, `SET`, `REMOVE`, and `DELETE`
+
+This is not a complete openCypher implementation. Syntax accepted by the parser
+may still be rejected by the executor or the offline Neo4j writer. The public
+query path currently does not support features such as `UNION`, `CALL`
+subqueries, `FOREACH`, relationship `MERGE`, and variable-length relationships.
+See the current syntax notes and known gaps:
+
+- [docs/unimplemented-syntax-features.md](docs/unimplemented-syntax-features.md)
+- [docs/opencypher-unsupported.md](docs/opencypher-unsupported.md)
+
+## Repository Layout
+
+```text
+crates/littlegraph-core/  Query, transaction, and Neo4j storage implementation
+crates/littlegraph/       REPL and script-loading CLI
+examples/                 Runnable examples
+docs/                     Storage design, compatibility, and feature notes
+tools/                    Neo4j fixture utilities
+vendors/neo4j/            Neo4j source used as an implementation reference
+```
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace
+```
+
+Neo4j interoperability tests live in `crates/littlegraph-core/tests/`. Some
+tests require external Neo4j fixtures or tools; see
+[tools/neo4j-fixture-generator/README.md](tools/neo4j-fixture-generator/README.md)
+for setup details.
