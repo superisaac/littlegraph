@@ -1,17 +1,60 @@
 # Unsupported openCypher Scenarios
 
-littlegraph delegates Cypher parsing to `cypher-rs`, pinned in `Cargo.toml`.
-The accepted syntax is therefore limited to the syntax exposed by that pinned
-revision and the expressions supported by littlegraph's AST adapter.
+littlegraph implements a deliberately restricted openCypher surface. Parsing
+is provided by the `cypher-rs` version pinned in `Cargo.toml`, followed by a
+littlegraph-specific AST adapter. Parser acceptance alone does not imply that
+a feature is executable.
 
-## Disabled Scenarios
+## Query Composition
 
-- Write clauses: `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, and `FOREACH`.
-- Query composition: `UNWIND`, `UNION`, and `CALL` subqueries.
-- Variable-length relationships, path bindings, and shortest-path forms.
-- Function calls, aggregate expressions, `RETURN *`, and property wildcards.
-- Comprehensions, `CASE`, dynamic property access, and backtick identifiers.
+The public `Graph::query` path does not currently support:
 
-These clauses may still have execution code in littlegraph's internal IR. They
-are not reachable through `Graph::query` until `cypher-rs` can parse them and
-the adapter in `src/cypher/parser.rs` maps the corresponding AST nodes.
+- `UNION` or `UNION ALL`;
+- `CALL` procedures or `CALL { ... }` subqueries;
+- `LOAD CSV`, `START`, or schema commands;
+- more than two `WITH` clauses; or
+- arbitrary interleaving of `MATCH`, `UNWIND`, and `WITH` beyond the scopes
+  described in [Cypher Syntax Support](unimplemented-syntax-features.md).
+
+## Patterns
+
+The following pattern features are not translated by the public parser
+adapter:
+
+- variable-length relationships and quantified path patterns;
+- named path bindings;
+- `shortestPath()` and `allShortestPaths()`; and
+- pattern predicates and pattern comprehensions.
+
+Relationships are therefore matched as fixed, single-hop segments, although a
+pattern may contain multiple such segments.
+
+## Expressions And Projection
+
+The current adapter does not expose most functions or aggregate expressions.
+In particular, `count()`, `collect()`, numeric/string/list functions, `CASE`,
+list comprehensions, map projections, dynamic property access, property
+wildcards, and `RETURN *` are outside the public surface. `elementId()` is the
+only function translated by the current adapter.
+
+The executor and planner contain implementations for some items in this list.
+They remain unsupported until the parser adapter can construct the
+corresponding IR and public query tests cover the complete path.
+
+## Writes
+
+The following write forms are unsupported:
+
+- `FOREACH`;
+- multiple write clauses in one query;
+- multiple patterns in one `CREATE` clause;
+- a standalone relationship `CREATE` or relationship `MERGE` without a
+  preceding `MATCH` that binds its endpoints;
+- write prefixes containing clauses other than `MATCH` and its `WHERE`; and
+- clauses after a write other than the restricted `RETURN` supported by
+  `CREATE`, `MERGE`, `SET`, and `REMOVE`.
+
+Even supported write syntax may be rejected by the offline Neo4j writer when
+the database format or record layout is outside its compatibility boundary.
+Those storage restrictions are documented separately in
+[Neo4j Storage](neo4j-storage.md).

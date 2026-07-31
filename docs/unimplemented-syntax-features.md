@@ -1,27 +1,62 @@
 # Cypher Syntax Support
 
-Cypher syntax is parsed by `cypher-rs`; littlegraph no longer owns a Pest
-grammar. `Cargo.toml` pins the dependency to an exact Git revision so grammar
-changes cannot silently alter the query API.
+littlegraph parses Cypher with `cypher-rs` 1.0.0 and translates the resulting
+AST into its own execution IR. A construct is part of the public query surface
+only when both steps support it. The internal IR contains additional operators
+that are not currently reachable through `Graph::query`.
 
-## Supported Surface
+## Read Queries
 
-- `MATCH` and `OPTIONAL MATCH`, including multiple clauses and comma-separated
-  patterns.
-- Node labels, relationship types and directions, and inline property maps.
-- `WHERE` comparisons, boolean operators, null checks, `IN`, `STARTS WITH`,
-  `ENDS WITH`, and `CONTAINS`.
-- Up to two `WITH` pipeline breaks, plus `RETURN`, aliases, `DISTINCT`,
-  `ORDER BY`, `SKIP`, and `LIMIT`.
-- Literals, parameters, lists, maps, property access, and basic arithmetic.
+The public parser adapter supports:
 
-## Current Gaps
+- `MATCH` and `OPTIONAL MATCH`, including repeated clauses and
+  comma-separated patterns;
+- fixed-length node and relationship patterns, labels, relationship types,
+  directions, and inline property maps;
+- `WHERE` with comparisons, `AND`, `OR`, `NOT`, null tests, `IN`,
+  `STARTS WITH`, `ENDS WITH`, and `CONTAINS`;
+- up to two `WITH` clauses, including a following `WHERE`, `ORDER BY`, `SKIP`,
+  or `LIMIT`;
+- `UNWIND` before a match or within a supported `WITH` scope;
+- `RETURN`, aliases, `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`; and
+- scalar literals, parameters, lists, maps, variable/property references,
+  arithmetic, and `elementId(node_or_relationship)`.
 
-The authoritative gap list is in `docs/opencypher-unsupported.md`. Syntax not
-represented by the pinned `cypher-rs` AST is returned as `Error::Parse`.
-Syntax parsed by `cypher-rs` but not translatable to littlegraph's execution IR
-is returned as `Error::UnsupportedQueryFeature`.
+`SKIP` and `LIMIT` accept integer literals, parameters, and supported scalar
+expressions. Invalid or negative values are rejected during validation or
+execution.
 
-The internal AST is an execution IR rather than a parser-owned public AST. It
-is intentionally broader than the current parser adapter so existing storage
-and execution work can be reused as `cypher-rs` adds syntax.
+## Write Queries
+
+Writes require `Graph::open_neo4j_writable`. The parser accepts these
+restricted statement shapes:
+
+- one standalone node pattern in `CREATE`;
+- one relationship pattern in `CREATE` after one or more `MATCH` clauses;
+- standalone node `MERGE`, or relationship `MERGE` after `MATCH`, with
+  `ON CREATE SET` and `ON MATCH SET`;
+- `MATCH ... SET` for properties, property-map merge/replacement, and labels;
+- `MATCH ... REMOVE` for properties and labels; and
+- `MATCH ... DELETE` and `MATCH ... DETACH DELETE` for bound variables.
+
+`CREATE`, `MERGE`, `SET`, and `REMOVE` may be followed directly by `RETURN`.
+`DELETE` does not support a trailing clause. A query may contain only one
+write clause, and write prefixes currently consist only of `MATCH` and its
+immediately following `WHERE`.
+
+The Cypher surface and the Neo4j writer have separate restrictions. A write
+that parses successfully can still return `Error::UnsupportedWriteQuery` when
+the store layout cannot be updated safely. See
+[Neo4j Storage](neo4j-storage.md) for those constraints.
+
+## Error Boundaries
+
+- Syntax rejected by `cypher-rs` returns `Error::Parse`.
+- Parsed syntax that the adapter cannot translate returns
+  `Error::UnsupportedQueryFeature` or `Error::UnsupportedWriteQuery`.
+- Invalid variable scope, types, or clause combinations return
+  `Error::Validation`.
+- A read-only graph rejects every write before modifying storage.
+
+For a concise list of major gaps, see
+[Unsupported openCypher Scenarios](opencypher-unsupported.md).
