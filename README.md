@@ -35,7 +35,7 @@ Load the included user-friends example:
 
 ```bash
 cargo run -p littlegraph -- load \
-  examples/user-friends/friends \
+  tmp/friends \
   examples/user-friends/graph.cyp
 ```
 
@@ -44,7 +44,7 @@ When the target directory is missing or empty, the command initializes an
 store:
 
 ```bash
-cargo run -p littlegraph -- repl examples/user-friends/friends
+cargo run -p littlegraph -- repl tmp/friends
 ```
 
 Enter a query in the REPL and terminate it with a semicolon:
