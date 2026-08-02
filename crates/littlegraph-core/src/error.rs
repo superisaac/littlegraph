@@ -11,6 +11,7 @@ pub enum TransactionErrorKind {
     TimedOut,
     Cancelled,
     ResourceLimit,
+    Conflict,
     StoragePoisoned,
 }
 
@@ -24,6 +25,9 @@ impl std::fmt::Display for TransactionErrorKind {
             Self::TimedOut => "the transaction deadline was exceeded",
             Self::Cancelled => "the transaction was cancelled",
             Self::ResourceLimit => "the transaction workspace resource limit was exceeded",
+            Self::Conflict => {
+                "the transaction conflicted with a concurrently committed transaction"
+            }
             Self::StoragePoisoned => "the writable storage requires recovery before reuse",
         })
     }

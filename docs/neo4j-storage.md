@@ -23,10 +23,10 @@ println!("{} rows", result.rows.len());
 # }
 ```
 
-Use `Graph::open_neo4j_writable` for offline writes. A writable graph holds an
-exclusive Neo4j `database_lock` for its lifetime. Read-only graphs hold shared
-locks, so multiple littlegraph readers may coexist, but a reader and writer
-cannot.
+Use `Graph::open_neo4j_writable` for offline writes. Writable graphs for the
+same database in one process share an MVCC coordinator and one exclusive Neo4j
+`database_lock`. Read-only graphs hold shared locks, so multiple littlegraph
+readers may coexist, but read-only and writable openers cannot overlap.
 
 Never open the same database in Neo4j and littlegraph at the same time.
 
@@ -149,6 +149,23 @@ to a savepoint created before the error restores that state and permits further
 queries; otherwise only rollback succeeds. Dropping an uncommitted transaction
 rolls it back.
 
+Multiple writable `Graph` values in one process may run transactions
+concurrently. Each transaction reads the committed snapshot captured when it
+begins. Commits are serialized through the existing durable journal and use
+database-version first-committer-wins validation. If another writer commits
+after a write transaction's snapshot was captured, `commit` returns
+`TransactionErrorKind::Conflict`; retry the complete transaction on a fresh
+snapshot. Read-only transactions never conflict and retain their original
+snapshot until completion. The database-wide validation is deliberately more
+conservative than record-level conflict detection and prevents lost updates,
+write skew, record-ID collisions, and counts merge races.
+
+For deterministic application logic, `Graph::run_transaction(max_retries,
+closure)` replays the complete closure after a conflict. Use
+`run_transaction_with_options` when each attempt also needs transaction
+timeouts, cancellation, or workspace limits. The closure must be free of
+external side effects because it may execute more than once.
+
 `transaction_with_options` supports:
 
 - relative timeouts and absolute deadlines;
@@ -187,7 +204,7 @@ patches; tighter per-transaction limits can be configured.
 The current compatibility boundary excludes:
 
 - Neo4j transaction-log replay and generation;
-- concurrent writers or sharing with a running Neo4j process;
+- writable coordination across processes or sharing with a running Neo4j process;
 - schema index, constraint, and full-text index maintenance;
 - Enterprise record formats;
 - temporal, duration, and point property values;

@@ -2313,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn database_lock_allows_readers_or_one_writer_but_not_both() {
+    fn database_lock_allows_readers_or_in_process_mvcc_writers_but_not_both() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
@@ -2330,6 +2330,7 @@ mod tests {
         drop(second_reader);
 
         let writer = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let second_writer = crate::Graph::open_neo4j_writable(&database).unwrap();
         assert!(matches!(
             Neo4jStorage::open(&database),
             Err(crate::Error::Neo4jStore(
@@ -2337,7 +2338,195 @@ mod tests {
             ))
         ));
         drop(writer);
+        drop(second_writer);
         Neo4jStorage::open(&database).unwrap();
+    }
+
+    #[test]
+    fn mvcc_transactions_keep_snapshots_detect_write_conflicts_and_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+
+        let mut first = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut second = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut first_tx = first.transaction().unwrap();
+        let mut second_tx = second.transaction().unwrap();
+        first_tx
+            .query("CREATE (:FirstCommit)", BTreeMap::new())
+            .unwrap();
+        second_tx
+            .query("CREATE (:ConflictingCommit)", BTreeMap::new())
+            .unwrap();
+
+        first_tx.commit().unwrap();
+        assert!(second_tx
+            .query("MATCH (n:FirstCommit) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(matches!(
+            second_tx.commit(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::Conflict
+            ))
+        ));
+
+        let mut retry = second.transaction().unwrap();
+        assert_eq!(
+            retry
+                .query("MATCH (n:FirstCommit) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        retry
+            .query("CREATE (:SecondCommit)", BTreeMap::new())
+            .unwrap();
+        retry.commit().unwrap();
+
+        let result = first.query("MATCH (n) RETURN n", BTreeMap::new()).unwrap();
+        assert_eq!(result.rows.len(), 2);
+    }
+
+    #[test]
+    fn run_transaction_replays_the_closure_after_a_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+
+        let mut blocker_graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut retry_graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut blocker = Some(blocker_graph.transaction().unwrap());
+        blocker
+            .as_mut()
+            .unwrap()
+            .query("CREATE (:Blocker)", BTreeMap::new())
+            .unwrap();
+
+        let mut attempts = 0;
+        retry_graph
+            .run_transaction(1, |transaction| {
+                attempts += 1;
+                transaction
+                    .query("CREATE (:Retried)", BTreeMap::new())
+                    .unwrap();
+                if attempts == 1 {
+                    blocker.take().unwrap().commit()?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        let result = retry_graph
+            .query("MATCH (n:Retried) RETURN n", BTreeMap::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+    }
+
+    #[test]
+    fn mvcc_read_transaction_remains_stable_while_another_session_commits() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+
+        let mut reader = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut writer = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut read_tx = reader.transaction().unwrap();
+        assert!(read_tx
+            .query("MATCH (n:Later) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+
+        writer.query("CREATE (:Later)", BTreeMap::new()).unwrap();
+        assert!(read_tx
+            .query("MATCH (n:Later) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        read_tx.commit().unwrap();
+
+        assert_eq!(
+            reader
+                .query("MATCH (n:Later) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn mvcc_coordinates_transactions_running_on_different_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (committed_sender, committed_receiver) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let first_database = database.clone();
+            let first_barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let mut graph = crate::Graph::open_neo4j_writable(first_database).unwrap();
+                let mut transaction = graph.transaction().unwrap();
+                transaction
+                    .query("CREATE (:ThreadWinner)", BTreeMap::new())
+                    .unwrap();
+                first_barrier.wait();
+                transaction.commit().unwrap();
+                committed_sender.send(()).unwrap();
+            });
+
+            let second_database = database.clone();
+            let second_barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let mut graph = crate::Graph::open_neo4j_writable(second_database).unwrap();
+                let mut transaction = graph.transaction().unwrap();
+                transaction
+                    .query("CREATE (:ThreadConflict)", BTreeMap::new())
+                    .unwrap();
+                second_barrier.wait();
+                committed_receiver.recv().unwrap();
+                assert!(matches!(
+                    transaction.commit(),
+                    Err(crate::Error::Transaction(
+                        crate::TransactionErrorKind::Conflict
+                    ))
+                ));
+            });
+        });
+
+        let mut graph = crate::Graph::open_neo4j_writable(&database).unwrap();
+        assert_eq!(
+            graph
+                .query("MATCH (n:ThreadWinner) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert!(graph
+            .query("MATCH (n:ThreadConflict) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        drop(graph);
+
+        let mut reopened = crate::Graph::open_neo4j_writable(&database).unwrap();
+        reopened
+            .query("CREATE (:AfterCoordinatorDrop)", BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            reopened
+                .query("MATCH (n:AfterCoordinatorDrop) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -271,8 +271,10 @@ impl Graph {
 
     /// Open a Neo4j record-store database for offline writes.
     ///
-    /// This acquires Neo4j's database lock for the lifetime of the graph and
-    /// rejects stores whose schema cannot be maintained by the offline writer.
+    /// Writable graphs in this process share an MVCC coordinator and Neo4j's
+    /// database lock. Transactions read a stable snapshot; concurrent writers
+    /// use first-committer-wins conflict detection. Other processes and
+    /// read-only openers remain excluded while a writable graph is alive.
     pub fn open_neo4j_writable(database_directory: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             backend: Neo4jBackend::Writable(Box::new(Neo4jWritableStorage::open(
@@ -286,6 +288,7 @@ impl Graph {
         let statement = parse_statement(query)?;
         let is_write = is_write_statement(&statement);
         if !is_write {
+            self.backend.refresh_read_view()?;
             return self.execute_statement(statement, &params);
         }
 
@@ -355,6 +358,54 @@ impl Graph {
             max_records: options.max_records,
             not_send: PhantomData,
         })
+    }
+
+    /// Execute a transaction closure, retrying a stale snapshot conflict.
+    ///
+    /// `max_retries` counts retries after the initial attempt. The closure is
+    /// re-run from the beginning on each retry, so it should be deterministic
+    /// and must not perform external side effects. Parse, execution, timeout,
+    /// resource, and storage errors are returned without retrying.
+    pub fn run_transaction<F>(&mut self, max_retries: usize, operation: F) -> Result<()>
+    where
+        F: FnMut(&mut Transaction<'_>) -> Result<()>,
+    {
+        self.run_transaction_with_options(TransactionOptions::default(), max_retries, operation)
+    }
+
+    /// Execute a transaction closure with options, retrying snapshot conflicts.
+    ///
+    /// The options are applied afresh to every attempt. In particular, a
+    /// relative timeout starts again for each retry, while an absolute deadline
+    /// remains fixed.
+    pub fn run_transaction_with_options<F>(
+        &mut self,
+        options: TransactionOptions,
+        max_retries: usize,
+        mut operation: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut Transaction<'_>) -> Result<()>,
+    {
+        let mut retries = 0;
+        loop {
+            let mut transaction = self.transaction_with_options(options.clone())?;
+            let result = match operation(&mut transaction) {
+                Ok(()) => transaction.commit(),
+                Err(error) => {
+                    drop(transaction);
+                    Err(error)
+                }
+            };
+            match result {
+                Err(Error::Transaction(TransactionErrorKind::Conflict))
+                    if retries < max_retries =>
+                {
+                    retries += 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     fn execute_statement(&mut self, statement: Statement, params: &Params) -> Result<QueryResult> {
@@ -1416,6 +1467,47 @@ mod transaction_option_tests {
             Err(Error::Transaction(TransactionErrorKind::Cancelled))
         ));
         assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn retry_helper_does_not_retry_cancellation_or_execution_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let attempts = Cell::new(0);
+        let error = graph
+            .run_transaction_with_options(
+                TransactionOptions {
+                    cancellation_token: Some(token),
+                    ..TransactionOptions::default()
+                },
+                3,
+                |transaction| {
+                    attempts.set(attempts.get() + 1);
+                    transaction.query("MATCH (n) RETURN n", Params::new())?;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Transaction(TransactionErrorKind::Cancelled)
+        ));
+        assert_eq!(attempts.get(), 1);
+
+        let attempts = Cell::new(0);
+        let error = graph
+            .run_transaction(3, |transaction| {
+                attempts.set(attempts.get() + 1);
+                transaction.query("THIS IS NOT CYPHER", Params::new())?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::Parse(_)));
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]

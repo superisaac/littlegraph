@@ -29,6 +29,11 @@
 > `aligned-1.1` 与 `standard-1.1` 真实 Neo4j fixture 的全部 ignored interop
 > tests、Neo4j reopen query、dense relationship group，以及启用 property-owner 检查的 full
 > consistency checker 验收均已通过。
+>
+> Update (2026-07-31): in-process MVCC is implemented. Writable `Graph`
+> sessions share one coordinator per canonical database path, retain stable
+> transaction snapshots, and use database-version first-committer-wins
+> validation before entering the durable journal path.
 
 ## 1. 当前缺口
 
@@ -73,7 +78,10 @@ writable-storage 限制仍不属于事务生命周期问题。
   遍历释放 resident value 与 spill index；journal 发布并完成目录 sync 后，ChangeSet 重绑定到
   durable journal offset，apply/verify 每次只读取一个 record/page image；
 - 不生成 Neo4j 原生 transaction log，不支持 replication、CDC、online backup；
-- 独占数据库锁覆盖整个 writable graph 生命周期，不支持多 reader/MVCC/多 writer。
+- In-process writable graphs now share an MVCC coordinator. Transactions use
+  stable snapshots and database-version first-committer-wins validation;
+  cross-process writable coordination and record-level conflict merging remain
+  unsupported.
 
 ## 2. 范围与优先级
 
@@ -89,7 +97,9 @@ writable-storage 限制仍不属于事务生命周期问题。
    上限、savepoint 和崩溃遗留清理，并提供独立进程的 RSS/spill-size benchmark harness。200 个
    4 KiB dynamic-chain 更新的 aligned fixture 数据表明 256 KiB threshold 以约 27.9% 总耗时换取
    约 7.8% RSS delta 降幅，因此不默认启用；生产 workload 仍需单独测量。
-6. **研究项：Neo4j 原生日志与并发。** 必须先通过独立设计评审，不能直接扩展当前 journal。
+6. **Research: native Neo4j logs and cross-process concurrency.** In-process
+   MVCC is complete; native logs, online Neo4j sharing, and finer-grained
+   conflict validation still require separate design reviews.
 
 真正的嵌套事务不实现。需要组合调用时，用 savepoint 表达内层回滚边界。transaction 仍不跨
 `Graph`、线程或进程传递。
@@ -331,11 +341,19 @@ transaction ID/checksum、checkpoint、metadata store 和 recovery protocol 做�
 Neo4j recovery、query、full consistency checker 和 transaction-log tooling 一致接受后，才决定
 是替换 littlegraph journal 还是做双写；不能在现有 journal 上简单追加“兼容日志”。
 
-### 8.2 多 reader/MVCC/多 writer
+### 8.2 MVCC and concurrent writers
 
-这会改变当前“writable graph 生命周期内独占 database lock”的基本假设。立项前必须先确定 page
-cache、snapshot version、read set/write set、冲突检测、ID generator 并发、counts 合并、schema
-锁和进程崩溃恢复协议。未完成这些设计前，不放宽锁，也不承诺与运行中的 Neo4j 共享数据库。
+In-process MVCC is implemented with one coordinator per canonical database
+path. Writable sessions share the OS database lock, retain cloned committed
+snapshots, serialize durable commits, and reject a stale write transaction with
+`TransactionErrorKind::Conflict`. Database-wide validation is intentionally
+conservative because record allocation, ID generators, counts, and dense
+relationship updates share physical pages.
+
+Cross-process writable coordination, record/page-level conflict merging, and
+sharing with a running Neo4j process remain out of scope. Those require a
+durable version source plus read/write-set validation that covers ID reuse,
+counts trees, schema locks, and crash recovery.
 
 ## 9. 统一验证与完成定义
 
@@ -358,8 +376,10 @@ git diff --check
 - stdin script 可以声明并可靠执行显式事务边界；
 - savepoint 能从失败语句恢复，且默认 rollback-only 兼容性不变；
 - timeout、取消、workspace 预算均在 durable commit point 前产生确定 rollback；
-- 文档准确区分已支持能力、可选 spill 和仍需研究的原生日志/并发能力；
+- documentation distinguishes supported in-process MVCC and optional spill
+  from native logs and cross-process concurrency that still require research;
 - Rust tests、故障恢复测试、Neo4j query 与 consistency checker 全部通过。
 
-spill、Neo4j 原生 transaction log 和并发不作为近期完成条件；它们分别受 workload 数据和独立设计
-评审门槛约束。
+Native Neo4j transaction logs, cross-process concurrency, and fine-grained
+conflict merging are not near-term completion requirements. They remain gated
+on workload evidence and independent design review.

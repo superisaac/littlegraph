@@ -119,9 +119,15 @@ fn add_people(mut graph: Graph) -> littlegraph_core::Result<()> {
     let mut tx = graph.transaction()?;
     tx.query("CREATE (:Person {name: 'Alice'})", Params::new())?;
     tx.query("CREATE (:Person {name: 'Bob'})", Params::new())?;
-    tx.commit()
+tx.commit()
 }
 ```
+
+`Graph::run_transaction(max_retries, closure)` and
+`Graph::run_transaction_with_options(options, max_retries, closure)` can replay
+a deterministic transaction closure automatically when its snapshot conflicts
+with another writer. The closure must not perform external side effects because
+it may run more than once.
 
 Dropping an uncommitted `Transaction` rolls it back. Transactions also provide
 `savepoint`, `rollback_to`, and `release_savepoint`. `TransactionOptions` adds
@@ -135,10 +141,12 @@ littlegraph supports only the Neo4j Record Storage Engine formats:
 - `aligned-1.1`
 
 Read-only mode requires a normally closed database and never performs
-recovery. Writable mode is offline-only, holds the Neo4j database lock for the
-lifetime of the `Graph`, and requires a valid shutdown checkpoint with no
-active schema indexes or constraints. The writer also has restrictions around
-property encoding, dynamic record reclamation, and some graph updates.
+recovery. Writable mode is offline-only. Writable graphs in one process share
+an MVCC coordinator and the Neo4j database lock; transactions use stable
+snapshots and first-committer-wins conflict detection. The store must have a
+valid shutdown checkpoint with no active schema indexes or constraints. The
+writer also has restrictions around property encoding, dynamic record
+reclamation, and some graph updates.
 
 See [docs/neo4j-storage.md](docs/neo4j-storage.md) for the complete storage
 rules and limitations.

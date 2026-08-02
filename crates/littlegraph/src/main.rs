@@ -58,13 +58,13 @@ fn run() -> Result<ExitCode> {
             database_path
         }
     };
-    if Neo4jStorage::initialize_if_empty(&database_path)? {
+    if Neo4jStorage::initialize_if_empty(database_path)? {
         eprintln!(
             "initialized empty Neo4j store at {}",
             database_path.display()
         );
     }
-    let mut graph = Graph::open_neo4j_writable(&database_path)?;
+    let mut graph = Graph::open_neo4j_writable(database_path)?;
     match command {
         CliCommand::Repl { .. } => console::run_repl(&mut graph)?,
         CliCommand::Load { cypher_path, .. } => {

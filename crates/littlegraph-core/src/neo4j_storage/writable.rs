@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::error::{Error, Result};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
@@ -80,6 +81,7 @@ fn post_commit_refresh_checkpoint() -> Result<()> {
 #[derive(Clone, Debug)]
 struct TransactionWorkspace {
     state: TransactionState,
+    snapshot_version: u64,
     max_workspace_bytes: Option<usize>,
     max_records: Option<usize>,
     spill_threshold_bytes: Option<usize>,
@@ -146,7 +148,8 @@ pub(crate) struct Neo4jWritableSavepoint {
 #[derive(Debug)]
 pub(crate) struct Neo4jWritableStorage {
     storage: Neo4jStorage,
-    _lock: DatabaseLock,
+    coordinator: Arc<MvccCoordinator>,
+    snapshot_version: u64,
     transaction: Option<TransactionWorkspace>,
     poisoned: bool,
     next_spill_threshold_bytes: Option<usize>,
@@ -179,6 +182,53 @@ pub(crate) struct Neo4jWritableStorage {
     relationship_record_capacity: u64,
     relationship_group_id_header: super::id_generator::IdGeneratorHeader,
     relationship_group_record_capacity: u64,
+}
+
+#[derive(Debug)]
+struct MvccCoordinator {
+    _lock: DatabaseLock,
+    state: Mutex<MvccState>,
+}
+
+#[derive(Debug, Default)]
+struct MvccState {
+    version: u64,
+    poisoned: bool,
+}
+
+static MVCC_COORDINATORS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<MvccCoordinator>>>> =
+    OnceLock::new();
+
+fn lock_error(context: &str) -> Error {
+    Error::Validation(format!("{context} lock is poisoned"))
+}
+
+fn mvcc_coordinator(database_directory: &Path) -> Result<Arc<MvccCoordinator>> {
+    let key = std::fs::canonicalize(database_directory).map_err(|source| {
+        crate::Neo4jStoreError::Read {
+            path: database_directory.to_path_buf(),
+            source,
+        }
+    })?;
+    let registry = MVCC_COORDINATORS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut registry = registry
+        .lock()
+        .map_err(|_| lock_error("MVCC coordinator registry"))?;
+    registry.retain(|_, coordinator| coordinator.strong_count() != 0);
+    if let Some(coordinator) = registry.get(&key).and_then(Weak::upgrade) {
+        return Ok(coordinator);
+    }
+
+    let database_lock = DatabaseLock::acquire(database_directory)?;
+    super::workspace_spill::cleanup_stale(database_directory)?;
+    transaction::recover(database_directory)?;
+    super::checkpoint::validate_clean_shutdown(database_directory)?;
+    let coordinator = Arc::new(MvccCoordinator {
+        _lock: database_lock,
+        state: Mutex::new(MvccState::default()),
+    });
+    registry.insert(key, Arc::downgrade(&coordinator));
+    Ok(coordinator)
 }
 
 fn stage_id_lifecycle_changes(
@@ -218,6 +268,38 @@ fn stage_id_lifecycle_changes(
 }
 
 impl Neo4jWritableStorage {
+    pub(crate) fn refresh_read_view(&mut self) -> Result<()> {
+        if self.transaction.is_some() {
+            return Ok(());
+        }
+        if self.poisoned {
+            return Err(Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned,
+            ));
+        }
+        let coordinator = Arc::clone(&self.coordinator);
+        let mut state = coordinator
+            .state
+            .lock()
+            .map_err(|_| lock_error("MVCC coordinator"))?;
+        if state.poisoned {
+            self.poisoned = true;
+            return Err(Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned,
+            ));
+        }
+        if self.snapshot_version != state.version {
+            let database_directory = self.storage.database_directory().to_path_buf();
+            if let Err(error) = self.reload_after_failed_commit(&database_directory) {
+                self.poisoned = true;
+                state.poisoned = true;
+                return Err(error);
+            }
+            self.snapshot_version = state.version;
+        }
+        Ok(())
+    }
+
     pub(crate) fn configure_workspace_spill(
         &mut self,
         threshold_bytes: Option<usize>,
@@ -330,10 +412,17 @@ impl Neo4jWritableStorage {
 
     pub(crate) fn open(database_directory: impl AsRef<Path>) -> Result<Self> {
         let database_directory = database_directory.as_ref();
-        let database_lock = DatabaseLock::acquire(database_directory)?;
-        super::workspace_spill::cleanup_stale(database_directory)?;
-        transaction::recover(database_directory)?;
-        super::checkpoint::validate_clean_shutdown(database_directory)?;
+        let coordinator = mvcc_coordinator(database_directory)?;
+        let coordinator_state = coordinator
+            .state
+            .lock()
+            .map_err(|_| lock_error("MVCC coordinator"))?;
+        if coordinator_state.poisoned {
+            return Err(Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned,
+            ));
+        }
+        let snapshot_version = coordinator_state.version;
         let storage = Neo4jStorage::open_unlocked(database_directory)?;
         super::schema::validate_writable(database_directory, storage.format())?;
         let property_path = database_directory.join(PROPERTY_STORE);
@@ -502,9 +591,11 @@ impl Neo4jWritableStorage {
         super::counts::validate_relationship_group_degrees(
             &database_directory.join(RELATIONSHIP_GROUP_DEGREE_STORE),
         )?;
+        drop(coordinator_state);
         Ok(Self {
             storage,
-            _lock: database_lock,
+            coordinator,
+            snapshot_version,
             transaction: None,
             poisoned: false,
             next_spill_threshold_bytes: None,
@@ -2464,6 +2555,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 crate::TransactionErrorKind::AlreadyActive,
             ));
         }
+        self.refresh_read_view()?;
         let spill_threshold_bytes = self.next_spill_threshold_bytes.take();
         let max_spill_bytes = self.next_max_spill_bytes.take();
         let max_journal_bytes = self.next_max_journal_bytes.take();
@@ -2479,6 +2571,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
             .transpose()?;
         self.transaction = Some(TransactionWorkspace {
             state: TransactionState::Active,
+            snapshot_version: self.snapshot_version,
             max_workspace_bytes: None,
             max_records: None,
             spill_threshold_bytes,
@@ -2546,6 +2639,22 @@ impl TransactionalStorage for Neo4jWritableStorage {
             .ok_or(Error::Transaction(crate::TransactionErrorKind::NotActive))?;
         if !transaction.has_changes() {
             return Ok(());
+        }
+        let coordinator = Arc::clone(&self.coordinator);
+        let mut coordinator_state = coordinator
+            .state
+            .lock()
+            .map_err(|_| lock_error("MVCC coordinator"))?;
+        if coordinator_state.poisoned {
+            self.storage = transaction.base_snapshot;
+            self.poisoned = true;
+            return Err(Error::Transaction(
+                crate::TransactionErrorKind::StoragePoisoned,
+            ));
+        }
+        if transaction.snapshot_version != coordinator_state.version {
+            self.storage = transaction.base_snapshot;
+            return Err(Error::Transaction(crate::TransactionErrorKind::Conflict));
         }
         let database_directory = self.storage.database_directory().to_path_buf();
         let mut committed_storage_poisoned = false;
@@ -3065,10 +3174,12 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 Error::Neo4jStore(crate::Neo4jStoreError::CommitRecovery { .. })
             ) {
                 self.poisoned = true;
+                coordinator_state.poisoned = true;
                 return Err(error);
             }
             if let Err(recovery_error) = self.reload_after_failed_commit(&database_directory) {
                 self.poisoned = true;
+                coordinator_state.poisoned = true;
                 return Err(crate::Neo4jStoreError::CommitRecovery {
                     path: database_directory,
                     commit_error: Box::new(error),
@@ -3078,8 +3189,16 @@ impl TransactionalStorage for Neo4jWritableStorage {
             }
             return Err(error);
         }
+        let Some(committed_version) = coordinator_state.version.checked_add(1) else {
+            self.poisoned = true;
+            coordinator_state.poisoned = true;
+            return Ok(());
+        };
+        coordinator_state.version = committed_version;
+        self.snapshot_version = coordinator_state.version;
         if committed_storage_poisoned {
             self.poisoned = true;
+            coordinator_state.poisoned = true;
             return Ok(());
         }
         let refresh_result: Result<()> = (|| {
@@ -3205,6 +3324,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
         })();
         if refresh_result.is_err() {
             self.poisoned = true;
+            coordinator_state.poisoned = true;
         }
         Ok(())
     }

@@ -60,6 +60,13 @@ impl Neo4jBackend {
         matches!(self, Self::Writable(_))
     }
 
+    pub(crate) fn refresh_read_view(&mut self) -> Result<()> {
+        if let Self::Writable(storage) = self {
+            storage.refresh_read_view()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn begin_transaction(
         &mut self,
         max_workspace_bytes: Option<usize>,
