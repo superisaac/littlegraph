@@ -39,6 +39,15 @@ mvn compile exec:java \
   -Dexec.args="/tmp/littlegraph-transaction-output"
 ```
 
+To reopen the output from the dense MVCC deletion test through Neo4j, preserve
+the test database with `NEO4J_INTEROP_OUTPUT` and run:
+
+```bash
+mvn compile exec:java \
+  -Dexec.mainClass=VerifyMvccDense \
+  -Dexec.args="/tmp/littlegraph-mvcc-output"
+```
+
 The generator drops Neo4j's default token lookup indexes because writable
 littlegraph access deliberately rejects every active schema rule.
 

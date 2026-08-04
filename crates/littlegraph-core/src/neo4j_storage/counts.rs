@@ -309,7 +309,7 @@ pub(super) fn prepare_counts_changes(
         let next_count = count
             .checked_add(delta)
             .filter(|count| *count >= 0)
-            .ok_or_else(|| invalid(path, root_offset, "node count overflow or underflow"))?
+            .ok_or_else(|| invalid(path, root_offset, "count overflow or underflow"))?
             as u64;
         if let Some(position) = position {
             entries[position].1 = next_count;
@@ -835,6 +835,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("direction"));
+    }
+
+    #[test]
+    fn rejects_decrementing_a_missing_relationship_group_degree() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("neostore.relationshipgroupstore.degrees.db");
+        fs::write(&path, counts_file(&[(-1, 2)])).unwrap();
+        let error = prepare_relationship_group_degree_changes(
+            &path,
+            &[(
+                RelationshipGroupDegreeKey {
+                    group_id: 7,
+                    direction: 0,
+                },
+                -1,
+            )],
+        )
+        .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("cannot insert a counts key with a negative value"));
     }
 
     #[test]

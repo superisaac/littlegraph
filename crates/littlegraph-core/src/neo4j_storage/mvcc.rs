@@ -61,6 +61,18 @@ impl WriteSet {
         self.shared.len()
     }
 
+    pub(super) fn requires_reused_id_validation(&self) -> bool {
+        self.shared.iter().any(|dependency| match dependency {
+            SharedDependency::IdReuse => true,
+            SharedDependency::DynamicChains
+            | SharedDependency::IdAllocation
+            | SharedDependency::IdReclamation
+            | SharedDependency::Counts
+            | SharedDependency::RelationshipGroupDegrees
+            | SharedDependency::Tokens => false,
+        })
+    }
+
     pub(super) fn fixed_heap_bytes(&self) -> Option<usize> {
         self.fixed_records
             .values()
@@ -204,8 +216,28 @@ mod tests {
 
         write_set.insert_shared(SharedDependency::IdReuse);
         assert!(write_set.rebase_dependencies().is_some());
+        assert!(write_set.requires_reused_id_validation());
 
         write_set.insert_shared(SharedDependency::Tokens);
         assert!(write_set.rebase_dependencies().is_some());
+    }
+
+    #[test]
+    fn only_id_reuse_requires_free_list_reselection() {
+        let mut write_set = WriteSet::default();
+        for dependency in [
+            SharedDependency::DynamicChains,
+            SharedDependency::IdAllocation,
+            SharedDependency::IdReclamation,
+            SharedDependency::Counts,
+            SharedDependency::RelationshipGroupDegrees,
+            SharedDependency::Tokens,
+        ] {
+            write_set.insert_shared(dependency);
+        }
+        assert!(!write_set.requires_reused_id_validation());
+
+        write_set.insert_shared(SharedDependency::IdReuse);
+        assert!(write_set.requires_reused_id_validation());
     }
 }

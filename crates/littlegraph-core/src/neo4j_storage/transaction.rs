@@ -57,6 +57,11 @@ pub(super) fn fail_next_commit_after_patch(patch_index: usize) {
     COMMIT_FAILURE.with(|failure| failure.set(Some(CommitCheckpoint::AfterPatch(patch_index))));
 }
 
+#[cfg(test)]
+pub(super) fn fail_next_commit_after_store_sync(store_index: usize) {
+    COMMIT_FAILURE.with(|failure| failure.set(Some(CommitCheckpoint::AfterStoreSync(store_index))));
+}
+
 #[derive(Debug)]
 pub(super) enum DurableCommitOutcome {
     Committed,

@@ -2392,6 +2392,45 @@ mod tests {
     }
 
     #[test]
+    fn mvcc_coordinates_alias_paths_to_the_same_database() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+
+        let mut direct = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let mut aliased = crate::Graph::open_neo4j_writable(database.join(".")).unwrap();
+        let mut direct_tx = direct.transaction().unwrap();
+        let mut aliased_tx = aliased.transaction().unwrap();
+        direct_tx
+            .query("CREATE (:DirectPath)", BTreeMap::new())
+            .unwrap();
+        aliased_tx
+            .query("CREATE (:AliasPath)", BTreeMap::new())
+            .unwrap();
+
+        direct_tx.commit().unwrap();
+        assert!(matches!(
+            aliased_tx.commit(),
+            Err(crate::Error::Transaction(
+                crate::TransactionErrorKind::Conflict
+            ))
+        ));
+        assert!(aliased
+            .query("MATCH (n:AliasPath) RETURN n", BTreeMap::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(
+            aliased
+                .query("MATCH (n:DirectPath) RETURN n", BTreeMap::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn run_transaction_replays_the_closure_after_a_conflict() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
