@@ -459,7 +459,8 @@ pub(super) fn prepare_reuse_and_free_ids(
     if header.ids_per_entry != EXPECTED_IDS_PER_ENTRY {
         return Err(invalid(path, 0, "unsupported ID range size"));
     }
-    if high_id_limit < header.high_id || freed_ids.iter().any(|id| *id >= high_id_limit) {
+    let high_id_limit = high_id_limit.max(header.high_id);
+    if freed_ids.iter().any(|id| *id >= high_id_limit) {
         return Err(invalid(
             path,
             0,

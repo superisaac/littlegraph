@@ -273,8 +273,12 @@ impl Graph {
     ///
     /// Writable graphs in this process share an MVCC coordinator and Neo4j's
     /// database lock. Transactions read a stable snapshot; concurrent writers
-    /// use first-committer-wins conflict detection. Other processes and
-    /// read-only openers remain excluded while a writable graph is alive.
+    /// validate physical record images before rebasing disjoint record patches,
+    /// including in-place dynamic chains, and merge counts deltas against the
+    /// latest counts root. ID, token, degree, and dynamic-chain lifecycle
+    /// changes use conservative first-committer-wins conflict detection. Other
+    /// processes and read-only openers remain excluded while a writable graph
+    /// is alive.
     pub fn open_neo4j_writable(database_directory: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             backend: Neo4jBackend::Writable(Box::new(Neo4jWritableStorage::open(

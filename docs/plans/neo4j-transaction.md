@@ -32,8 +32,9 @@
 >
 > Update (2026-07-31): in-process MVCC is implemented. Writable `Graph`
 > sessions share one coordinator per canonical database path, retain stable
-> transaction snapshots, and use database-version first-committer-wins
-> validation before entering the durable journal path.
+> transaction snapshots, and validate immutable fixed-record before images
+> before rebasing disjoint stale writes. Shared storage dependencies retain
+> database-version first-committer-wins validation.
 
 ## 1. 当前缺口
 
@@ -79,9 +80,14 @@ writable-storage 限制仍不属于事务生命周期问题。
   durable journal offset，apply/verify 每次只读取一个 record/page image；
 - 不生成 Neo4j 原生 transaction log，不支持 replication、CDC、online backup；
 - In-process writable graphs now share an MVCC coordinator. Transactions use
-  stable snapshots and database-version first-committer-wins validation;
-  cross-process writable coordination and record-level conflict merging remain
-  unsupported.
+  stable snapshots and record before-image validation; fixed records and
+  in-place dynamic string/array chains can rebase, while counts, relationship
+  group degree deltas, and pure ID reclamation merge from their latest roots
+  after entity validation. High-water allocation and dynamic resize may rebase
+  through their physical record dependencies; ID reuse may rebase after exact
+  free-list selection validation, and token changes validate both token/name
+  records and reusable-token selection.
+  Cross-process writable coordination remains unsupported.
 
 ## 2. 范围与优先级
 
@@ -98,8 +104,9 @@ writable-storage 限制仍不属于事务生命周期问题。
    4 KiB dynamic-chain 更新的 aligned fixture 数据表明 256 KiB threshold 以约 27.9% 总耗时换取
    约 7.8% RSS delta 降幅，因此不默认启用；生产 workload 仍需单独测量。
 6. **Research: native Neo4j logs and cross-process concurrency.** In-process
-   MVCC is complete; native logs, online Neo4j sharing, and finer-grained
-   conflict validation still require separate design reviews.
+   Fixed-record MVCC is implemented; native logs, online Neo4j sharing, and
+   finer-grained shared-structure merging still require separate design
+   reviews.
 
 真正的嵌套事务不实现。需要组合调用时，用 savepoint 表达内层回滚边界。transaction 仍不跨
 `Graph`、线程或进程传递。
@@ -346,14 +353,19 @@ Neo4j recovery、query、full consistency checker 和 transaction-log tooling �
 In-process MVCC is implemented with one coordinator per canonical database
 path. Writable sessions share the OS database lock, retain cloned committed
 snapshots, serialize durable commits, and reject a stale write transaction with
-`TransactionErrorKind::Conflict`. Database-wide validation is intentionally
-conservative because record allocation, ID generators, counts, and dense
-relationship updates share physical pages.
+`TransactionErrorKind::Conflict` when a fixed-record before image changed or a
+reusable-ID selection no longer matches. Disjoint stale record patches,
+including in-place dynamic string and array chains, are validated under the
+commit lock, journaled against the current store, and followed by a complete
+session reload. High-water allocation, dynamic resize, pure ID reclamation,
+tokens, counts, and dense relationship degree deltas may rebase after their
+fixed records validate. ID and token reuse additionally validate that the latest
+free list selects the same IDs.
 
-Cross-process writable coordination, record/page-level conflict merging, and
+Cross-process writable coordination, shared-structure conflict merging, and
 sharing with a running Neo4j process remain out of scope. Those require a
-durable version source plus read/write-set validation that covers ID reuse,
-counts trees, schema locks, and crash recovery.
+durable version source plus validation that covers ID reuse, counts trees,
+schema locks, and crash recovery.
 
 ## 9. 统一验证与完成定义
 

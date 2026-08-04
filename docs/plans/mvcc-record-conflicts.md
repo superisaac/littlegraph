@@ -8,10 +8,33 @@ write set.
 ## Current Model
 
 Writable sessions share one coordinator per canonical database path. A
-transaction clones a committed graph view and records a snapshot version. A
-write transaction whose snapshot is older than the coordinator version returns
-`TransactionErrorKind::Conflict`. This database-wide first-committer-wins rule
-is conservative and safe for Neo4j record storage.
+transaction clones a committed graph view and records a snapshot version.
+Stale transactions containing independently validated record patches may commit
+when every current record still matches its immutable before image. The
+validated patches are journaled while holding the coordinator commit lock, and
+the rebased session reloads the complete committed graph view. In-place dynamic
+string and array chains are eligible when their record IDs do not change.
+
+The transaction workspace now records physical store-record keys, their
+immutable before images, and shared dependency classes for dynamic chains, ID
+generators, counts, degrees, and token allocation. These entries are preserved
+by savepoints and workspace spilling and are included in workspace resource
+accounting. Fixed-record entries now drive stale-transaction validation.
+
+Before images are captured lazily. The coordinator retains the first record
+change following each active snapshot version, so a transaction that first
+mutates a record after becoming stale can still recover that record's snapshot
+image. If no retained change exists for the key, the current disk image is also
+the snapshot image. History entries are pruned as soon as no active snapshot
+needs them. Counts deltas are applied to the latest validated counts root after
+entity record validation. Pure ID reclamation also merges against the latest
+validated ID-tree root. High-water allocation may rebase when every newly
+allocated physical record remains unchanged. ID reuse may rebase when the
+free-list selection remains identical under the commit lock. Token allocation
+may rebase after token and dynamic-name records validate; reusable token IDs
+additionally require an unchanged free-list selection. Relationship group degree
+deltas merge from the latest validated degree-tree root after all fixed
+relationship and group records validate.
 
 ## Target Model
 
@@ -26,8 +49,11 @@ dependency cannot be validated against the current store image.
 
 Node, relationship, property, token, and relationship-group overwrites can use
 `(store, record_id, before_image, after_image)` entries. The current file bytes
-must still match `before_image` at rebase time. If they match, the after image is
-safe to journal; if they differ, return `Conflict`.
+must still match `before_image` at rebase time. The coordinator also rejects a
+dependency when its record history contains a commit after the transaction
+snapshot. This prevents an ABA change from passing validation when its bytes
+later return to the original image. If both checks pass, the after image is safe
+to journal; otherwise, return `Conflict`.
 
 ### Dynamic chains
 
@@ -35,40 +61,69 @@ Dynamic string, array, and node-label chains require a set of every chain record
 and every link-bearing owner record. A chain resize is valid only when all
 before images and the owner reference still match. Allocation and reclamation
 must be treated as a single dependency, not as independent record writes.
+In-place string and array updates that retain the same record IDs now rebase
+after validating all staged chain records and the owner property record. Resizes
+using high-water allocation may also rebase when their owner, existing chain,
+and newly allocated records remain unchanged. Resizes using reusable IDs may
+rebase when the current free list selects exactly the same record IDs. Node-label
+counts merge from the latest counts root.
 
 ### ID generators
 
-High-water allocation, reuse, and free operations currently share root pages and
-headers. The first implementation must keep these operations database-level
-conflicts. Fine-grained merging requires an ID-generator transaction update
-protocol that validates range pages, `numUnusedIds`, generation bits, and
-high-ID monotonicity together.
+High-water allocation is mergeable because allocated records are fixed
+dependencies: transactions selecting the same high ID necessarily overlap and
+conflict before either can overwrite the header, while allocations in different
+stores or after unrelated commits remain disjoint. Pure record reclamation is
+also mergeable: after fixed-record validation, the commit reads the latest
+ID-tree root under the coordinator lock and applies its free-ID marks while
+validating `numUnusedIds`, generation bits, and the current high ID. Allocation
+and reclamation can merge in either commit order because their header patches
+do not overwrite the free-ID count or range root. ID reuse is mergeable only
+when free-list selection remains stable. The commit validates it by rerunning
+the same selection algorithm against the latest root and requiring an exact ID
+sequence; a changed selection returns `Conflict`.
 
 ### Counts and degree trees
 
 Counts updates may touch a shared root or leaf page. Leaf-level merging is only
-valid when the root, leaf ordering, and logical `last_id` are unchanged. Until
-that validation exists, any counts or degree delta makes the transaction
-database-conflicting.
+valid when the root, leaf ordering, and logical `last_id` are validated. Counts
+deltas now read and validate the latest root under the commit lock, then apply
+the transaction's logical increments after entity record validation. This now
+supports concurrent deletion of disjoint sparse relationships, including their
+shared count keys and ID reclamation. Degree deltas are recomputed from the
+latest degree-tree root under the same commit lock.
+Dense relationship operations may therefore rebase only when all relationship
+and group record dependencies are disjoint and any reusable-ID selections remain
+unchanged.
 
 ### Tokens and schema
 
 Token allocation changes both token records and dynamic name chains. Schema
 indexes and constraints are currently unsupported and remain outside this
-protocol.
+protocol. Token and name records are fixed dependencies, so transactions that
+select the same token ID conflict while changes in disjoint token stores may
+rebase. Reusable token IDs are reselected from the latest ID-tree root and must
+match the staged sequence exactly.
 
 ## Implementation Order
 
-1. Add immutable before-image entries to the transaction workspace without
-   changing commit behavior.
+1. Add physical dependency keys and immutable before-image entries to the
+   transaction workspace without changing commit behavior. Implemented.
 2. Capture and validate fixed node/relationship/property record dependencies.
-3. Keep dynamic chains, IDs, counts, degrees, and token allocation on the
-   conservative database-conflict path.
-4. Rebase validated fixed-record patches onto the current storage snapshot and
-   refresh the session after commit.
+   Implemented.
+3. Implement in-place and resized dynamic chains, high-water allocation,
+   validated ID reuse, pure ID reclamation, token changes, counts-delta merging,
+   and relationship-group degree-delta merging. Implemented.
+4. Rebase validated record patches onto the current storage snapshot and
+   refresh the session after commit. Implemented for fixed records and the
+   all shared structures after fixed-record and selection validation.
 5. Add crash-injection tests for rebased journals and conflict tests for every
-   dependency class.
-6. Only then evaluate leaf-level counts and ID-generator merging.
+   dependency class. Rebased-journal rollback, fixed-record overlap, record
+   allocation, token allocation, dynamic-chain lifecycle, and relationship-group
+   degree delta tests are implemented.
+6. Represent reusable-ID selection as a validated dependency before allowing
+   reuse to rebase. Implemented for record stores; token changes remain blocked
+   by their token dependency.
 
 The durable journal format remains unchanged. Any validation failure before
 journal publication must leave both the store and the transaction reusable for

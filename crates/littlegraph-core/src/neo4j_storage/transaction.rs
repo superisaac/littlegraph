@@ -52,6 +52,11 @@ thread_local! {
     static COMMIT_FAILURE: std::cell::Cell<Option<CommitCheckpoint>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(super) fn fail_next_commit_after_patch(patch_index: usize) {
+    COMMIT_FAILURE.with(|failure| failure.set(Some(CommitCheckpoint::AfterPatch(patch_index))));
+}
+
 #[derive(Debug)]
 pub(super) enum DurableCommitOutcome {
     Committed,

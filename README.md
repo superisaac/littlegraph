@@ -143,7 +143,15 @@ littlegraph supports only the Neo4j Record Storage Engine formats:
 Read-only mode requires a normally closed database and never performs
 recovery. Writable mode is offline-only. Writable graphs in one process share
 an MVCC coordinator and the Neo4j database lock; transactions use stable
-snapshots and first-committer-wins conflict detection. The store must have a
+snapshots, validate fixed-record before images, and can rebase disjoint
+record patches, including in-place dynamic string and array chains and updates
+first staged after a transaction becomes stale. Counts deltas and pure ID
+reclamation are merged from the latest committed roots after entity records
+validate, including for disjoint sparse relationship deletions. Relationship
+group degree deltas also merge after their fixed records validate. High-water
+allocation and dynamic chain resize may rebase when their physical records are
+disjoint. ID reuse may rebase when free-list selection is unchanged, and token
+changes follow the same record and selection validation. The store must have a
 valid shutdown checkpoint with no active schema indexes or constraints. The
 writer also has restrictions around property encoding, dynamic record
 reclamation, and some graph updates.

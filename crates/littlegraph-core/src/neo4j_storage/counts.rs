@@ -116,6 +116,31 @@ pub(super) fn locate_node_count(path: &Path, label_id: i32) -> Result<CountEntry
     ))
 }
 
+pub(super) fn locate_relationship_count(
+    path: &Path,
+    target: RelationshipCountKey,
+) -> Result<CountEntry> {
+    let (_, state, root_offset, root) = read_tree(path)?;
+    validate_root(path, root_offset, &root, state.root_generation)?;
+    let key_count = read_u32(&root, 6) as usize;
+    let target = relationship_key(target);
+    for position in 0..key_count {
+        let key_offset = BASE_HEADER_SIZE + position * KEY_SIZE;
+        if root[key_offset..key_offset + KEY_SIZE] == target {
+            let value_in_page = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE + position * VALUE_SIZE;
+            return Ok(CountEntry {
+                value_offset: (root_offset + value_in_page) as u64,
+                count: read_u64(&root, value_in_page),
+            });
+        }
+    }
+    Err(invalid(
+        path,
+        root_offset,
+        "counts tree has no requested relationship-count entry",
+    ))
+}
+
 pub(super) fn validate_relationship_group_degrees(path: &Path) -> Result<()> {
     let (_, selected, root_offset, root) = read_tree(path)?;
     validate_root(path, root_offset, &root, selected.root_generation)?;
@@ -764,6 +789,31 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let update = prepare_relationship_group_degree_changes(&path, &[(key, -1)]).unwrap();
         assert_eq!(read_u64(&update.root_page, value_offset), 2);
+    }
+
+    #[test]
+    fn applies_relationship_group_degree_deltas_to_the_latest_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("neostore.relationshipgroupstore.degrees.db");
+        fs::write(&path, counts_file(&[(-1, 2)])).unwrap();
+        let key = RelationshipGroupDegreeKey {
+            group_id: 11,
+            direction: 0,
+        };
+
+        for delta in [4, -1, -1] {
+            let update = prepare_relationship_group_degree_changes(&path, &[(key, delta)]).unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            let offset = update.root_page_offset as usize;
+            bytes[offset..offset + PAGE_SIZE].copy_from_slice(&update.root_page);
+            fs::write(&path, bytes).unwrap();
+        }
+
+        let update = prepare_relationship_group_degree_changes(&path, &[(key, -1)]).unwrap();
+        let value_offset = BASE_HEADER_SIZE + MAX_KEY_COUNT * KEY_SIZE + VALUE_SIZE;
+        assert_eq!(read_u64(&update.root_page, value_offset), 1);
     }
 
     #[test]

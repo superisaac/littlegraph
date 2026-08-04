@@ -10,6 +10,7 @@ mod counts;
 mod dynamic;
 mod id_generator;
 mod layout;
+mod mvcc;
 mod node;
 mod page;
 mod property;

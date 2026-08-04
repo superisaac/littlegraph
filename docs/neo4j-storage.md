@@ -151,14 +151,36 @@ rolls it back.
 
 Multiple writable `Graph` values in one process may run transactions
 concurrently. Each transaction reads the committed snapshot captured when it
-begins. Commits are serialized through the existing durable journal and use
-database-version first-committer-wins validation. If another writer commits
-after a write transaction's snapshot was captured, `commit` returns
-`TransactionErrorKind::Conflict`; retry the complete transaction on a fresh
-snapshot. Read-only transactions never conflict and retain their original
-snapshot until completion. The database-wide validation is deliberately more
-conservative than record-level conflict detection and prevents lost updates,
-write skew, record-ID collisions, and counts merge races.
+begins. Commits are serialized through the existing durable journal. A stale
+transaction containing only independently validated record patches may commit
+after every current record still matches its captured before image; its patches
+are then rebased and the session reloads the complete committed view. This
+includes in-place dynamic string and array updates when every chain record and
+the owner property record are staged without allocation, plus pure dynamic
+record reclamation merged against the latest ID-tree root.
+Overlapping records return `TransactionErrorKind::Conflict`. Before images are
+captured lazily from the current store or from versioned record history retained
+for active snapshots, so a transaction may first write after it becomes stale.
+The coordinator removes history versions when the last snapshot that needs them
+completes.
+
+Node and relationship count deltas are recomputed from the latest counts root
+under the commit lock after all entity records validate. This permits disjoint
+existing-label updates to merge even when they increment the same count key.
+Together with mergeable ID reclamation, this also permits concurrent deletion
+of sparse relationships whose endpoint and relationship records are disjoint.
+Relationship-group degree deltas are likewise applied to the latest degree-tree
+root after every fixed relationship and group record validates. Dynamic chain
+resize using high-water allocation and other high-water record allocations may
+rebase after every allocated and owner record validates; concurrent transactions
+selecting the same physical ID conflict through that record dependency. ID reuse
+may also rebase when rerunning free-list selection against the latest ID-tree
+root produces exactly the same ID sequence; a changed selection returns
+`Conflict`. Token allocation may rebase after token and dynamic-name records
+validate; reusable token IDs require the same exact selection check. Pure record
+reclamation may rebase after its fixed records validate, including when an
+earlier commit extended the same ID generator's high ID. Read-only transactions
+never conflict and retain their original snapshot until completion.
 
 For deterministic application logic, `Graph::run_transaction(max_retries,
 closure)` replays the complete closure after a conflict. Use

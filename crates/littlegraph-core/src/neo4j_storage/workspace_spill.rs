@@ -251,6 +251,9 @@ impl<V: SpillValue> SpillMap<V> {
     pub(super) fn len(&self) -> usize {
         self.hot.len() + self.cold.len()
     }
+    pub(super) fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.hot.keys().chain(self.cold.keys()).copied()
+    }
     pub(super) fn hot_bytes(&self) -> Result<usize> {
         self.hot.values().try_fold(0usize, |n, v| {
             n.checked_add(v.encoded_len()).ok_or_else(resource_limit)
