@@ -182,6 +182,10 @@ reclamation may rebase after its fixed records validate, including when an
 earlier commit extended the same ID generator's high ID. Read-only transactions
 never conflict and retain their original snapshot until completion.
 
+Dynamic node-label chains use the same protocol. Disjoint dynamic-label updates
+may merge shared label-count deltas, and dynamic-to-inline transitions may merge
+their ID reclamation after every node and chain record validates.
+
 For deterministic application logic, `Graph::run_transaction(max_retries,
 closure)` replays the complete closure after a conflict. Use
 `run_transaction_with_options` when each attempt also needs transaction

@@ -139,15 +139,6 @@ impl WriteSet {
             BeforeImage::Pending => None,
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn conflicts_with(&self, other: &Self) -> bool {
-        !self.shared.is_disjoint(&other.shared)
-            || self
-                .fixed_records
-                .keys()
-                .any(|dependency| other.fixed_records.contains_key(dependency))
-    }
 }
 
 #[cfg(test)]
@@ -155,20 +146,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_fixed_and_shared_dependency_intersections() {
-        let mut first = WriteSet::default();
-        first.insert_fixed(FixedStore::Node, 7);
-        let mut second = WriteSet::default();
-        second.insert_fixed(FixedStore::Node, 8);
-        assert!(!first.conflicts_with(&second));
+    fn tracks_fixed_and_shared_dependencies_independently() {
+        let mut write_set = WriteSet::default();
+        write_set.insert_fixed(FixedStore::Node, 7);
+        write_set.insert_shared(SharedDependency::Counts);
 
-        second.insert_fixed(FixedStore::Node, 7);
-        assert!(first.conflicts_with(&second));
-
-        first.insert_shared(SharedDependency::Counts);
-        let mut third = WriteSet::default();
-        third.insert_shared(SharedDependency::Counts);
-        assert!(first.conflicts_with(&third));
+        assert!(write_set.contains_fixed(FixedStore::Node, 7));
+        assert!(!write_set.contains_fixed(FixedStore::Node, 8));
+        assert!(write_set.contains_shared(SharedDependency::Counts));
+        assert!(!write_set.contains_shared(SharedDependency::Tokens));
     }
 
     #[test]

@@ -116,14 +116,13 @@ match the staged sequence exactly.
    and relationship-group degree-delta merging. Implemented.
 4. Rebase validated record patches onto the current storage snapshot and
    refresh the session after commit. Implemented for fixed records and the
-   all shared structures after fixed-record and selection validation.
+   shared structures after fixed-record and selection validation.
 5. Add crash-injection tests for rebased journals and conflict tests for every
    dependency class. Rebased-journal rollback, fixed-record overlap, record
    allocation, token allocation, dynamic-chain lifecycle, and relationship-group
    degree delta tests are implemented.
 6. Represent reusable-ID selection as a validated dependency before allowing
-   reuse to rebase. Implemented for record stores; token changes remain blocked
-   by their token dependency.
+   reuse to rebase. Implemented for record and token stores.
 
 The durable journal format remains unchanged. Any validation failure before
 journal publication must leave both the store and the transaction reusable for

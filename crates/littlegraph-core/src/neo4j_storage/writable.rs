@@ -5800,6 +5800,165 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_dynamic_node_label_updates_merge_chains_and_counts() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let labels = (0..8)
+            .map(|index| format!("Label{index}"))
+            .collect::<Vec<_>>();
+        let mut setup = Neo4jWritableStorage::open(&database).unwrap();
+        setup.begin_transaction().unwrap();
+        setup
+            .create_node(vec!["Extra".to_owned()], Properties::new())
+            .unwrap();
+        let first_node = setup
+            .create_node(labels.clone(), Properties::new())
+            .unwrap();
+        let second_node = setup.create_node(labels, Properties::new()).unwrap();
+        setup.commit_transaction().unwrap();
+
+        let mut first = Neo4jWritableStorage::open(&database).unwrap();
+        let mut second = Neo4jWritableStorage::open(&database).unwrap();
+        first.begin_transaction().unwrap();
+        second.begin_transaction().unwrap();
+        first
+            .set_node_label(first_node, "Extra".to_owned())
+            .unwrap();
+        second
+            .set_node_label(second_node, "Extra".to_owned())
+            .unwrap();
+        for writable in [&first, &second] {
+            let transaction = writable.transaction.as_ref().unwrap();
+            assert!(!transaction.node_label_chain_ids.is_empty());
+            assert!(transaction
+                .write_set
+                .contains_shared(SharedDependency::DynamicChains));
+            assert!(transaction
+                .write_set
+                .contains_shared(SharedDependency::Counts));
+            assert!(transaction.write_set.rebase_dependencies().is_some());
+        }
+        first.commit_transaction().unwrap();
+        second.commit_transaction().unwrap();
+
+        assert_eq!(second.storage.nodes_with_label("Extra").len(), 3);
+        assert!(second
+            .storage
+            .node(first_node)
+            .unwrap()
+            .labels
+            .contains(&"Extra".to_owned()));
+        assert!(second
+            .storage
+            .node(second_node)
+            .unwrap()
+            .labels
+            .contains(&"Extra".to_owned()));
+        let label_id = second
+            .storage
+            .label_tokens()
+            .iter()
+            .find_map(|(id, label)| (label == "Extra").then_some(*id))
+            .unwrap();
+        assert_eq!(
+            super::super::counts::locate_node_count(
+                &database.join(COUNTS_STORE),
+                i32::try_from(label_id).unwrap()
+            )
+            .unwrap()
+            .count,
+            3
+        );
+    }
+
+    #[test]
+    fn disjoint_dynamic_to_inline_label_updates_merge_reclamation_and_counts() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let labels = (0..8)
+            .map(|index| format!("Label{index}"))
+            .collect::<Vec<_>>();
+        let mut setup = Neo4jWritableStorage::open(&database).unwrap();
+        setup.begin_transaction().unwrap();
+        let first_node = setup
+            .create_node(labels.clone(), Properties::new())
+            .unwrap();
+        let second_node = setup.create_node(labels, Properties::new()).unwrap();
+        setup.commit_transaction().unwrap();
+
+        let mut first = Neo4jWritableStorage::open(&database).unwrap();
+        let mut second = Neo4jWritableStorage::open(&database).unwrap();
+        first.begin_transaction().unwrap();
+        second.begin_transaction().unwrap();
+        first.remove_node_label(first_node, "Label7").unwrap();
+        second.remove_node_label(second_node, "Label7").unwrap();
+        for writable in [&first, &second] {
+            let transaction = writable.transaction.as_ref().unwrap();
+            assert!(!transaction.freed_node_label_records.is_empty());
+            assert!(transaction
+                .write_set
+                .contains_shared(SharedDependency::IdReclamation));
+            assert!(transaction
+                .write_set
+                .contains_shared(SharedDependency::Counts));
+            assert!(transaction.write_set.rebase_dependencies().is_some());
+        }
+        let reclaimed_records = first
+            .transaction
+            .as_ref()
+            .unwrap()
+            .freed_node_label_records
+            .len()
+            + second
+                .transaction
+                .as_ref()
+                .unwrap()
+                .freed_node_label_records
+                .len();
+
+        first.commit_transaction().unwrap();
+        second.commit_transaction().unwrap();
+
+        assert!(second.storage.nodes_with_label("Label7").is_empty());
+        assert!(!second
+            .storage
+            .node(first_node)
+            .unwrap()
+            .labels
+            .contains(&"Label7".to_owned()));
+        assert!(!second
+            .storage
+            .node(second_node)
+            .unwrap()
+            .labels
+            .contains(&"Label7".to_owned()));
+        let label_id = second
+            .storage
+            .label_tokens()
+            .iter()
+            .find_map(|(id, label)| (label == "Label7").then_some(*id))
+            .unwrap();
+        assert_eq!(
+            super::super::counts::locate_node_count(
+                &database.join(COUNTS_STORE),
+                i32::try_from(label_id).unwrap()
+            )
+            .unwrap()
+            .count,
+            0
+        );
+        let header = super::super::id_generator::validate_writable(
+            &database,
+            NODE_LABEL_STORE,
+            second.node_label_layout.record_capacity,
+        )
+        .unwrap();
+        assert_eq!(header.num_unused_ids, reclaimed_records as u64);
+    }
+
+    #[test]
     fn overlapping_label_updates_conflict_before_merging_counts() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
