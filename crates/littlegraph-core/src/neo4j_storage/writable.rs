@@ -4237,13 +4237,23 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn remove_node_property(&mut self, id: NodeId, key: &str) -> Result<()> {
         self.active_transaction_mut()?;
-        if let Some(records) = self.storage.stage_node_property_removal(id, key)? {
-            for (record_id, bytes) in records {
-                self.active_transaction_mut()?
-                    .property_records
-                    .insert(record_id, bytes);
-            }
+        let dynamic = self.storage.node_dynamic_property(id, key)?;
+        let dynamic_deletion = self.prepare_dynamic_property_deletion(dynamic, None)?;
+        let Some(removal) = self.storage.stage_node_property_removal(id, key)? else {
+            return self.finish_mutation(());
+        };
+        debug_assert_eq!(removal.dynamic, dynamic);
+        if let Some(new_head) = removal.owner_head {
+            self.stage_node_head(removal.owner_record_id, new_head.unwrap_or(u32::MAX as u64))?;
         }
+        let transaction = self.active_transaction_mut()?;
+        transaction
+            .property_records
+            .extend(removal.property_records);
+        if let Some(record_id) = removal.freed_record_id {
+            transaction.freed_property_records.insert(record_id);
+        }
+        self.collect_dynamic_property_deletion(dynamic_deletion)?;
         self.finish_mutation(())
     }
 
@@ -4402,13 +4412,26 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn remove_relationship_property(&mut self, id: RelationshipId, key: &str) -> Result<()> {
         self.active_transaction_mut()?;
-        if let Some(records) = self.storage.stage_relationship_property_removal(id, key)? {
-            for (record_id, bytes) in records {
-                self.active_transaction_mut()?
-                    .property_records
-                    .insert(record_id, bytes);
-            }
+        let dynamic = self.storage.relationship_dynamic_property(id, key)?;
+        let dynamic_deletion = self.prepare_dynamic_property_deletion(dynamic, None)?;
+        let Some(removal) = self.storage.stage_relationship_property_removal(id, key)? else {
+            return self.finish_mutation(());
+        };
+        debug_assert_eq!(removal.dynamic, dynamic);
+        if let Some(new_head) = removal.owner_head {
+            self.stage_relationship_head(
+                removal.owner_record_id,
+                new_head.unwrap_or(u32::MAX as u64),
+            )?;
         }
+        let transaction = self.active_transaction_mut()?;
+        transaction
+            .property_records
+            .extend(removal.property_records);
+        if let Some(record_id) = removal.freed_record_id {
+            transaction.freed_property_records.insert(record_id);
+        }
+        self.collect_dynamic_property_deletion(dynamic_deletion)?;
         self.finish_mutation(())
     }
 
@@ -4662,6 +4685,135 @@ mod tests {
         state.unregister_snapshot(0);
         assert!(state.active_snapshots.is_empty());
         assert!(state.record_history.is_empty());
+    }
+
+    fn stress_payload(round: usize, lane: usize) -> String {
+        format!("{round:016x}-{lane}-{}", "x".repeat(32))
+    }
+
+    fn apply_stress_property(
+        writable: &mut Neo4jWritableStorage,
+        node: NodeId,
+        value: &Option<String>,
+    ) {
+        match value {
+            Some(value) => writable
+                .set_node_property(node, "payload".to_owned(), Value::String(value.clone()))
+                .unwrap(),
+            None => writable.remove_node_property(node, "payload").unwrap(),
+        }
+    }
+
+    fn run_deterministic_mvcc_rebase_stress(rounds: usize) {
+        const NODE_COUNT: usize = 8;
+
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut setup = Neo4jWritableStorage::open(&database).unwrap();
+        setup.begin_transaction().unwrap();
+        let nodes = (0..NODE_COUNT)
+            .map(|index| {
+                setup
+                    .create_node(
+                        Vec::new(),
+                        Properties::from([(
+                            "payload".to_owned(),
+                            Value::String(stress_payload(usize::MAX, index)),
+                        )]),
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        setup.commit_transaction().unwrap();
+        drop(setup);
+
+        let mut expected = (0..NODE_COUNT)
+            .map(|index| Some(stress_payload(usize::MAX, index)))
+            .collect::<Vec<_>>();
+        let mut first = Neo4jWritableStorage::open(&database).unwrap();
+        let mut second = Neo4jWritableStorage::open(&database).unwrap();
+        let mut random = 0x4d59_5df4_d0f3_3173_u64;
+        let mut conflicts = 0_usize;
+        let mut stale_commits = 0_usize;
+
+        for round in 0..rounds {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let first_index = (random as usize) % NODE_COUNT;
+            let second_index = if round % 4 == 0 {
+                first_index
+            } else {
+                (first_index + 1 + ((random >> 32) as usize % (NODE_COUNT - 1))) % NODE_COUNT
+            };
+            let first_value = if round % 6 == 0 && expected[first_index].is_some() {
+                None
+            } else {
+                Some(stress_payload(round, 0))
+            };
+            let second_value = if round % 10 == 0 && expected[second_index].is_some() {
+                None
+            } else {
+                Some(stress_payload(round, 1))
+            };
+
+            first.begin_transaction().unwrap();
+            second.begin_transaction().unwrap();
+            apply_stress_property(&mut first, nodes[first_index], &first_value);
+            apply_stress_property(&mut second, nodes[second_index], &second_value);
+            first.commit_transaction().unwrap();
+            expected[first_index] = first_value;
+
+            match second.commit_transaction() {
+                Ok(()) => {
+                    stale_commits += 1;
+                    expected[second_index] = second_value;
+                }
+                Err(Error::Transaction(crate::TransactionErrorKind::Conflict)) => {
+                    conflicts += 1;
+                    second.begin_transaction().unwrap();
+                    apply_stress_property(&mut second, nodes[second_index], &second_value);
+                    second.commit_transaction().unwrap();
+                    expected[second_index] = second_value;
+                }
+                Err(error) => panic!("unexpected MVCC stress commit error: {error:?}"),
+            }
+        }
+
+        assert!(conflicts > 0, "stress run did not exercise conflicts");
+        assert!(
+            stale_commits > 0,
+            "stress run did not exercise stale rebasing"
+        );
+        let verifier = Neo4jStorage::open_unlocked(&database).unwrap();
+        for (index, expected) in expected.into_iter().enumerate() {
+            assert_eq!(
+                verifier
+                    .node(nodes[index])
+                    .unwrap()
+                    .properties
+                    .get("payload")
+                    .cloned(),
+                expected.map(Value::String),
+                "unexpected payload for stress node {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_mvcc_rebase_stress_matches_the_reference_model() {
+        run_deterministic_mvcc_rebase_stress(80);
+    }
+
+    #[test]
+    #[ignore = "long-running MVCC stress test"]
+    fn deterministic_mvcc_rebase_stress_long_running() {
+        let rounds = std::env::var("LITTLEGRAPH_MVCC_STRESS_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2_000);
+        run_deterministic_mvcc_rebase_stress(rounds);
     }
 
     #[test]
@@ -5573,6 +5725,143 @@ mod tests {
             initial_string_high_id + dynamic_record_count
         );
         assert_eq!(header.num_unused_ids, 0);
+    }
+
+    #[test]
+    fn removing_a_sole_dynamic_node_property_unlinks_and_reuses_its_records() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+
+        writable.begin_transaction().unwrap();
+        let node = writable
+            .create_node(
+                Vec::new(),
+                Properties::from([("value".to_owned(), Value::String("a".repeat(40)))]),
+            )
+            .unwrap();
+        writable.commit_transaction().unwrap();
+        let property_record_id = writable.storage.nodes.records[node]
+            .next_property
+            .expect("created property chain");
+
+        writable.begin_transaction().unwrap();
+        writable.remove_node_property(node, "value").unwrap();
+        let transaction = writable.transaction.as_ref().unwrap();
+        let freed_string_ids = transaction
+            .freed_string_records
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            transaction.freed_property_records,
+            BTreeSet::from([property_record_id])
+        );
+        assert!(!freed_string_ids.is_empty());
+        writable.commit_transaction().unwrap();
+
+        assert_eq!(writable.storage.nodes.records[node].next_property, None);
+        assert!(!writable
+            .storage
+            .node(node)
+            .unwrap()
+            .properties
+            .contains_key("value"));
+        let property_header = super::super::id_generator::validate_writable(
+            &database,
+            PROPERTY_STORE,
+            writable.property_record_capacity,
+        )
+        .unwrap();
+        assert_eq!(property_header.num_unused_ids, 1);
+        let string_header = super::super::id_generator::validate_writable(
+            &database,
+            STRING_STORE,
+            writable.string_layout.record_capacity,
+        )
+        .unwrap();
+        assert_eq!(string_header.num_unused_ids, freed_string_ids.len() as u64);
+
+        writable.begin_transaction().unwrap();
+        writable
+            .set_node_property(node, "value".to_owned(), Value::String("b".repeat(40)))
+            .unwrap();
+        let transaction = writable.transaction.as_ref().unwrap();
+        assert_eq!(transaction.reused_property_records, [property_record_id]);
+        assert_eq!(transaction.reused_string_records, freed_string_ids);
+        writable.commit_transaction().unwrap();
+        assert_eq!(
+            writable.storage.nodes.records[node].next_property,
+            Some(property_record_id)
+        );
+    }
+
+    #[test]
+    fn removing_a_sole_relationship_property_updates_its_owner_and_reuses_the_record() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut writable = Neo4jWritableStorage::open(&database).unwrap();
+
+        writable.begin_transaction().unwrap();
+        let start = writable.create_node(Vec::new(), Properties::new()).unwrap();
+        let end = writable.create_node(Vec::new(), Properties::new()).unwrap();
+        let relationship = writable
+            .create_relationship(
+                start,
+                end,
+                "LINK".to_owned(),
+                Properties::from([("value".to_owned(), Value::Integer(1))]),
+            )
+            .unwrap();
+        writable.commit_transaction().unwrap();
+        let property_record_id = writable.storage.relationships.records[relationship]
+            .next_property
+            .expect("created property chain");
+
+        writable.begin_transaction().unwrap();
+        writable
+            .remove_relationship_property(relationship, "value")
+            .unwrap();
+        assert_eq!(
+            writable
+                .transaction
+                .as_ref()
+                .unwrap()
+                .freed_property_records,
+            BTreeSet::from([property_record_id])
+        );
+        writable.commit_transaction().unwrap();
+
+        assert_eq!(
+            writable.storage.relationships.records[relationship].next_property,
+            None
+        );
+        assert!(!writable
+            .storage
+            .relationship(relationship)
+            .unwrap()
+            .properties
+            .contains_key("value"));
+
+        writable.begin_transaction().unwrap();
+        writable
+            .set_relationship_property(relationship, "value".to_owned(), Value::Integer(2))
+            .unwrap();
+        assert_eq!(
+            writable
+                .transaction
+                .as_ref()
+                .unwrap()
+                .reused_property_records,
+            [property_record_id]
+        );
+        writable.commit_transaction().unwrap();
+        assert_eq!(
+            writable.storage.relationships.records[relationship].next_property,
+            Some(property_record_id)
+        );
     }
 
     #[test]
@@ -6520,6 +6809,59 @@ mod tests {
         assert_eq!(
             verifier.node(reclaimed).unwrap().properties["value"],
             Value::Integer(7)
+        );
+    }
+
+    #[test]
+    fn stale_dynamic_property_removal_rebases_owner_and_id_reclamation() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut setup = Neo4jWritableStorage::open(&database).unwrap();
+        setup.begin_transaction().unwrap();
+        let removed = setup
+            .create_node(
+                Vec::new(),
+                Properties::from([("value".to_owned(), Value::String("a".repeat(40)))]),
+            )
+            .unwrap();
+        let unrelated = setup
+            .create_node(
+                Vec::new(),
+                Properties::from([("marker".to_owned(), Value::Integer(1))]),
+            )
+            .unwrap();
+        setup.commit_transaction().unwrap();
+
+        let mut stale = Neo4jWritableStorage::open(&database).unwrap();
+        let mut committer = Neo4jWritableStorage::open(&database).unwrap();
+        stale.begin_transaction().unwrap();
+        committer.begin_transaction().unwrap();
+        stale.remove_node_property(removed, "value").unwrap();
+        let transaction = stale.transaction.as_ref().unwrap();
+        assert_eq!(transaction.freed_property_records.len(), 1);
+        assert!(!transaction.freed_string_records.is_empty());
+        assert!(transaction
+            .write_set
+            .contains_shared(SharedDependency::IdReclamation));
+        assert!(transaction.write_set.rebase_dependencies().is_some());
+
+        committer
+            .set_node_property(unrelated, "marker".to_owned(), Value::Integer(2))
+            .unwrap();
+        committer.commit_transaction().unwrap();
+        stale.commit_transaction().unwrap();
+
+        let verifier = Neo4jStorage::open_unlocked(&database).unwrap();
+        assert!(!verifier
+            .node(removed)
+            .unwrap()
+            .properties
+            .contains_key("value"));
+        assert_eq!(verifier.nodes.records[removed].next_property, None);
+        assert_eq!(
+            verifier.node(unrelated).unwrap().properties["marker"],
+            Value::Integer(2)
         );
     }
 

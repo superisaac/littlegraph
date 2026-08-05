@@ -86,6 +86,12 @@ string, array, and node-label chains use the same validated free-list allocator
 when they grow, instead of always consuming high IDs. Node-label counts merge
 from the latest counts root.
 
+Removing a property follows Neo4j's record-chain unlinking rules. Dynamic value
+records are reclaimed first; an empty property record is unlinked from its
+neighbors, the owning node or relationship head is updated, and the property ID
+is returned to the validated free list. These owner, property, and dynamic
+record changes participate in the same stale-transaction validation.
+
 ### ID generators
 
 High-water allocation is mergeable because allocated records are fixed
@@ -165,3 +171,22 @@ delta tests are implemented. Concurrent dense
 The durable journal format remains unchanged. Any validation failure before
 journal publication must leave both the store and the transaction reusable for
 a complete retry.
+
+## Stress Validation
+
+The regular test suite includes a bounded deterministic model test that mixes
+overlapping conflicts, disjoint stale rebases, retries, dynamic property
+removal, and property/string ID reuse. It also includes a bounded threaded
+counter test that verifies conflict retries do not lose updates.
+
+Long-running variants are ignored by default and can be scaled for nightly or
+manual validation:
+
+```sh
+LITTLEGRAPH_MVCC_STRESS_ROUNDS=2000 \
+  cargo test -p littlegraph-core deterministic_mvcc_rebase_stress_long_running -- --ignored
+
+LITTLEGRAPH_MVCC_STRESS_WORKERS=4 \
+LITTLEGRAPH_MVCC_STRESS_INCREMENTS=500 \
+  cargo test -p littlegraph-core threaded_mvcc_counter_stress_long_running -- --ignored
+```

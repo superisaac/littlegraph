@@ -993,7 +993,25 @@ fn writes_fixed_size_properties_through_the_public_api() {
             "MATCH (:Person {name: 'Alice'})-[r:KNOWS]->(:Target {index: 0}) REMOVE r.active",
             Params::new(),
         )
-        .expect("remove a sole property by rebalancing its chain record");
+        .expect("remove a sole property by unlinking its chain record");
+    let mut params = Params::new();
+    params.insert(
+        "value".to_owned(),
+        Value::String("remove-dynamic-".to_owned() + &"d".repeat(300)),
+    );
+    graph
+        .query(
+            "MATCH (:Person {name: 'Alice'})-[r:KNOWS]->(:Target {index: 0}) SET r.remove_me = $value",
+            params,
+        )
+        .expect("create a dynamic relationship property to remove");
+    let removed_dynamic = graph
+        .query(
+            "MATCH (:Person {name: 'Alice'})-[r:KNOWS]->(:Target {index: 0}) REMOVE r.remove_me RETURN r.remove_me",
+            Params::new(),
+        )
+        .expect("remove a dynamic relationship property and reclaim its value chain");
+    assert_eq!(removed_dynamic.rows[0].values, [Value::Null]);
     graph
         .query(
             "MATCH (:Person {name: 'Alice'})-[r:KNOWS]->(:Target {index: 0}) SET r.fresh_key = 'created'",

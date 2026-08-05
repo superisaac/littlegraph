@@ -61,7 +61,14 @@ pub(super) struct StagedPropertyUpdate {
     pub(super) owner_record_id: u64,
 }
 
-type PropertyRecordPatches = Vec<(u64, [u8; 41])>;
+pub(in crate::neo4j_storage) struct StagedPropertyRemoval {
+    pub(in crate::neo4j_storage) property_records: Vec<(u64, [u8; 41])>,
+    pub(in crate::neo4j_storage) owner_record_id: u64,
+    pub(in crate::neo4j_storage) owner_head: Option<Option<u64>>,
+    pub(in crate::neo4j_storage) freed_record_id: Option<u64>,
+    pub(in crate::neo4j_storage) dynamic: Option<property::DynamicPropertyReference>,
+}
+
 type RelationshipHeadPatch = Option<(u64, [u8; 34])>;
 
 #[derive(Clone, Debug, Default)]
@@ -1925,56 +1932,77 @@ impl Neo4jStorage {
         })
     }
 
-    pub(super) fn stage_node_property_removal(
+    pub(in crate::neo4j_storage) fn stage_node_property_removal(
         &mut self,
         node_id: NodeId,
         key: &str,
-    ) -> Result<Option<PropertyRecordPatches>> {
-        let first_property = self
-            .nodes
-            .records
-            .get(node_id)
-            .ok_or_else(|| crate::Error::Execution(format!("node id {node_id} does not exist")))?
-            .next_property;
+    ) -> Result<Option<StagedPropertyRemoval>> {
+        let node =
+            self.nodes.records.get(node_id).ok_or_else(|| {
+                crate::Error::Execution(format!("node id {node_id} does not exist"))
+            })?;
+        let first_property = node.next_property;
+        let owner_record_id = node.neo4j_id;
         let Some(key_id) = self.existing_property_key_id(key) else {
             return Ok(None);
         };
-        let update = property::apply_inline_removal(&mut self.properties, first_property, key_id)
+        let update = property::apply_removal(&mut self.properties, first_property, key_id)
             .map_err(crate::Error::UnsupportedWriteQuery)?;
-        if update.is_some() {
-            self.nodes.records[node_id].properties.remove(key);
-            self.query_nodes[node_id].properties.remove(key);
+        let Some(update) = update else {
+            return Ok(None);
+        };
+        if let Some(new_head) = update.owner_head {
+            self.nodes.records[node_id].next_property = new_head;
         }
-        Ok(update.map(|update| update.records))
+        self.nodes.records[node_id].properties.remove(key);
+        self.query_nodes[node_id].properties.remove(key);
+        Ok(Some(StagedPropertyRemoval {
+            property_records: update.records,
+            owner_record_id,
+            owner_head: update.owner_head,
+            freed_record_id: update.freed_record_id,
+            dynamic: update.dynamic,
+        }))
     }
 
-    pub(super) fn stage_relationship_property_removal(
+    pub(in crate::neo4j_storage) fn stage_relationship_property_removal(
         &mut self,
         relationship_id: RelationshipId,
         key: &str,
-    ) -> Result<Option<PropertyRecordPatches>> {
-        let first_property = self
+    ) -> Result<Option<StagedPropertyRemoval>> {
+        let relationship = self
             .relationships
             .records
             .get(relationship_id)
             .ok_or_else(|| {
                 crate::Error::Execution(format!("relationship id {relationship_id} does not exist"))
-            })?
-            .next_property;
+            })?;
+        let first_property = relationship.next_property;
+        let owner_record_id = relationship.neo4j_id;
         let Some(key_id) = self.existing_property_key_id(key) else {
             return Ok(None);
         };
-        let update = property::apply_inline_removal(&mut self.properties, first_property, key_id)
+        let update = property::apply_removal(&mut self.properties, first_property, key_id)
             .map_err(crate::Error::UnsupportedWriteQuery)?;
-        if update.is_some() {
-            self.relationships.records[relationship_id]
-                .properties
-                .remove(key);
-            self.query_relationships[relationship_id]
-                .properties
-                .remove(key);
+        let Some(update) = update else {
+            return Ok(None);
+        };
+        if let Some(new_head) = update.owner_head {
+            self.relationships.records[relationship_id].next_property = new_head;
         }
-        Ok(update.map(|update| update.records))
+        self.relationships.records[relationship_id]
+            .properties
+            .remove(key);
+        self.query_relationships[relationship_id]
+            .properties
+            .remove(key);
+        Ok(Some(StagedPropertyRemoval {
+            property_records: update.records,
+            owner_record_id,
+            owner_head: update.owner_head,
+            freed_record_id: update.freed_record_id,
+            dynamic: update.dynamic,
+        }))
     }
 
     pub fn node_count(&self) -> usize {
@@ -2567,6 +2595,72 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    fn run_threaded_mvcc_counter_stress(workers: usize, increments_per_worker: usize) {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        assert!(Neo4jStorage::initialize_if_empty(&database).unwrap());
+        let mut setup = crate::Graph::open_neo4j_writable(&database).unwrap();
+        setup
+            .query("CREATE (:MvccStressCounter {value: 0})", BTreeMap::new())
+            .unwrap();
+        drop(setup);
+
+        let barrier = Arc::new(std::sync::Barrier::new(workers + 1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let database = database.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut graph = crate::Graph::open_neo4j_writable(database).unwrap();
+                    barrier.wait();
+                    for _ in 0..increments_per_worker {
+                        graph
+                            .run_transaction(256, |transaction| {
+                                transaction.query(
+                                    "MATCH (n:MvccStressCounter) SET n.value = n.value + 1",
+                                    BTreeMap::new(),
+                                )?;
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+            barrier.wait();
+        });
+
+        let mut verifier = crate::Graph::open_neo4j_writable(&database).unwrap();
+        let result = verifier
+            .query(
+                "MATCH (n:MvccStressCounter) RETURN n.value",
+                BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer((workers * increments_per_worker) as i64)]
+        );
+    }
+
+    #[test]
+    fn threaded_mvcc_counter_stress_does_not_lose_updates() {
+        run_threaded_mvcc_counter_stress(4, 12);
+    }
+
+    #[test]
+    #[ignore = "long-running MVCC stress test"]
+    fn threaded_mvcc_counter_stress_long_running() {
+        let workers = std::env::var("LITTLEGRAPH_MVCC_STRESS_WORKERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(4);
+        let increments = std::env::var("LITTLEGRAPH_MVCC_STRESS_INCREMENTS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(500);
+        run_threaded_mvcc_counter_stress(workers, increments);
     }
 
     #[test]

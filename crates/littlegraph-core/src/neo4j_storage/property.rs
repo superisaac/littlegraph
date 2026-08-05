@@ -378,11 +378,11 @@ pub(super) struct PropertyMutation {
     pub(super) new_head: Option<u64>,
 }
 
-pub(super) fn apply_inline_removal(
+pub(super) fn apply_removal(
     catalog: &mut PropertyCatalog,
     first_record_id: Option<u64>,
     key_id: u32,
-) -> std::result::Result<Option<PropertyMutation>, String> {
+) -> std::result::Result<Option<PropertyRemoval>, String> {
     let Some(record_id) = catalog
         .record_for_key(first_record_id, key_id)
         .map(|record| record.neo4j_id)
@@ -398,48 +398,91 @@ pub(super) fn apply_inline_removal(
         .iter()
         .position(|block| block.key_id == key_id)
         .ok_or_else(|| format!("property key token ID {key_id} disappeared from the record"))?;
-    if matches!(record.blocks[block_index].property_type, 9 | 10) {
-        return Err("removing a dynamic property requires dynamic record reclamation".to_owned());
-    }
+    let dynamic = match record.blocks[block_index].property_type {
+        9 => Some(DynamicPropertyReference {
+            kind: DynamicPropertyKind::String,
+            first_record_id: record.blocks[block_index].values[0] >> 28,
+        }),
+        10 => Some(DynamicPropertyReference {
+            kind: DynamicPropertyKind::Array,
+            first_record_id: record.blocks[block_index].values[0] >> 28,
+        }),
+        _ => None,
+    };
     if record.blocks.len() == 1 {
-        let mut current = first_record_id;
-        let mut donor_id = None;
-        while let Some(candidate_id) = current {
-            let candidate = catalog.records.get(&candidate_id).ok_or_else(|| {
-                format!("property record {candidate_id} disappeared from the catalog")
-            })?;
-            if candidate_id != record_id && candidate.blocks.len() > 1 {
-                donor_id = Some(candidate_id);
-                break;
-            }
-            current = candidate.next;
+        let is_head = first_record_id == Some(record_id);
+        let previous = record.previous;
+        let next = record.next;
+        if is_head && previous.is_some() {
+            return Err(format!(
+                "property chain head {record_id} has a previous record"
+            ));
         }
-        let donor_id = donor_id.ok_or_else(|| {
-            "removing the only property in a record requires property chain unlinking".to_owned()
-        })?;
-        let mut updated_record = record.clone();
-        let mut donor = catalog.records[&donor_id].clone();
-        updated_record.blocks.clear();
-        updated_record
-            .blocks
-            .push(donor.blocks.pop().expect("donor has multiple blocks"));
-        let record_bytes = encode_record(&updated_record)?;
-        let donor_bytes = encode_record(&donor)?;
-        catalog.records.insert(record_id, updated_record);
-        catalog.records.insert(donor_id, donor);
-        return Ok(Some(PropertyMutation {
-            records: vec![(record_id, record_bytes), (donor_id, donor_bytes)],
-            new_head: None,
+        if !is_head && previous.is_none() {
+            return Err(format!(
+                "non-head property record {record_id} has no previous record"
+            ));
+        }
+        let mut changed = Vec::with_capacity(2);
+        if let Some(previous_id) = previous {
+            let mut previous_record =
+                catalog.records.get(&previous_id).cloned().ok_or_else(|| {
+                    format!("previous property record {previous_id} disappeared from the catalog")
+                })?;
+            if previous_record.next != Some(record_id) {
+                return Err(format!(
+                    "previous property record {previous_id} does not reference {record_id}"
+                ));
+            }
+            previous_record.next = next;
+            changed.push(previous_record);
+        }
+        if let Some(next_id) = next {
+            let mut next_record = catalog.records.get(&next_id).cloned().ok_or_else(|| {
+                format!("next property record {next_id} disappeared from the catalog")
+            })?;
+            if next_record.previous != Some(record_id) {
+                return Err(format!(
+                    "next property record {next_id} does not reference {record_id}"
+                ));
+            }
+            next_record.previous = previous;
+            changed.push(next_record);
+        }
+        let mut records = changed
+            .iter()
+            .map(|record| Ok((record.neo4j_id, encode_record(record)?)))
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        records.push((record_id, [0_u8; PROPERTY_RECORD_SIZE]));
+        for record in changed {
+            catalog.records.insert(record.neo4j_id, record);
+        }
+        catalog.records.remove(&record_id);
+        return Ok(Some(PropertyRemoval {
+            records,
+            owner_head: is_head.then_some(next),
+            freed_record_id: Some(record_id),
+            dynamic,
         }));
     }
     let mut updated = record.clone();
     updated.blocks.remove(block_index);
     let bytes = encode_record(&updated)?;
     catalog.records.insert(record_id, updated);
-    Ok(Some(PropertyMutation {
+    Ok(Some(PropertyRemoval {
         records: vec![(record_id, bytes)],
-        new_head: None,
+        owner_head: None,
+        freed_record_id: None,
+        dynamic,
     }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PropertyRemoval {
+    pub(super) records: Vec<(u64, [u8; PROPERTY_RECORD_SIZE])>,
+    pub(super) owner_head: Option<Option<u64>>,
+    pub(super) freed_record_id: Option<u64>,
+    pub(super) dynamic: Option<DynamicPropertyReference>,
 }
 
 struct LoadedPropertyChain {
@@ -2048,7 +2091,7 @@ mod tests {
         let mut catalog = PropertyCatalog::default();
         catalog.insert_chain(vec![record]).unwrap();
 
-        let mutation = apply_inline_removal(&mut catalog, Some(3), 1)
+        let mutation = apply_removal(&mut catalog, Some(3), 1)
             .unwrap()
             .expect("existing property");
         let (record_id, bytes) = &mutation.records[0];
@@ -2058,10 +2101,13 @@ mod tests {
             value_block(2, 1, 1)
         );
         assert!(bytes[17..].iter().all(|byte| *byte == 0));
+        assert_eq!(mutation.owner_head, None);
+        assert_eq!(mutation.freed_record_id, None);
+        assert_eq!(mutation.dynamic, None);
     }
 
     #[test]
-    fn removes_a_sole_property_by_rebalancing_the_chain() {
+    fn removes_a_sole_property_by_unlinking_the_chain_head() {
         let target = PropertyRecord {
             neo4j_id: 3,
             previous: None,
@@ -2092,20 +2138,83 @@ mod tests {
         let mut catalog = PropertyCatalog::default();
         catalog.insert_chain(vec![target, donor]).unwrap();
 
-        let mutation = apply_inline_removal(&mut catalog, Some(3), 1)
+        let mutation = apply_removal(&mut catalog, Some(3), 1)
             .unwrap()
             .expect("existing property");
 
         assert_eq!(mutation.records.len(), 2);
-        assert_eq!(catalog.records[&3].blocks[0].key_id, 3);
-        assert_eq!(catalog.records[&3].blocks[0].property_type, 9);
-        assert_eq!(catalog.records[&4].blocks[0].key_id, 2);
-        assert_eq!(catalog.record_for_key(Some(3), 1), None);
-        assert_eq!(catalog.record_for_key(Some(3), 3).unwrap().neo4j_id, 3);
+        assert_eq!(mutation.owner_head, Some(Some(4)));
+        assert_eq!(mutation.freed_record_id, Some(3));
+        assert_eq!(mutation.dynamic, None);
+        assert!(!catalog.records.contains_key(&3));
+        assert_eq!(catalog.records[&4].previous, None);
+        assert_eq!(catalog.records[&4].blocks.len(), 2);
+        assert_eq!(catalog.record_for_key(Some(4), 1), None);
+        assert_eq!(catalog.record_for_key(Some(4), 3).unwrap().neo4j_id, 4);
     }
 
     #[test]
-    fn removal_rejects_chain_unlinking_and_dynamic_reclamation() {
+    fn removes_a_sole_property_by_unlinking_a_middle_record() {
+        let head = PropertyRecord {
+            neo4j_id: 3,
+            previous: None,
+            next: Some(4),
+            blocks: vec![Block {
+                key_id: 1,
+                property_type: 1,
+                values: vec![value_block(1, 1, 1)],
+            }],
+        };
+        let target = PropertyRecord {
+            neo4j_id: 4,
+            previous: Some(3),
+            next: Some(5),
+            blocks: vec![Block {
+                key_id: 2,
+                property_type: 1,
+                values: vec![value_block(2, 1, 1)],
+            }],
+        };
+        let tail = PropertyRecord {
+            neo4j_id: 5,
+            previous: Some(4),
+            next: None,
+            blocks: vec![Block {
+                key_id: 3,
+                property_type: 1,
+                values: vec![value_block(3, 1, 1)],
+            }],
+        };
+
+        let mut invalid_tail = tail.clone();
+        invalid_tail.previous = Some(99);
+        let mut invalid_catalog = PropertyCatalog::default();
+        invalid_catalog
+            .insert_chain(vec![head.clone(), target.clone(), invalid_tail])
+            .unwrap();
+        let before = invalid_catalog.records.clone();
+        let error = apply_removal(&mut invalid_catalog, Some(3), 2).unwrap_err();
+        assert!(error.contains("does not reference"));
+        assert_eq!(invalid_catalog.records, before);
+
+        let mut catalog = PropertyCatalog::default();
+        catalog.insert_chain(vec![head, target, tail]).unwrap();
+
+        let mutation = apply_removal(&mut catalog, Some(3), 2)
+            .unwrap()
+            .expect("existing middle property");
+
+        assert_eq!(mutation.records.len(), 3);
+        assert_eq!(mutation.owner_head, None);
+        assert_eq!(mutation.freed_record_id, Some(4));
+        assert!(!catalog.records.contains_key(&4));
+        assert_eq!(catalog.records[&3].next, Some(5));
+        assert_eq!(catalog.records[&5].previous, Some(3));
+        assert_eq!(catalog.record_for_key(Some(3), 2), None);
+    }
+
+    #[test]
+    fn removal_reports_chain_unlinking_and_dynamic_reclamation() {
         let sole = PropertyRecord {
             neo4j_id: 3,
             previous: None,
@@ -2136,15 +2245,25 @@ mod tests {
         let mut catalog = PropertyCatalog::default();
         catalog.insert_chain(vec![sole, dynamic]).unwrap();
 
-        assert!(apply_inline_removal(&mut catalog, Some(3), 1)
-            .unwrap_err()
-            .contains("chain unlinking"));
-        assert!(apply_inline_removal(&mut catalog, Some(4), 2)
-            .unwrap_err()
-            .contains("dynamic record reclamation"));
-        assert!(apply_inline_removal(&mut catalog, Some(4), 99)
+        let sole = apply_removal(&mut catalog, Some(3), 1)
             .unwrap()
-            .is_none());
+            .expect("existing sole property");
+        assert_eq!(sole.owner_head, Some(None));
+        assert_eq!(sole.freed_record_id, Some(3));
+
+        let dynamic = apply_removal(&mut catalog, Some(4), 2)
+            .unwrap()
+            .expect("existing dynamic property");
+        assert_eq!(dynamic.owner_head, None);
+        assert_eq!(dynamic.freed_record_id, None);
+        assert_eq!(
+            dynamic.dynamic,
+            Some(DynamicPropertyReference {
+                kind: DynamicPropertyKind::String,
+                first_record_id: 7,
+            })
+        );
+        assert!(apply_removal(&mut catalog, Some(4), 99).unwrap().is_none());
     }
 
     #[test]
