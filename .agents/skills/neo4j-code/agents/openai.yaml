@@ -1,0 +1,4 @@
+interface:
+  display_name: "Neo4j Code"
+  short_description: "Navigate Neo4j source code for compatible implementations"
+  default_prompt: "Use $neo4j-code to find the relevant Neo4j implementation and tests for this littlegraph change."
