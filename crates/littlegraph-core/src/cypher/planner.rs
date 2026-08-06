@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use crate::cypher::ast::{
-    CallSubquery, MatchClause, Operand, OrderItem, Pattern, Predicate, Query, ReturnExpression,
-    ReturnItem, ReturnProjection, RowCount, UnwindClause, WithProjection,
+    CallSubquery, Expression, MatchClause, Operand, OrderItem, Pattern, Predicate, ProcedureCall,
+    Query, ReturnExpression, ReturnItem, ReturnProjection, RowCount, UnwindClause, WithProjection,
 };
+use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureMode};
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +19,9 @@ pub struct Plan {
     pub extra_matches: Vec<MatchClause>,
     pub unwinds: Vec<UnwindClause>,
     pub post_unwind_matches: Vec<MatchClause>,
+    pub procedure_calls: Vec<PlannedProcedureCall>,
+    pub post_procedure_unwinds: Vec<UnwindClause>,
+    pub post_procedure_matches: Vec<MatchClause>,
     pub with: Option<PlannedWithProjection>,
     pub with_predicate: Option<Predicate>,
     pub with_order_by: Vec<OrderItem>,
@@ -25,6 +29,9 @@ pub struct Plan {
     pub with_limit: Option<RowCount>,
     pub post_with_unwinds: Vec<UnwindClause>,
     pub post_with_matches: Vec<MatchClause>,
+    pub post_with_procedure_calls: Vec<PlannedProcedureCall>,
+    pub post_with_procedure_unwinds: Vec<UnwindClause>,
+    pub post_with_procedure_matches: Vec<MatchClause>,
     pub post_with_with: Option<PlannedWithProjection>,
     pub post_with_with_predicate: Option<Predicate>,
     pub post_with_with_order_by: Vec<OrderItem>,
@@ -32,6 +39,9 @@ pub struct Plan {
     pub post_with_with_limit: Option<RowCount>,
     pub post_with_with_unwinds: Vec<UnwindClause>,
     pub post_with_with_matches: Vec<MatchClause>,
+    pub post_with_with_procedure_calls: Vec<PlannedProcedureCall>,
+    pub post_with_with_procedure_unwinds: Vec<UnwindClause>,
+    pub post_with_with_procedure_matches: Vec<MatchClause>,
     pub post_with_with_calls: Vec<PlannedCallSubquery>,
     pub calls: Vec<PlannedCallSubquery>,
     pub post_call_unwinds: Vec<UnwindClause>,
@@ -49,6 +59,89 @@ pub struct Plan {
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
     pub bound_variables: Vec<String>,
+}
+
+#[cfg(test)]
+mod procedure_planner_tests {
+    use super::plan;
+    use crate::cypher::parser::parse_query;
+    use crate::error::Error;
+
+    #[test]
+    fn plans_ping_outputs_and_validates_signature() {
+        let standalone =
+            plan(parse_query("CALL db.ping()").expect("parse call")).expect("plan standalone call");
+        assert_eq!(standalone.procedure_calls[0].name, "db.ping");
+        assert_eq!(standalone.returns.len(), 1);
+
+        let aliased =
+            plan(parse_query("CALL db.ping() YIELD success AS ok RETURN ok").expect("parse call"))
+                .expect("plan aliased call");
+        assert_eq!(aliased.procedure_calls[0].yields[0].binding, "ok");
+
+        assert!(matches!(
+            plan(parse_query("CALL db.ping(1)").expect("parse call")),
+            Err(Error::InvalidProcedureCall { .. })
+        ));
+        assert!(matches!(
+            plan(parse_query("CALL db.ping() YIELD missing RETURN missing").expect("parse call")),
+            Err(Error::InvalidProcedureCall { .. })
+        ));
+
+        let after_with = plan(
+            parse_query("UNWIND [1] AS n WITH n CALL db.ping() YIELD success RETURN n, success")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_with.post_with_procedure_calls[0].name, "db.ping");
+
+        let after_call = plan(
+            parse_query(
+                "CALL db.ping() YIELD success AS ok UNWIND [1, 2] AS n \
+                 MATCH (person) RETURN n, ok, person",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_call.post_procedure_unwinds[0].variable, "n");
+        assert_eq!(after_call.post_procedure_matches.len(), 1);
+        assert!(after_call.bound_variables.contains(&"ok".to_owned()));
+        assert!(after_call.bound_variables.contains(&"n".to_owned()));
+        assert!(after_call.bound_variables.contains(&"person".to_owned()));
+
+        let write_after_with =
+            plan(parse_query("UNWIND [1] AS n WITH n CALL db.createLabel('Late')").unwrap())
+                .unwrap();
+        assert_eq!(
+            write_after_with.post_with_procedure_calls[0].mode,
+            crate::cypher::procedure::ProcedureMode::Write
+        );
+
+        let write_after_second_with = plan(
+            parse_query("UNWIND [1] AS n WITH n WITH n CALL db.createProperty('Later') RETURN n")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            write_after_second_with.post_with_with_procedure_calls[0].mode,
+            crate::cypher::procedure::ProcedureMode::Write
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedProcedureCall {
+    pub name: String,
+    pub mode: ProcedureMode,
+    pub arguments: Vec<Expression>,
+    pub yields: Vec<PlannedProcedureYield>,
+    pub predicate: Option<Predicate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedProcedureYield {
+    pub field: String,
+    pub binding: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,13 +179,21 @@ pub fn plan(query: Query) -> Result<Plan> {
     let unwind_bound_variables = plan_unwinds(&query.unwinds, &match_bound_variables)?;
     let unwind_bound_variables =
         collect_match_bound_variables_from(&query.post_unwind_matches, unwind_bound_variables)?;
+    let (procedure_calls, procedure_bound_variables) =
+        plan_procedure_calls(&query.procedure_calls, &unwind_bound_variables)?;
+    let post_procedure_unwind_bound_variables =
+        plan_unwinds(&query.post_procedure_unwinds, &procedure_bound_variables)?;
+    let post_procedure_bound_variables = collect_match_bound_variables_from(
+        &query.post_procedure_matches,
+        post_procedure_unwind_bound_variables.clone(),
+    )?;
     let (with, bound_variables) = plan_with_projection(
         query.with.as_ref(),
         query.with_predicate.as_ref(),
         &query.with_order_by,
         query.with_skip.as_ref(),
         query.with_limit.as_ref(),
-        &unwind_bound_variables,
+        &post_procedure_bound_variables,
     )?;
     let post_with_unwind_bound_variables =
         plan_unwinds(&query.post_with_unwinds, &bound_variables)?;
@@ -100,8 +201,20 @@ pub fn plan(query: Query) -> Result<Plan> {
         &query.post_with_matches,
         post_with_unwind_bound_variables.clone(),
     )?;
+    let (post_with_procedure_calls, post_with_procedure_bound_variables) = plan_procedure_calls(
+        &query.post_with_procedure_calls,
+        &post_with_match_bound_variables,
+    )?;
+    let post_with_procedure_unwind_bound_variables = plan_unwinds(
+        &query.post_with_procedure_unwinds,
+        &post_with_procedure_bound_variables,
+    )?;
+    let post_with_procedure_bound_variables = collect_match_bound_variables_from(
+        &query.post_with_procedure_matches,
+        post_with_procedure_unwind_bound_variables.clone(),
+    )?;
     let (calls, after_first_call_bound_variables) =
-        plan_call_subqueries(&query.calls, &post_with_match_bound_variables)?;
+        plan_call_subqueries(&query.calls, &post_with_procedure_bound_variables)?;
     let (post_with_with, post_with_with_bound_variables) = plan_with_projection(
         query.post_with_with.as_ref(),
         query.post_with_with_predicate.as_ref(),
@@ -114,12 +227,24 @@ pub fn plan(query: Query) -> Result<Plan> {
         &query.post_with_with_unwinds,
         &post_with_with_bound_variables,
     )?;
-    let bound_variables = collect_match_bound_variables_from(
+    let post_second_with_match_bound_variables = collect_match_bound_variables_from(
         &query.post_with_with_matches,
         post_with_with_unwind_bound_variables.clone(),
     )?;
-    let (post_with_with_calls, after_call_bound_variables) =
-        plan_call_subqueries(&query.post_with_with_calls, &bound_variables)?;
+    let (post_with_with_procedure_calls, bound_variables) = plan_procedure_calls(
+        &query.post_with_with_procedure_calls,
+        &post_second_with_match_bound_variables,
+    )?;
+    let post_with_with_procedure_unwind_bound_variables =
+        plan_unwinds(&query.post_with_with_procedure_unwinds, &bound_variables)?;
+    let post_with_with_procedure_bound_variables = collect_match_bound_variables_from(
+        &query.post_with_with_procedure_matches,
+        post_with_with_procedure_unwind_bound_variables.clone(),
+    )?;
+    let (post_with_with_calls, after_call_bound_variables) = plan_call_subqueries(
+        &query.post_with_with_calls,
+        &post_with_with_procedure_bound_variables,
+    )?;
     let after_call_bound_variables =
         plan_unwinds(&query.post_call_unwinds, &after_call_bound_variables)?;
     let post_call_match_bound_variables = collect_match_bound_variables_from(
@@ -149,16 +274,34 @@ pub fn plan(query: Query) -> Result<Plan> {
         BTreeMap::new(),
     )?;
     validate_match_predicates_from(
+        &query.post_procedure_matches,
+        post_procedure_unwind_bound_variables,
+        BTreeMap::new(),
+    )?;
+    validate_match_predicates_from(
         &query.post_with_matches,
         post_with_unwind_bound_variables,
-        with_bindings(query.with.as_ref(), &unwind_bound_variables)?,
+        with_bindings(query.with.as_ref(), &procedure_bound_variables)?,
+    )?;
+    validate_match_predicates_from(
+        &query.post_with_procedure_matches,
+        post_with_procedure_unwind_bound_variables,
+        with_bindings(query.with.as_ref(), &post_procedure_bound_variables)?,
     )?;
     validate_match_predicates_from(
         &query.post_with_with_matches,
         post_with_with_unwind_bound_variables,
         with_bindings(
             query.post_with_with.as_ref(),
-            &post_with_match_bound_variables,
+            &after_first_call_bound_variables,
+        )?,
+    )?;
+    validate_match_predicates_from(
+        &query.post_with_with_procedure_matches,
+        post_with_with_procedure_unwind_bound_variables,
+        with_bindings(
+            query.post_with_with.as_ref(),
+            &after_first_call_bound_variables,
         )?,
     )?;
     validate_match_predicates_from(
@@ -175,7 +318,11 @@ pub fn plan(query: Query) -> Result<Plan> {
         )?,
     )?;
 
-    let returns = expand_returns(&query.returns, &bound_variables);
+    let returns = if query.implicit_return {
+        expanded_star_items(&bound_variables)
+    } else {
+        expand_returns(&query.returns, &bound_variables)
+    };
 
     for return_item in &returns {
         validate_return_item(return_item, &bound_variables)?;
@@ -200,6 +347,9 @@ pub fn plan(query: Query) -> Result<Plan> {
         extra_matches: query.extra_matches,
         unwinds: query.unwinds,
         post_unwind_matches: query.post_unwind_matches,
+        procedure_calls,
+        post_procedure_unwinds: query.post_procedure_unwinds,
+        post_procedure_matches: query.post_procedure_matches,
         with,
         with_predicate: query.with_predicate,
         with_order_by: query.with_order_by,
@@ -207,6 +357,9 @@ pub fn plan(query: Query) -> Result<Plan> {
         with_limit: query.with_limit,
         post_with_unwinds: query.post_with_unwinds,
         post_with_matches: query.post_with_matches,
+        post_with_procedure_calls,
+        post_with_procedure_unwinds: query.post_with_procedure_unwinds,
+        post_with_procedure_matches: query.post_with_procedure_matches,
         post_with_with,
         post_with_with_predicate: query.post_with_with_predicate,
         post_with_with_order_by: query.post_with_with_order_by,
@@ -214,6 +367,9 @@ pub fn plan(query: Query) -> Result<Plan> {
         post_with_with_limit: query.post_with_with_limit,
         post_with_with_unwinds: query.post_with_with_unwinds,
         post_with_with_matches: query.post_with_with_matches,
+        post_with_with_procedure_calls,
+        post_with_with_procedure_unwinds: query.post_with_with_procedure_unwinds,
+        post_with_with_procedure_matches: query.post_with_with_procedure_matches,
         post_with_with_calls,
         calls,
         post_call_unwinds: query.post_call_unwinds,
@@ -232,6 +388,113 @@ pub fn plan(query: Query) -> Result<Plan> {
         limit: query.limit,
         bound_variables,
     })
+}
+
+fn plan_procedure_calls(
+    calls: &[ProcedureCall],
+    bound_variables: &[String],
+) -> Result<(Vec<PlannedProcedureCall>, Vec<String>)> {
+    let mut bound_variables = bound_variables.to_vec();
+    let mut planned = Vec::with_capacity(calls.len());
+
+    for call in calls {
+        let signature = resolve_procedure(&call.name)?;
+        if matches!(signature.mode, ProcedureMode::Schema | ProcedureMode::Dbms) {
+            return Err(Error::UnsupportedProcedureMode {
+                name: call.name.clone(),
+                mode: signature.mode.to_string(),
+            });
+        }
+
+        let required = signature
+            .arguments
+            .iter()
+            .filter(|argument| argument.default.is_none())
+            .count();
+        if call.arguments.len() < required || call.arguments.len() > signature.arguments.len() {
+            return Err(Error::InvalidProcedureCall {
+                name: call.name.clone(),
+                message: format!(
+                    "expected {}..={} arguments, received {}",
+                    required,
+                    signature.arguments.len(),
+                    call.arguments.len()
+                ),
+            });
+        }
+        for (argument, expected) in call.arguments.iter().zip(signature.arguments) {
+            validate_expression(argument, &bound_variables)?;
+            if let Expression::Literal(value) = argument {
+                if matches!(value, crate::value::Value::Null) && !expected.nullable {
+                    return Err(Error::InvalidProcedureCall {
+                        name: call.name.clone(),
+                        message: format!("argument `{}` cannot be null", expected.name),
+                    });
+                }
+                if !matches!(value, crate::value::Value::Null)
+                    && !expected.value_type.accepts(value)
+                {
+                    return Err(Error::InvalidProcedureCall {
+                        name: call.name.clone(),
+                        message: format!("argument `{}` has the wrong type", expected.name),
+                    });
+                }
+            }
+        }
+
+        let requested_yields = if call.yields.is_empty() {
+            signature
+                .outputs
+                .iter()
+                .map(|output| (output.name.to_owned(), output.name.to_owned()))
+                .collect::<Vec<_>>()
+        } else {
+            call.yields
+                .iter()
+                .map(|item| (item.field.clone(), item.binding().to_owned()))
+                .collect()
+        };
+        let mut yields = Vec::with_capacity(requested_yields.len());
+        for (field, binding) in requested_yields {
+            if !signature.outputs.iter().any(|output| output.name == field) {
+                return Err(Error::InvalidProcedureCall {
+                    name: call.name.clone(),
+                    message: format!("unknown YIELD field `{field}`"),
+                });
+            }
+            if yields
+                .iter()
+                .any(|item: &PlannedProcedureYield| item.binding == binding)
+            {
+                return Err(Error::InvalidProcedureCall {
+                    name: call.name.clone(),
+                    message: format!("duplicate YIELD binding `{binding}`"),
+                });
+            }
+            if bound_variables.iter().any(|variable| variable == &binding) {
+                return Err(Error::InvalidProcedureCall {
+                    name: call.name.clone(),
+                    message: format!("YIELD binding `{binding}` is already declared"),
+                });
+            }
+            yields.push(PlannedProcedureYield { field, binding });
+        }
+        let mut predicate_variables = bound_variables.clone();
+        predicate_variables.extend(yields.iter().map(|item| item.binding.clone()));
+        if let Some(predicate) = &call.predicate {
+            validate_predicate(predicate, &predicate_variables)?;
+        }
+        bound_variables = predicate_variables;
+        planned.push(PlannedProcedureCall {
+            name: call.name.clone(),
+            mode: signature.mode,
+            arguments: call.arguments.clone(),
+            yields,
+            predicate: call.predicate.clone(),
+        });
+    }
+
+    Ok((planned, bound_variables))
 }
 
 fn plan_call_subqueries(

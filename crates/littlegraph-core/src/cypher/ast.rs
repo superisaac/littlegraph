@@ -136,6 +136,9 @@ pub struct Query {
     pub extra_matches: Vec<MatchClause>,
     pub unwinds: Vec<UnwindClause>,
     pub post_unwind_matches: Vec<MatchClause>,
+    pub procedure_calls: Vec<ProcedureCall>,
+    pub post_procedure_unwinds: Vec<UnwindClause>,
+    pub post_procedure_matches: Vec<MatchClause>,
     pub with: Option<WithProjection>,
     pub with_predicate: Option<Predicate>,
     pub with_order_by: Vec<OrderItem>,
@@ -143,6 +146,9 @@ pub struct Query {
     pub with_limit: Option<RowCount>,
     pub post_with_unwinds: Vec<UnwindClause>,
     pub post_with_matches: Vec<MatchClause>,
+    pub post_with_procedure_calls: Vec<ProcedureCall>,
+    pub post_with_procedure_unwinds: Vec<UnwindClause>,
+    pub post_with_procedure_matches: Vec<MatchClause>,
     pub post_with_with: Option<WithProjection>,
     pub post_with_with_predicate: Option<Predicate>,
     pub post_with_with_order_by: Vec<OrderItem>,
@@ -150,6 +156,9 @@ pub struct Query {
     pub post_with_with_limit: Option<RowCount>,
     pub post_with_with_unwinds: Vec<UnwindClause>,
     pub post_with_with_matches: Vec<MatchClause>,
+    pub post_with_with_procedure_calls: Vec<ProcedureCall>,
+    pub post_with_with_procedure_unwinds: Vec<UnwindClause>,
+    pub post_with_with_procedure_matches: Vec<MatchClause>,
     pub post_with_with_calls: Vec<CallSubquery>,
     pub calls: Vec<CallSubquery>,
     pub post_call_unwinds: Vec<UnwindClause>,
@@ -163,9 +172,30 @@ pub struct Query {
     pub post_call_with_matches: Vec<MatchClause>,
     pub distinct: bool,
     pub returns: ReturnProjection,
+    pub implicit_return: bool,
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcedureCall {
+    pub name: String,
+    pub arguments: Vec<Expression>,
+    pub yields: Vec<ProcedureYield>,
+    pub predicate: Option<Predicate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcedureYield {
+    pub field: String,
+    pub alias: Option<String>,
+}
+
+impl ProcedureYield {
+    pub fn binding(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.field)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

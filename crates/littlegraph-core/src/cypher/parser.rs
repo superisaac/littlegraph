@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use cypher_rs::{
-    BinOp as CypherBinOp, Clause, CreateClause as CypherCreateClause,
-    DeleteClause as CypherDeleteClause, Direction as CypherDirection, Expr, FunctionArguments,
-    Literal, MatchClause as CypherMatchClause, MergeAction as CypherMergeAction,
+    BinOp as CypherBinOp, CallClause as CypherCallClause, Clause,
+    CreateClause as CypherCreateClause, DeleteClause as CypherDeleteClause,
+    Direction as CypherDirection, Expr, FunctionArguments, Literal,
+    MatchClause as CypherMatchClause, MergeAction as CypherMergeAction,
     MergeActionKind as CypherMergeActionKind, MergeClause as CypherMergeClause,
     NodePattern as CypherNodePattern, Pattern as CypherPattern, RelPattern as CypherRelPattern,
     ReturnClause, SetClause as CypherSetClause, SetItem as CypherSetItem, UnOp as CypherUnOp,
@@ -13,10 +14,10 @@ use cypher_rs::{
 use crate::cypher::ast::{
     ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
     Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
-    OrderDirection, OrderItem, Pattern, PatternChain, Predicate, PropertyPredicate, Query,
-    RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
-    ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator, UnwindClause,
-    WithProjection,
+    OrderDirection, OrderItem, Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield,
+    PropertyPredicate, Query, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
+    ReturnItem, ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
+    UnwindClause, WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -462,8 +463,11 @@ enum Scope {
 enum MatchTarget {
     Initial,
     PostUnwind,
+    PostProcedure,
     PostWith,
+    PostWithProcedure,
     PostSecondWith,
+    PostSecondWithProcedure,
 }
 
 #[derive(Clone, Copy)]
@@ -478,10 +482,20 @@ struct QueryBuilder {
     initial_matches: Vec<MatchClause>,
     unwinds: Vec<UnwindClause>,
     post_unwind_matches: Vec<MatchClause>,
+    procedure_calls: Vec<ProcedureCall>,
+    post_procedure_unwinds: Vec<UnwindClause>,
+    post_procedure_matches: Vec<MatchClause>,
+    saw_procedure_call: bool,
     post_with_unwinds: Vec<UnwindClause>,
     post_with_matches: Vec<MatchClause>,
+    post_with_procedure_calls: Vec<ProcedureCall>,
+    post_with_procedure_unwinds: Vec<UnwindClause>,
+    post_with_procedure_matches: Vec<MatchClause>,
     post_second_with_unwinds: Vec<UnwindClause>,
     post_second_with_matches: Vec<MatchClause>,
+    post_second_with_procedure_calls: Vec<ProcedureCall>,
+    post_second_with_procedure_unwinds: Vec<UnwindClause>,
+    post_second_with_procedure_matches: Vec<MatchClause>,
     with: Option<WithProjection>,
     with_predicate: Option<Predicate>,
     with_order_by: Vec<OrderItem>,
@@ -506,10 +520,20 @@ impl QueryBuilder {
             self.push(clause)?;
         }
 
+        let implicit_return = self.returns.is_none();
+        if implicit_return
+            && self.procedure_calls.is_empty()
+            && self.post_with_procedure_calls.is_empty()
+            && self.post_second_with_procedure_calls.is_empty()
+        {
+            return Err(Error::Parse(
+                "RETURN clause is missing projection".to_string(),
+            ));
+        }
         let returns = self
             .returns
             .take()
-            .ok_or_else(|| Error::Parse("RETURN clause is missing projection".to_string()))?;
+            .unwrap_or_else(|| ReturnProjection::Items(Vec::new()));
         let has_initial_match = !self.initial_matches.is_empty();
         let first_match = self
             .initial_matches
@@ -526,6 +550,9 @@ impl QueryBuilder {
             extra_matches: self.initial_matches.into_iter().skip(1).collect(),
             unwinds: self.unwinds,
             post_unwind_matches: self.post_unwind_matches,
+            procedure_calls: self.procedure_calls,
+            post_procedure_unwinds: self.post_procedure_unwinds,
+            post_procedure_matches: self.post_procedure_matches,
             with: self.with,
             with_predicate: self.with_predicate,
             with_order_by: self.with_order_by,
@@ -533,6 +560,9 @@ impl QueryBuilder {
             with_limit: self.with_limit,
             post_with_unwinds: self.post_with_unwinds,
             post_with_matches: self.post_with_matches,
+            post_with_procedure_calls: self.post_with_procedure_calls,
+            post_with_procedure_unwinds: self.post_with_procedure_unwinds,
+            post_with_procedure_matches: self.post_with_procedure_matches,
             post_with_with: self.second_with,
             post_with_with_predicate: self.second_with_predicate,
             post_with_with_order_by: self.second_with_order_by,
@@ -540,6 +570,9 @@ impl QueryBuilder {
             post_with_with_limit: self.second_with_limit,
             post_with_with_unwinds: self.post_second_with_unwinds,
             post_with_with_matches: self.post_second_with_matches,
+            post_with_with_procedure_calls: self.post_second_with_procedure_calls,
+            post_with_with_procedure_unwinds: self.post_second_with_procedure_unwinds,
+            post_with_with_procedure_matches: self.post_second_with_procedure_matches,
             post_with_with_calls: Vec::new(),
             calls: Vec::new(),
             post_call_unwinds: Vec::new(),
@@ -553,6 +586,7 @@ impl QueryBuilder {
             post_call_with_matches: Vec::new(),
             distinct: self.distinct,
             returns,
+            implicit_return,
             order_by: self.order_by,
             skip: self.skip,
             limit: self.limit,
@@ -580,7 +614,7 @@ impl QueryBuilder {
             )),
             Clause::Start(_) => Err(Error::UnsupportedQueryFeature("START".to_string())),
             Clause::LoadCsv(_) => Err(Error::UnsupportedQueryFeature("LOAD CSV".to_string())),
-            Clause::Call(_) => Err(Error::UnsupportedQueryFeature("CALL".to_string())),
+            Clause::Call(clause) => self.push_procedure_call(clause),
             Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
         }
     }
@@ -590,17 +624,28 @@ impl QueryBuilder {
             return Err(Error::Parse("MATCH cannot appear after RETURN".to_string()));
         }
         let clause = convert_match(clause)?;
-        let (target, matches) = match self.scope {
-            Scope::Initial if self.unwinds.is_empty() => {
+        let (target, matches) = match (self.scope, self.saw_procedure_call) {
+            (Scope::Initial, true) => {
+                (MatchTarget::PostProcedure, &mut self.post_procedure_matches)
+            }
+            (Scope::AfterWith, true) => (
+                MatchTarget::PostWithProcedure,
+                &mut self.post_with_procedure_matches,
+            ),
+            (Scope::AfterSecondWith, true) => (
+                MatchTarget::PostSecondWithProcedure,
+                &mut self.post_second_with_procedure_matches,
+            ),
+            (Scope::Initial, false) if self.unwinds.is_empty() => {
                 (MatchTarget::Initial, &mut self.initial_matches)
             }
-            Scope::Initial => (MatchTarget::PostUnwind, &mut self.post_unwind_matches),
-            Scope::AfterWith => (MatchTarget::PostWith, &mut self.post_with_matches),
-            Scope::AfterSecondWith => (
+            (Scope::Initial, false) => (MatchTarget::PostUnwind, &mut self.post_unwind_matches),
+            (Scope::AfterWith, false) => (MatchTarget::PostWith, &mut self.post_with_matches),
+            (Scope::AfterSecondWith, false) => (
                 MatchTarget::PostSecondWith,
                 &mut self.post_second_with_matches,
             ),
-            Scope::Returned => unreachable!(),
+            (Scope::Returned, _) => unreachable!(),
         };
         matches.push(clause);
         self.predicate_target = Some(PredicateTarget::Match(target, matches.len() - 1));
@@ -612,31 +657,104 @@ impl QueryBuilder {
             expression: convert_expression(clause.expr)?,
             variable: clause.alias,
         };
-        match self.scope {
-            Scope::Initial if !self.post_unwind_matches.is_empty() => {
+        match (self.scope, self.saw_procedure_call) {
+            (Scope::Initial, true) if !self.post_procedure_matches.is_empty() => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "UNWIND after a post-procedure MATCH".to_string(),
+                ));
+            }
+            (Scope::Initial, true) => self.post_procedure_unwinds.push(unwind),
+            (Scope::AfterWith, true) if !self.post_with_procedure_matches.is_empty() => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "UNWIND after a post-procedure MATCH in a WITH scope".to_string(),
+                ));
+            }
+            (Scope::AfterWith, true) => self.post_with_procedure_unwinds.push(unwind),
+            (Scope::AfterSecondWith, true)
+                if !self.post_second_with_procedure_matches.is_empty() =>
+            {
+                return Err(Error::UnsupportedQueryFeature(
+                    "UNWIND after a post-procedure MATCH in a second WITH scope".to_string(),
+                ));
+            }
+            (Scope::AfterSecondWith, true) => self.post_second_with_procedure_unwinds.push(unwind),
+            (Scope::Initial, false) if !self.post_unwind_matches.is_empty() => {
                 return Err(Error::UnsupportedQueryFeature(
                     "UNWIND after a post-UNWIND MATCH".to_string(),
                 ));
             }
-            Scope::Initial => self.unwinds.push(unwind),
-            Scope::AfterWith if !self.post_with_matches.is_empty() => {
+            (Scope::Initial, false) => self.unwinds.push(unwind),
+            (Scope::AfterWith, false) if !self.post_with_matches.is_empty() => {
                 return Err(Error::UnsupportedQueryFeature(
                     "UNWIND after MATCH in a WITH scope".to_string(),
                 ));
             }
-            Scope::AfterWith => self.post_with_unwinds.push(unwind),
-            Scope::AfterSecondWith if !self.post_second_with_matches.is_empty() => {
+            (Scope::AfterWith, false) => self.post_with_unwinds.push(unwind),
+            (Scope::AfterSecondWith, false) if !self.post_second_with_matches.is_empty() => {
                 return Err(Error::UnsupportedQueryFeature(
                     "UNWIND after MATCH in a second WITH scope".to_string(),
                 ));
             }
-            Scope::AfterSecondWith => self.post_second_with_unwinds.push(unwind),
-            Scope::Returned => {
+            (Scope::AfterSecondWith, false) => self.post_second_with_unwinds.push(unwind),
+            (Scope::Returned, _) => {
                 return Err(Error::Parse(
                     "UNWIND cannot appear after RETURN".to_string(),
                 ));
             }
         }
+        self.predicate_target = None;
+        Ok(())
+    }
+
+    fn push_procedure_call(&mut self, clause: CypherCallClause) -> Result<()> {
+        if self.returns.is_some() {
+            return Err(Error::Parse(
+                "procedure CALL cannot appear after RETURN".to_string(),
+            ));
+        }
+        let has_post_procedure_clause = match self.scope {
+            Scope::Initial => {
+                !self.post_procedure_unwinds.is_empty() || !self.post_procedure_matches.is_empty()
+            }
+            Scope::AfterWith => {
+                !self.post_with_procedure_unwinds.is_empty()
+                    || !self.post_with_procedure_matches.is_empty()
+            }
+            Scope::AfterSecondWith => {
+                !self.post_second_with_procedure_unwinds.is_empty()
+                    || !self.post_second_with_procedure_matches.is_empty()
+            }
+            Scope::Returned => false,
+        };
+        if has_post_procedure_clause {
+            return Err(Error::UnsupportedQueryFeature(
+                "procedure CALL after a post-procedure MATCH or UNWIND".to_string(),
+            ));
+        }
+        let call = ProcedureCall {
+            name: clause.name,
+            arguments: clause
+                .arguments
+                .into_iter()
+                .map(convert_expression)
+                .collect::<Result<Vec<_>>>()?,
+            yields: clause
+                .yields
+                .into_iter()
+                .map(|item| ProcedureYield {
+                    field: item.field,
+                    alias: item.alias,
+                })
+                .collect(),
+            predicate: clause.predicate.map(convert_predicate).transpose()?,
+        };
+        match self.scope {
+            Scope::Initial => self.procedure_calls.push(call),
+            Scope::AfterWith => self.post_with_procedure_calls.push(call),
+            Scope::AfterSecondWith => self.post_second_with_procedure_calls.push(call),
+            Scope::Returned => unreachable!(),
+        }
+        self.saw_procedure_call = true;
         self.predicate_target = None;
         Ok(())
     }
@@ -648,8 +766,13 @@ impl QueryBuilder {
                 let matches = match target {
                     MatchTarget::Initial => &mut self.initial_matches,
                     MatchTarget::PostUnwind => &mut self.post_unwind_matches,
+                    MatchTarget::PostProcedure => &mut self.post_procedure_matches,
                     MatchTarget::PostWith => &mut self.post_with_matches,
+                    MatchTarget::PostWithProcedure => &mut self.post_with_procedure_matches,
                     MatchTarget::PostSecondWith => &mut self.post_second_with_matches,
+                    MatchTarget::PostSecondWithProcedure => {
+                        &mut self.post_second_with_procedure_matches
+                    }
                 };
                 matches[index].predicate = Some(predicate);
             }
@@ -691,6 +814,7 @@ impl QueryBuilder {
                 return Err(Error::Parse("WITH cannot appear after RETURN".to_string()));
             }
         }
+        self.saw_procedure_call = false;
         self.predicate_target = Some(PredicateTarget::With(self.scope));
         Ok(())
     }
@@ -1142,5 +1266,68 @@ mod tests {
         };
         assert_eq!(remove.items.len(), 1);
         assert!(matches!(remove.returns, ReturnProjection::Items(ref items) if items.len() == 1));
+    }
+
+    #[test]
+    fn converts_namespaced_procedure_call_yield_and_predicate() {
+        let query = parse_query("CALL db.ping() YIELD success AS ok WHERE ok = true RETURN ok")
+            .expect("parse procedure call");
+
+        assert_eq!(query.procedure_calls.len(), 1);
+        let call = &query.procedure_calls[0];
+        assert_eq!(call.name, "db.ping");
+        assert!(call.arguments.is_empty());
+        assert_eq!(call.yields[0].field, "success");
+        assert_eq!(call.yields[0].alias.as_deref(), Some("ok"));
+        assert!(call.predicate.is_some());
+        assert!(!query.implicit_return);
+    }
+
+    #[test]
+    fn permits_standalone_procedure_call_without_return() {
+        let query = parse_query("CALL db.ping()").expect("parse standalone call");
+
+        assert!(query.implicit_return);
+        assert_eq!(query.procedure_calls[0].name, "db.ping");
+    }
+
+    #[test]
+    fn places_procedure_calls_in_each_with_scope() {
+        let query = parse_query(
+            "UNWIND [1] AS n WITH n CALL db.ping() YIELD success \
+             WITH n, success CALL db.ping() YIELD success AS again \
+             RETURN n, success, again",
+        )
+        .unwrap();
+
+        assert!(query.procedure_calls.is_empty());
+        assert_eq!(query.post_with_procedure_calls[0].name, "db.ping");
+        assert_eq!(
+            query.post_with_with_procedure_calls[0].yields[0].binding(),
+            "again"
+        );
+    }
+
+    #[test]
+    fn places_unwind_and_match_after_procedure_calls() {
+        let query = parse_query(
+            "CALL db.ping() YIELD success UNWIND [1] AS first MATCH (n) \
+             WITH first, success CALL db.ping() YIELD success AS second \
+             UNWIND [2] AS later MATCH (m) RETURN first, later, second",
+        )
+        .unwrap();
+
+        assert_eq!(query.post_procedure_unwinds[0].variable, "first");
+        assert_eq!(query.post_procedure_matches.len(), 1);
+        assert_eq!(query.post_with_procedure_unwinds[0].variable, "later");
+        assert_eq!(query.post_with_procedure_matches.len(), 1);
+
+        assert!(matches!(
+            parse_query(
+                "CALL db.ping() YIELD success UNWIND [1] AS n CALL db.ping() RETURN n"
+            ),
+            Err(crate::Error::UnsupportedQueryFeature(message))
+                if message.contains("procedure CALL after a post-procedure")
+        ));
     }
 }

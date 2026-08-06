@@ -3030,8 +3030,20 @@ struct DynamicPropertyDeletion {
 }
 
 impl StorageInterface for Neo4jWritableStorage {
+    fn database_metadata(&self) -> Option<&crate::storage_interface::DatabaseMetadata> {
+        StorageInterface::database_metadata(&self.storage)
+    }
+
+    fn schema_metadata(&self) -> Option<&crate::storage_interface::SchemaMetadata> {
+        StorageInterface::schema_metadata(&self.storage)
+    }
+
     fn node_ids(&self) -> Vec<NodeId> {
         self.storage.node_ids()
+    }
+
+    fn relationship_ids(&self) -> Vec<RelationshipId> {
+        self.storage.relationship_ids()
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
@@ -3060,6 +3072,26 @@ impl StorageInterface for Neo4jWritableStorage {
 
     fn relationship_by_external_id(&self, external_id: &str) -> Option<RelationshipId> {
         self.storage.relationship_by_external_id(external_id)
+    }
+
+    fn label_tokens(&self) -> Vec<String> {
+        self.storage.public_label_token_names()
+    }
+
+    fn relationship_type_tokens(&self) -> Vec<String> {
+        self.storage.public_relationship_type_token_names()
+    }
+
+    fn property_key_tokens(&self) -> Vec<String> {
+        self.storage.public_property_key_token_names()
+    }
+
+    fn node_property_type(&self, id: NodeId, property_key: &str) -> Option<String> {
+        StorageInterface::node_property_type(&self.storage, id, property_key)
+    }
+
+    fn relationship_property_type(&self, id: RelationshipId, property_key: &str) -> Option<String> {
+        StorageInterface::relationship_property_type(&self.storage, id, property_key)
     }
 }
 
@@ -3927,6 +3959,21 @@ impl TransactionalStorage for Neo4jWritableStorage {
 }
 
 impl WritableStorage for Neo4jWritableStorage {
+    fn ensure_label_token(&mut self, label: &str) -> Result<()> {
+        Neo4jWritableStorage::ensure_label_token(self, label)?;
+        self.finish_mutation(())
+    }
+
+    fn ensure_relationship_type_token(&mut self, relationship_type: &str) -> Result<()> {
+        Neo4jWritableStorage::ensure_relationship_type_token(self, relationship_type)?;
+        self.finish_mutation(())
+    }
+
+    fn ensure_property_key_token(&mut self, property_key: &str) -> Result<()> {
+        Neo4jWritableStorage::ensure_property_key_token(self, property_key)?;
+        self.finish_mutation(())
+    }
+
     fn create_node(&mut self, labels: Vec<String>, properties: Properties) -> Result<NodeId> {
         for label in &labels {
             self.ensure_label_token(label)?;

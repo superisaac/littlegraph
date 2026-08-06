@@ -13,6 +13,9 @@ use crate::cypher::ast::{
     RowCount, ShortestPathMode, StringOperator, StringSliceMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::planner::Plan;
+use crate::cypher::procedure::{
+    resolve as resolve_procedure, ProcedureHandler, ProcedureSignature,
+};
 use crate::error::{Error, Result};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
 use crate::storage_interface::{EmptyEntityLookup, StorageInterface};
@@ -146,6 +149,20 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
         validate_predicate_params(clause.predicate.as_ref(), params)?;
         rows = apply_match_clause(storage, params, rows, clause)?;
     }
+    for call in &plan.procedure_calls {
+        rows = apply_procedure_call(storage, params, rows, call)?;
+    }
+    for unwind in &plan.post_procedure_unwinds {
+        validate_expression_parameter_refs(&unwind.expression, params)?;
+        rows = apply_unwind_clause(storage, params, rows, unwind)?;
+    }
+    for clause in &plan.post_procedure_matches {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
 
     if let Some(with) = &plan.with {
         rows = apply_with_projection(storage, params, rows, with)?;
@@ -155,6 +172,20 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
     }
     for clause in &plan.post_with_matches {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
+    for call in &plan.post_with_procedure_calls {
+        rows = apply_procedure_call(storage, params, rows, call)?;
+    }
+    for unwind in &plan.post_with_procedure_unwinds {
+        validate_expression_parameter_refs(&unwind.expression, params)?;
+        rows = apply_unwind_clause(storage, params, rows, unwind)?;
+    }
+    for clause in &plan.post_with_procedure_matches {
         for pattern in &clause.patterns {
             validate_params(pattern, params)?;
         }
@@ -172,6 +203,20 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
     }
     for clause in &plan.post_with_with_matches {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
+    for call in &plan.post_with_with_procedure_calls {
+        rows = apply_procedure_call(storage, params, rows, call)?;
+    }
+    for unwind in &plan.post_with_with_procedure_unwinds {
+        validate_expression_parameter_refs(&unwind.expression, params)?;
+        rows = apply_unwind_clause(storage, params, rows, unwind)?;
+    }
+    for clause in &plan.post_with_with_procedure_matches {
         for pattern in &clause.patterns {
             validate_params(pattern, params)?;
         }
@@ -234,6 +279,253 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
     apply_limit(storage, &mut rows, plan.limit.as_ref(), params)?;
 
     Ok(QueryResult { columns, rows })
+}
+
+fn apply_procedure_call(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    rows: Vec<Row>,
+    call: &crate::cypher::planner::PlannedProcedureCall,
+) -> Result<Vec<Row>> {
+    let signature = resolve_procedure(&call.name)?;
+    let mut output_rows = Vec::new();
+
+    for row in rows {
+        storage.check_query_control()?;
+        let arguments = evaluate_procedure_arguments(storage, params, &row, call, signature)?;
+
+        let ProcedureHandler::Read(handler) = signature.handler else {
+            return Err(Error::UnsupportedProcedureMode {
+                name: call.name.clone(),
+                mode: signature.mode.to_string(),
+            });
+        };
+        for procedure_row in handler(storage, &arguments)? {
+            storage.check_query_control()?;
+            let procedure_row = procedure_row?;
+            validate_procedure_row(signature, &procedure_row)?;
+            let mut merged = row.clone();
+            for yielded in &call.yields {
+                let value = procedure_row.get(&yielded.field).cloned().ok_or_else(|| {
+                    Error::Execution(format!(
+                        "procedure `{}` did not produce declared field `{}`",
+                        call.name, yielded.field
+                    ))
+                })?;
+                merged.insert(yielded.binding.clone(), Binding::Value(value));
+            }
+            if call.predicate.as_ref().map_or(Ok(true), |predicate| {
+                evaluate_predicate(storage, &merged, predicate, params)
+            })? {
+                output_rows.push(merged);
+            }
+        }
+    }
+
+    Ok(output_rows)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteProcedureStage {
+    Initial,
+    PostWith,
+    PostSecondWith,
+}
+
+pub(crate) struct WriteProcedureInvocations {
+    pub(crate) stage: WriteProcedureStage,
+    pub(crate) arguments_by_call: Vec<Vec<Vec<Value>>>,
+}
+
+pub(crate) fn evaluate_write_procedure_invocations(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    plan: &Plan,
+) -> Result<WriteProcedureInvocations> {
+    storage.check_query_control()?;
+    let match_clauses = plan_match_clauses(plan);
+    for clause in &match_clauses {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+    }
+
+    let mut rows = vec![Row::new()];
+    for clause in &match_clauses {
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
+    for unwind in &plan.unwinds {
+        validate_expression_parameter_refs(&unwind.expression, params)?;
+        rows = apply_unwind_clause(storage, params, rows, unwind)?;
+    }
+    for clause in &plan.post_unwind_matches {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
+
+    if !plan.procedure_calls.is_empty() {
+        return Ok(WriteProcedureInvocations {
+            stage: WriteProcedureStage::Initial,
+            arguments_by_call: evaluate_write_calls(storage, params, &rows, &plan.procedure_calls)?,
+        });
+    }
+
+    if let Some(with) = &plan.with {
+        rows = apply_with_projection(storage, params, rows, with)?;
+    }
+    for unwind in &plan.post_with_unwinds {
+        validate_expression_parameter_refs(&unwind.expression, params)?;
+        rows = apply_unwind_clause(storage, params, rows, unwind)?;
+    }
+    for clause in &plan.post_with_matches {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
+    if !plan.post_with_procedure_calls.is_empty() {
+        return Ok(WriteProcedureInvocations {
+            stage: WriteProcedureStage::PostWith,
+            arguments_by_call: evaluate_write_calls(
+                storage,
+                params,
+                &rows,
+                &plan.post_with_procedure_calls,
+            )?,
+        });
+    }
+
+    if let Some(with) = &plan.post_with_with {
+        rows = apply_with_projection(storage, params, rows, with)?;
+    }
+    for unwind in &plan.post_with_with_unwinds {
+        validate_expression_parameter_refs(&unwind.expression, params)?;
+        rows = apply_unwind_clause(storage, params, rows, unwind)?;
+    }
+    for clause in &plan.post_with_with_matches {
+        for pattern in &clause.patterns {
+            validate_params(pattern, params)?;
+        }
+        validate_predicate_params(clause.predicate.as_ref(), params)?;
+        rows = apply_match_clause(storage, params, rows, clause)?;
+    }
+    if !plan.post_with_with_procedure_calls.is_empty() {
+        return Ok(WriteProcedureInvocations {
+            stage: WriteProcedureStage::PostSecondWith,
+            arguments_by_call: evaluate_write_calls(
+                storage,
+                params,
+                &rows,
+                &plan.post_with_with_procedure_calls,
+            )?,
+        });
+    }
+
+    Err(Error::Execution(
+        "write procedure query has no WRITE call stage".to_owned(),
+    ))
+}
+
+fn evaluate_write_calls(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    rows: &[Row],
+    calls: &[crate::cypher::planner::PlannedProcedureCall],
+) -> Result<Vec<Vec<Vec<Value>>>> {
+    calls
+        .iter()
+        .map(|call| {
+            let signature = resolve_procedure(&call.name)?;
+            rows.iter()
+                .map(|row| {
+                    storage.check_query_control()?;
+                    evaluate_procedure_arguments(storage, params, row, call, signature)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn evaluate_procedure_arguments(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    row: &Row,
+    call: &crate::cypher::planner::PlannedProcedureCall,
+    signature: &ProcedureSignature,
+) -> Result<Vec<Value>> {
+    storage.check_query_control()?;
+    let mut arguments = call
+        .arguments
+        .iter()
+        .map(|argument| evaluate_row_expression(storage, row, argument, params))
+        .collect::<Result<Vec<_>>>()?;
+    for argument in signature.arguments.iter().skip(arguments.len()) {
+        arguments.push(
+            argument
+                .default
+                .map(|default| default.value())
+                .ok_or_else(|| Error::InvalidProcedureCall {
+                    name: call.name.clone(),
+                    message: format!("missing argument `{}`", argument.name),
+                })?,
+        );
+    }
+    for (value, expected) in arguments.iter().zip(signature.arguments) {
+        if matches!(value, Value::Null) && !expected.nullable {
+            return Err(Error::InvalidProcedureCall {
+                name: call.name.clone(),
+                message: format!("argument `{}` cannot be null", expected.name),
+            });
+        }
+        if !matches!(value, Value::Null) && !expected.value_type.accepts(value) {
+            return Err(Error::InvalidProcedureCall {
+                name: call.name.clone(),
+                message: format!("argument `{}` has the wrong type", expected.name),
+            });
+        }
+    }
+    Ok(arguments)
+}
+
+fn validate_procedure_row(
+    signature: &ProcedureSignature,
+    row: &BTreeMap<String, Value>,
+) -> Result<()> {
+    for output in signature.outputs {
+        let value = row.get(output.name).ok_or_else(|| {
+            Error::Execution(format!(
+                "procedure `{}` did not produce declared field `{}`",
+                signature.name, output.name
+            ))
+        })?;
+        if matches!(value, Value::Null) && !output.nullable {
+            return Err(Error::Execution(format!(
+                "procedure `{}` produced null for non-null field `{}`",
+                signature.name, output.name
+            )));
+        }
+        if !matches!(value, Value::Null) && !output.value_type.accepts(value) {
+            return Err(Error::Execution(format!(
+                "procedure `{}` produced the wrong type for field `{}`",
+                signature.name, output.name
+            )));
+        }
+    }
+    if let Some(field) = row
+        .keys()
+        .find(|field| !signature.outputs.iter().any(|output| output.name == *field))
+    {
+        return Err(Error::Execution(format!(
+            "procedure `{}` produced undeclared field `{field}`",
+            signature.name
+        )));
+    }
+    Ok(())
 }
 
 fn apply_call_subquery(
@@ -6136,6 +6428,10 @@ mod query_control_tests {
         }
 
         fn node_ids(&self) -> Vec<NodeId> {
+            (0..1_024).collect()
+        }
+
+        fn relationship_ids(&self) -> Vec<RelationshipId> {
             Vec::new()
         }
 
@@ -6166,6 +6462,18 @@ mod query_control_tests {
         fn relationship_by_external_id(&self, _external_id: &str) -> Option<RelationshipId> {
             None
         }
+
+        fn label_tokens(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn relationship_type_tokens(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn property_key_tokens(&self) -> Vec<String> {
+            Vec::new()
+        }
     }
 
     #[test]
@@ -6182,6 +6490,24 @@ mod query_control_tests {
                 None,
                 Some(&storage),
             ),
+            Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
+        ));
+        assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+
+    #[test]
+    fn interrupts_a_procedure_catalog_scan() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: 10,
+        };
+        let plan = crate::cypher::planner::plan(
+            crate::cypher::parser::parse_query("CALL db.labels()").unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            execute(&storage, plan, &Params::new()),
             Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
         ));
         assert_eq!(storage.checks.get(), storage.cancel_at);
@@ -6510,5 +6836,242 @@ mod query_control_tests {
             Err(Error::Transaction(crate::TransactionErrorKind::Cancelled))
         ));
         assert_eq!(storage.checks.get(), storage.cancel_at);
+    }
+}
+
+#[cfg(test)]
+mod procedure_call_tests {
+    use std::collections::BTreeMap;
+
+    use super::{
+        evaluate_procedure_arguments, execute, validate_procedure_row, ProcedureHandler,
+        ProcedureSignature, Row,
+    };
+    use crate::api::Params;
+    use crate::cypher::ast::Expression;
+    use crate::cypher::parser::parse_query;
+    use crate::cypher::planner::{plan, PlannedProcedureCall};
+    use crate::cypher::procedure::{
+        ProcedureArgument, ProcedureDefault, ProcedureMode, ProcedureOutput, ProcedureRows,
+        ProcedureValueType,
+    };
+    use crate::error::Error;
+    use crate::storage_interface::EmptyEntityLookup;
+    use crate::value::Value;
+
+    fn empty_handler(
+        _storage: &dyn crate::storage_interface::StorageInterface,
+        _arguments: &[Value],
+    ) -> crate::Result<ProcedureRows> {
+        Ok(Box::new(std::iter::empty()))
+    }
+
+    const TEST_ARGUMENTS: &[ProcedureArgument] = &[ProcedureArgument {
+        name: "limit",
+        value_type: ProcedureValueType::Integer,
+        nullable: false,
+        default: Some(ProcedureDefault::Integer(42)),
+    }];
+    const TEST_OUTPUTS: &[ProcedureOutput] = &[ProcedureOutput {
+        name: "value",
+        value_type: ProcedureValueType::Integer,
+        nullable: false,
+    }];
+    const TEST_SIGNATURE: ProcedureSignature = ProcedureSignature {
+        name: "test.contract",
+        mode: ProcedureMode::Read,
+        arguments: TEST_ARGUMENTS,
+        outputs: TEST_OUTPUTS,
+        description: "Test procedure contract.",
+        deprecated_by: None,
+        handler: ProcedureHandler::Read(empty_handler),
+    };
+
+    fn test_call(arguments: Vec<Expression>) -> PlannedProcedureCall {
+        PlannedProcedureCall {
+            name: TEST_SIGNATURE.name.to_owned(),
+            mode: ProcedureMode::Read,
+            arguments,
+            yields: Vec::new(),
+            predicate: None,
+        }
+    }
+
+    #[test]
+    fn executes_ping_as_standalone_and_composed_call() {
+        let standalone = execute(
+            &EmptyEntityLookup,
+            plan(parse_query("CALL db.ping()").expect("parse call")).expect("plan call"),
+            &Params::new(),
+        )
+        .expect("execute call");
+        assert_eq!(standalone.columns, vec!["success"]);
+        assert_eq!(standalone.rows[0].values, vec![Value::Boolean(true)]);
+
+        let composed = execute(
+            &EmptyEntityLookup,
+            plan(
+                parse_query(
+                    "UNWIND [1, 2] AS n CALL db.ping() YIELD success AS ok \
+                     WHERE ok = true RETURN n, ok",
+                )
+                .expect("parse call"),
+            )
+            .expect("plan call"),
+            &Params::new(),
+        )
+        .expect("execute call");
+        assert_eq!(composed.columns, vec!["n", "ok"]);
+        assert_eq!(composed.rows.len(), 2);
+        assert!(composed
+            .rows
+            .iter()
+            .all(|row| row.values[1] == Value::Boolean(true)));
+
+        let unwind_after_call = execute(
+            &EmptyEntityLookup,
+            plan(
+                parse_query(
+                    "CALL db.ping() YIELD success AS ok \
+                     UNWIND [1, 2] AS n RETURN n, ok",
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            &Params::new(),
+        )
+        .unwrap();
+        assert_eq!(unwind_after_call.columns, vec!["n", "ok"]);
+        assert_eq!(unwind_after_call.rows.len(), 2);
+
+        let after_with = execute(
+            &EmptyEntityLookup,
+            plan(
+                parse_query(
+                    "UNWIND [1, 2] AS n WITH n \
+                     CALL db.ping() YIELD success RETURN n, success",
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            &Params::new(),
+        )
+        .unwrap();
+        assert_eq!(after_with.columns, vec!["n", "success"]);
+        assert_eq!(after_with.rows.len(), 2);
+
+        let unwind_after_with_call = execute(
+            &EmptyEntityLookup,
+            plan(
+                parse_query(
+                    "UNWIND [1, 2] AS n WITH n CALL db.ping() YIELD success \
+                     UNWIND ['a', 'b'] AS suffix RETURN n, suffix, success",
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            &Params::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            unwind_after_with_call.columns,
+            vec!["n", "suffix", "success"]
+        );
+        assert_eq!(unwind_after_with_call.rows.len(), 4);
+
+        let after_second_with = execute(
+            &EmptyEntityLookup,
+            plan(
+                parse_query(
+                    "UNWIND [1, 2] AS n WITH n \
+                     CALL db.ping() YIELD success \
+                     WITH n, success CALL db.ping() YIELD success AS again \
+                     RETURN n, success, again",
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            &Params::new(),
+        )
+        .unwrap();
+        assert_eq!(after_second_with.columns, vec!["n", "success", "again"]);
+        assert_eq!(after_second_with.rows.len(), 2);
+        assert!(after_second_with.rows.iter().all(|row| {
+            row.values[1] == Value::Boolean(true) && row.values[2] == Value::Boolean(true)
+        }));
+    }
+
+    #[test]
+    fn applies_defaults_and_validates_runtime_parameter_types() {
+        assert_eq!(
+            evaluate_procedure_arguments(
+                &EmptyEntityLookup,
+                &Params::new(),
+                &Row::new(),
+                &test_call(Vec::new()),
+                &TEST_SIGNATURE,
+            )
+            .unwrap(),
+            vec![Value::Integer(42)]
+        );
+
+        let call = test_call(vec![Expression::Parameter("limit".to_owned())]);
+        let valid = Params::from([("limit".to_owned(), Value::Integer(7))]);
+        assert_eq!(
+            evaluate_procedure_arguments(
+                &EmptyEntityLookup,
+                &valid,
+                &Row::new(),
+                &call,
+                &TEST_SIGNATURE,
+            )
+            .unwrap(),
+            vec![Value::Integer(7)]
+        );
+        let invalid = Params::from([("limit".to_owned(), Value::String("7".to_owned()))]);
+        assert!(matches!(
+            evaluate_procedure_arguments(
+                &EmptyEntityLookup,
+                &invalid,
+                &Row::new(),
+                &call,
+                &TEST_SIGNATURE,
+            ),
+            Err(Error::InvalidProcedureCall { message, .. })
+                if message == "argument `limit` has the wrong type"
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_handler_rows() {
+        validate_procedure_row(
+            &TEST_SIGNATURE,
+            &BTreeMap::from([("value".to_owned(), Value::Integer(1))]),
+        )
+        .unwrap();
+
+        for (row, expected) in [
+            (BTreeMap::new(), "did not produce declared field `value`"),
+            (
+                BTreeMap::from([("value".to_owned(), Value::Null)]),
+                "produced null for non-null field `value`",
+            ),
+            (
+                BTreeMap::from([("value".to_owned(), Value::String("bad".to_owned()))]),
+                "produced the wrong type for field `value`",
+            ),
+            (
+                BTreeMap::from([
+                    ("value".to_owned(), Value::Integer(1)),
+                    ("extra".to_owned(), Value::Boolean(true)),
+                ]),
+                "produced undeclared field `extra`",
+            ),
+        ] {
+            assert!(matches!(
+                validate_procedure_row(&TEST_SIGNATURE, &row),
+                Err(Error::Execution(message)) if message.contains(expected)
+            ));
+        }
     }
 }

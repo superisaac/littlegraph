@@ -1,2 +1,5 @@
 /home/zengke/works/littlegraph/tools/neo4j-fixture-generator/src/main/java/GenerateFixture.java
+/home/zengke/works/littlegraph/tools/neo4j-fixture-generator/src/main/java/ProcedureGolden.java
+/home/zengke/works/littlegraph/tools/neo4j-fixture-generator/src/main/java/VerifyMvccDense.java
+/home/zengke/works/littlegraph/tools/neo4j-fixture-generator/src/main/java/VerifyProcedureTokens.java
 /home/zengke/works/littlegraph/tools/neo4j-fixture-generator/src/main/java/VerifyTransactions.java

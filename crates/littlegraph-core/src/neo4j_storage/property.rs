@@ -27,6 +27,9 @@ pub(super) fn load_node_properties(
             &format!("node {} property chain", node.neo4j_id),
         )?;
         node.properties = loaded.properties;
+        catalog
+            .dynamic_array_item_types
+            .extend(loaded.dynamic_array_item_types);
         catalog.insert_chain(loaded.records)?;
     }
     Ok(catalog)
@@ -46,19 +49,45 @@ pub(super) fn load_relationship_properties(
             &format!("relationship {} property chain", relationship.neo4j_id),
         )?;
         relationship.properties = loaded.properties;
+        catalog
+            .dynamic_array_item_types
+            .extend(loaded.dynamic_array_item_types);
         catalog.insert_chain(loaded.records)?;
     }
     Ok(catalog)
 }
 
+pub(super) fn load_schema_properties(
+    database_directory: &Path,
+    format: Neo4jStoreFormat,
+    property_key_tokens: &BTreeMap<u32, String>,
+    heads: &[(u64, u64)],
+) -> Result<Vec<(u64, Properties)>> {
+    let mut loader = PropertyLoader::open(database_directory, format, property_key_tokens)?;
+    heads
+        .iter()
+        .map(|(rule_id, head)| {
+            let loaded = loader.load_chain(
+                Some(*head),
+                &format!("schema rule {rule_id} property chain"),
+            )?;
+            Ok((*rule_id, loaded.properties))
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PropertyCatalog {
     records: BTreeMap<u64, PropertyRecord>,
+    dynamic_array_item_types: BTreeMap<u64, u8>,
 }
 
 impl PropertyCatalog {
     pub(super) fn estimated_heap_bytes(&self) -> Option<usize> {
-        let mut bytes = 0_usize;
+        let mut bytes = self
+            .dynamic_array_item_types
+            .len()
+            .checked_mul(std::mem::size_of::<(u64, u8)>() + 3 * std::mem::size_of::<usize>())?;
         for record in self.records.values() {
             bytes = bytes
                 .checked_add(std::mem::size_of::<u64>())?
@@ -82,6 +111,44 @@ impl PropertyCatalog {
         self.records.remove(&record_id);
     }
 
+    pub(super) fn type_name_for_key(
+        &self,
+        first_record_id: Option<u64>,
+        key_id: u32,
+    ) -> Option<String> {
+        let record = self.record_for_key(first_record_id, key_id)?;
+        let block = record.blocks.iter().find(|block| block.key_id == key_id)?;
+        let scalar = |property_type| match property_type {
+            1 => Some("Boolean"),
+            2 => Some("Byte"),
+            3 => Some("Short"),
+            4 => Some("Char"),
+            5 => Some("Integer"),
+            6 => Some("Long"),
+            7 => Some("Float"),
+            8 => Some("Double"),
+            9 | 11 => Some("String"),
+            _ => None,
+        };
+        if let Some(name) = scalar(block.property_type) {
+            return Some(name.to_owned());
+        }
+        let item_type = match block.property_type {
+            10 => self
+                .dynamic_array_item_types
+                .get(&(block.values[0] >> 28))
+                .copied(),
+            12 => Some(((block.values[0] >> 28) & 0x0f) as u8),
+            _ => None,
+        }?;
+        let name = if item_type == 9 {
+            "String"
+        } else {
+            scalar(item_type)?
+        };
+        Some(format!("{name}Array"))
+    }
+
     fn insert_chain(&mut self, records: Vec<PropertyRecord>) -> Result<()> {
         for record in records {
             let record_id = record.neo4j_id;
@@ -95,7 +162,10 @@ impl PropertyCatalog {
     }
 
     pub(super) fn merge(&mut self, other: Self) -> Result<()> {
-        self.insert_chain(other.records.into_values().collect())
+        self.insert_chain(other.records.into_values().collect())?;
+        self.dynamic_array_item_types
+            .extend(other.dynamic_array_item_types);
+        Ok(())
     }
 
     pub(super) fn record_for_key(
@@ -242,6 +312,13 @@ pub(super) fn apply_fixed_size_update(
         property_type: ((encoded[0] >> 24) & 0x0f) as u8,
         values: encoded,
     };
+    if let (Value::List(values), Some(first_dynamic_id)) = (value, dynamic_array_id) {
+        if let Some(item_type) = array_item_type_for_values(values) {
+            catalog
+                .dynamic_array_item_types
+                .insert(first_dynamic_id, item_type);
+        }
+    }
 
     if let Some(source_id) = existing_record_id {
         let source = catalog
@@ -488,6 +565,7 @@ pub(super) struct PropertyRemoval {
 struct LoadedPropertyChain {
     properties: Properties,
     records: Vec<PropertyRecord>,
+    dynamic_array_item_types: BTreeMap<u64, u8>,
 }
 
 struct PropertyLoader<'a> {
@@ -524,6 +602,7 @@ impl<'a> PropertyLoader<'a> {
     fn load_chain(&mut self, first_id: Option<u64>, context: &str) -> Result<LoadedPropertyChain> {
         let mut properties = Properties::new();
         let mut records = Vec::new();
+        let mut dynamic_array_item_types = BTreeMap::new();
         let mut seen_records = BTreeSet::new();
         let mut current = first_id;
         let mut expected_previous = None;
@@ -571,6 +650,22 @@ impl<'a> PropertyLoader<'a> {
                     ));
                 }
                 let value = self.decode_value(record_id, context, block)?;
+                if block.property_type == 10 {
+                    let first_dynamic_id = block.values[0] >> 28;
+                    let chain_context = format!(
+                        "{context}, property record {record_id}, key {} dynamic array chain",
+                        block.key_id
+                    );
+                    let bytes = self.arrays.read_chain(first_dynamic_id, &chain_context)?;
+                    let item_type = *bytes.first().ok_or_else(|| {
+                        self.arrays.invalid(
+                            first_dynamic_id,
+                            &chain_context,
+                            "dynamic array is empty",
+                        )
+                    })?;
+                    dynamic_array_item_types.insert(first_dynamic_id, item_type);
+                }
                 properties.insert(key.clone(), value);
             }
             expected_previous = Some(record_id);
@@ -580,6 +675,7 @@ impl<'a> PropertyLoader<'a> {
         Ok(LoadedPropertyChain {
             properties,
             records,
+            dynamic_array_item_types,
         })
     }
 
@@ -1367,6 +1463,28 @@ fn decode_numeric_values(
     Ok(Value::List(values))
 }
 
+fn array_item_type_for_values(values: &[Value]) -> Option<u8> {
+    match values.first()? {
+        Value::Boolean(_)
+            if values
+                .iter()
+                .all(|value| matches!(value, Value::Boolean(_))) =>
+        {
+            Some(1)
+        }
+        Value::Integer(_)
+            if values
+                .iter()
+                .all(|value| matches!(value, Value::Integer(_))) =>
+        {
+            Some(6)
+        }
+        Value::Float(_) if values.iter().all(|value| matches!(value, Value::Float(_))) => Some(8),
+        Value::String(_) if values.iter().all(|value| matches!(value, Value::String(_))) => Some(9),
+        _ => None,
+    }
+}
+
 fn write_block_bits(blocks: &mut [u64], offset: usize, width: usize, value: u64) {
     for bit in 0..width {
         blocks[(offset + bit) / 64] |= ((value >> bit) & 1) << ((offset + bit) % 64);
@@ -1419,6 +1537,67 @@ fn invalid_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_physical_scalar_and_array_type_names() {
+        let dynamic_array_id = 11;
+        let mut catalog = PropertyCatalog {
+            records: BTreeMap::from([(
+                4,
+                PropertyRecord {
+                    neo4j_id: 4,
+                    previous: None,
+                    next: None,
+                    blocks: vec![
+                        Block {
+                            key_id: 1,
+                            property_type: 2,
+                            values: vec![1 | (2 << 24)],
+                        },
+                        Block {
+                            key_id: 2,
+                            property_type: 7,
+                            values: vec![2 | (7 << 24)],
+                        },
+                        Block {
+                            key_id: 3,
+                            property_type: 10,
+                            values: vec![3 | (10 << 24) | (dynamic_array_id << 28)],
+                        },
+                        Block {
+                            key_id: 4,
+                            property_type: 12,
+                            values: vec![4 | (12 << 24) | (3 << 28)],
+                        },
+                    ],
+                },
+            )]),
+            dynamic_array_item_types: BTreeMap::from([(dynamic_array_id, 5)]),
+        };
+
+        assert_eq!(
+            catalog.type_name_for_key(Some(4), 1).as_deref(),
+            Some("Byte")
+        );
+        assert_eq!(
+            catalog.type_name_for_key(Some(4), 2).as_deref(),
+            Some("Float")
+        );
+        assert_eq!(
+            catalog.type_name_for_key(Some(4), 3).as_deref(),
+            Some("IntegerArray")
+        );
+        assert_eq!(
+            catalog.type_name_for_key(Some(4), 4).as_deref(),
+            Some("ShortArray")
+        );
+
+        catalog.dynamic_array_item_types.insert(dynamic_array_id, 9);
+        assert_eq!(
+            catalog.type_name_for_key(Some(4), 3).as_deref(),
+            Some("StringArray")
+        );
+    }
 
     fn value_block(key: u32, property_type: u8, value: u64) -> u64 {
         key as u64 | (property_type as u64) << 24 | value << 28

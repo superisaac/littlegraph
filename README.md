@@ -15,6 +15,7 @@ is using it, and keep a backup before using writable mode.
 - Supports nodes, relationships, labels, relationship types, and properties.
 - Supports common openCypher queries and restricted `CREATE`, node `MERGE`,
   `SET`, `REMOVE`, and `DELETE` updates.
+- Supports a bounded set of Neo4j-compatible built-in `CALL` procedures.
 - Provides auto-commit transactions, explicit transactions, savepoints,
   timeouts, cancellation, and workspace limits.
 - Includes an embeddable Rust library, an interactive REPL, and a Cypher script
@@ -178,6 +179,7 @@ See the current syntax notes and known gaps:
 
 - [docs/unimplemented-syntax-features.md](docs/unimplemented-syntax-features.md)
 - [docs/opencypher-unsupported.md](docs/opencypher-unsupported.md)
+- [docs/neo4j-procedures.md](docs/neo4j-procedures.md)
 
 ## Repository Layout
 

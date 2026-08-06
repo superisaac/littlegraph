@@ -161,6 +161,14 @@ pub enum Error {
     UnsupportedWriteQuery(String),
     #[error("invalid query: {0}")]
     Validation(String),
+    #[error("unknown procedure: {name}")]
+    UnknownProcedure { name: String },
+    #[error("procedure `{name}` is deferred: {reason}")]
+    DeferredProcedure { name: String, reason: String },
+    #[error("invalid call to procedure `{name}`: {message}")]
+    InvalidProcedureCall { name: String, message: String },
+    #[error("procedure mode is not supported for `{name}`: {mode}")]
+    UnsupportedProcedureMode { name: String, mode: String },
     #[error("query execution failed: {0}")]
     Execution(String),
     #[error("transaction error: {0}")]

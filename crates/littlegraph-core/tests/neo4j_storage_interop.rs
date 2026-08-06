@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use littlegraph_core::{Error, Graph, Params, TransactionErrorKind, Value};
+use chrono::DateTime;
+use littlegraph_core::{Error, Graph, Params, QueryResult, TransactionErrorKind, Value};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 fn copy_directory(source: &Path, target: &Path) {
     fs::create_dir_all(target).unwrap();
@@ -33,6 +35,603 @@ fn opens_real_neo4j_fixture() {
     assert_eq!(result.rows[0].values[0], Value::String("Alice".to_owned()));
     assert_eq!(result.rows[0].values[1], Value::Integer(2000));
     assert_eq!(result.rows[59].values[2], Value::Integer(59));
+}
+
+fn procedure_strings(graph: &mut Graph, query: &str, column: &str) -> Vec<String> {
+    let result = graph.query(query, Params::new()).unwrap();
+    assert_eq!(result.columns, [column]);
+    result
+        .rows
+        .into_iter()
+        .map(|row| match row.values.as_slice() {
+            [Value::String(value)] => value.clone(),
+            values => panic!("expected one string procedure value, got {values:?}"),
+        })
+        .collect()
+}
+
+fn property_schema_key(row: &[Value], property_index: usize) -> (String, String) {
+    let Value::String(entity_type) = &row[0] else {
+        panic!("expected string schema entity type")
+    };
+    let Value::String(property_name) = &row[property_index] else {
+        panic!("expected string schema property name")
+    };
+    (entity_type.clone(), property_name.clone())
+}
+
+fn value_json(value: Value) -> JsonValue {
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Boolean(value) => JsonValue::Bool(value),
+        Value::Integer(value) => JsonValue::Number(value.into()),
+        Value::Float(value) => {
+            JsonValue::Number(serde_json::Number::from_f64(value).expect("finite procedure float"))
+        }
+        Value::String(value) => JsonValue::String(value),
+        Value::List(values) => JsonValue::Array(values.into_iter().map(value_json).collect()),
+        Value::Map(values) => JsonValue::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, value_json(value)))
+                .collect(),
+        ),
+        value => panic!("unexpected entity in scalar procedure result: {value:?}"),
+    }
+}
+
+fn normalized_result(mut result: QueryResult, property_index: Option<usize>) -> JsonValue {
+    if let Some(property_index) = property_index {
+        result
+            .rows
+            .sort_by_key(|row| property_schema_key(&row.values, property_index));
+    }
+    json!({
+        "columns": result.columns,
+        "rows": result
+            .rows
+            .into_iter()
+            .map(|row| row.values.into_iter().map(value_json).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn properties_json(properties: &std::collections::BTreeMap<String, Value>) -> JsonValue {
+    JsonValue::Object(
+        properties
+            .iter()
+            .map(|(key, value)| (key.clone(), value_json(value.clone())))
+            .collect::<JsonMap<_, _>>(),
+    )
+}
+
+fn normalized_schema_node_properties(
+    properties: &std::collections::BTreeMap<String, Value>,
+) -> JsonValue {
+    let mut properties = properties.clone();
+    for key in ["indexes", "constraints"] {
+        if let Some(Value::List(values)) = properties.get_mut(key) {
+            values.sort_by_key(|value| match value {
+                Value::String(value) => value.clone(),
+                value => panic!("expected schema metadata string, got {value:?}"),
+            });
+        }
+    }
+    properties_json(&properties)
+}
+
+fn normalized_visualization(result: QueryResult) -> JsonValue {
+    let columns = result.columns;
+    let [Value::List(nodes), Value::List(relationships)] = result.rows[0].values.as_slice() else {
+        panic!("expected virtual schema graph")
+    };
+    let node_names = nodes
+        .iter()
+        .map(|value| match value {
+            Value::Node(node) => (
+                node.id.clone(),
+                node.labels
+                    .first()
+                    .expect("virtual schema node label")
+                    .clone(),
+            ),
+            value => panic!("expected virtual schema node, got {value:?}"),
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut normalized_nodes = nodes
+        .iter()
+        .map(|value| match value {
+            Value::Node(node) => json!({
+                "name": node_names[&node.id],
+                "labels": node.labels,
+                "properties": normalized_schema_node_properties(&node.properties),
+            }),
+            _ => unreachable!(),
+        })
+        .collect::<Vec<_>>();
+    normalized_nodes.sort_by_key(|node| node["name"].as_str().unwrap().to_owned());
+    let mut normalized_relationships = relationships
+        .iter()
+        .map(|value| match value {
+            Value::Relationship(relationship) => json!({
+                "type": relationship.r#type,
+                "start": node_names[&relationship.start],
+                "end": node_names[&relationship.end],
+                "properties": properties_json(&relationship.properties),
+            }),
+            value => panic!("expected virtual schema relationship, got {value:?}"),
+        })
+        .collect::<Vec<_>>();
+    normalized_relationships.sort_by_key(|relationship| {
+        (
+            relationship["type"].as_str().unwrap().to_owned(),
+            relationship["start"].as_str().unwrap().to_owned(),
+            relationship["end"].as_str().unwrap().to_owned(),
+        )
+    });
+    json!({
+        "columns": columns,
+        "rows": [[normalized_nodes, normalized_relationships]],
+    })
+}
+
+fn assert_matches_neo4j_procedure_golden(graph: &mut Graph, database: &Path) {
+    let golden_path = database
+        .ancestors()
+        .nth(3)
+        .expect("Neo4j home above data/databases/<database>")
+        .join("procedure-golden.json");
+    let golden: JsonValue = serde_json::from_slice(
+        &fs::read(&golden_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", golden_path.display())),
+    )
+    .expect("parse Neo4j procedure golden");
+    let version = golden["version"]
+        .as_u64()
+        .expect("procedure golden version must be an integer");
+    assert!((1..=2).contains(&version));
+    for (procedure, property_index) in [
+        ("db.ping", None),
+        ("db.labels", None),
+        ("db.relationshipTypes", None),
+        ("db.propertyKeys", None),
+        ("db.schema.nodeTypeProperties", Some(2)),
+        ("db.schema.relTypeProperties", Some(1)),
+        ("db.info", None),
+    ] {
+        let actual = graph
+            .query(&format!("CALL {procedure}()"), Params::new())
+            .unwrap();
+        assert_eq!(
+            normalized_result(actual, property_index),
+            golden["procedures"][procedure],
+            "Neo4j golden mismatch for {procedure}"
+        );
+    }
+    let visualization = graph
+        .query("CALL db.schema.visualization()", Params::new())
+        .unwrap();
+    assert_eq!(
+        normalized_visualization(visualization),
+        golden["procedures"]["db.schema.visualization"],
+        "Neo4j golden mismatch for db.schema.visualization"
+    );
+    if version >= 2 {
+        let rejected_queries = golden["rejectedQueries"]
+            .as_object()
+            .expect("procedure golden v2 must contain rejectedQueries");
+        assert_eq!(rejected_queries.len(), 6);
+        for (name, query) in rejected_queries {
+            let query = query
+                .as_str()
+                .unwrap_or_else(|| panic!("rejected procedure query {name} must be a string"));
+            assert!(
+                graph.query(query, Params::new()).is_err(),
+                "littlegraph accepted Neo4j-rejected procedure case {name}: {query}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a database generated by tools/neo4j-fixture-generator"]
+fn reads_builtin_procedures_from_real_fixture() {
+    let path = std::env::var("NEO4J_REAL_FIXTURE")
+        .expect("NEO4J_REAL_FIXTURE must point to the Neo4j database directory");
+    let mut graph = Graph::open_neo4j(&path).expect("open real Neo4j fixture");
+
+    let ping = graph.query("CALL db.ping()", Params::new()).unwrap();
+    assert_eq!(ping.columns, ["success"]);
+    assert_eq!(ping.rows.len(), 1);
+    assert_eq!(ping.rows[0].values, [Value::Boolean(true)]);
+
+    let mut expected_labels = vec!["Person".to_owned(), "Admin".to_owned()];
+    expected_labels.extend((0..20).map(|index| format!("Label{index}")));
+    expected_labels.push("Target".to_owned());
+    assert_eq!(
+        procedure_strings(&mut graph, "CALL db.labels()", "label"),
+        expected_labels
+    );
+    assert_eq!(
+        procedure_strings(
+            &mut graph,
+            "CALL db.relationshipTypes()",
+            "relationshipType"
+        ),
+        ["KNOWS", "SELF"]
+    );
+    assert_eq!(
+        procedure_strings(&mut graph, "CALL db.propertyKeys()", "propertyKey"),
+        [
+            "name",
+            "email",
+            "age",
+            "active",
+            "score",
+            "byteValue",
+            "shortValue",
+            "integerValue",
+            "charValue",
+            "floatValue",
+            "bio",
+            "emptyBooleans",
+            "emptyBytes",
+            "emptyShorts",
+            "emptyIntegers",
+            "emptyLongs",
+            "emptyFloats",
+            "emptyDoubles",
+            "emptyChars",
+            "emptyStrings",
+            "booleans",
+            "bytes",
+            "shorts",
+            "integers",
+            "chars",
+            "floats",
+            "doubles",
+            "numbers",
+            "tags",
+            "index",
+            "since",
+            "note",
+        ]
+    );
+
+    let node_schema = graph
+        .query("CALL db.schema.nodeTypeProperties()", Params::new())
+        .unwrap();
+    assert_eq!(
+        node_schema.columns,
+        [
+            "nodeType",
+            "nodeLabels",
+            "propertyName",
+            "propertyTypes",
+            "mandatory"
+        ]
+    );
+    let mut node_schema_rows = node_schema
+        .rows
+        .into_iter()
+        .map(|row| row.values)
+        .collect::<Vec<_>>();
+    node_schema_rows.sort_by_key(|row| property_schema_key(row, 2));
+    let admin_person_labels = Value::List(vec![
+        Value::String("Admin".to_owned()),
+        Value::String("Person".to_owned()),
+    ]);
+    let mut expected_node_schema = [
+        ("active", "Boolean"),
+        ("age", "Long"),
+        ("bio", "String"),
+        ("booleans", "BooleanArray"),
+        ("byteValue", "Byte"),
+        ("bytes", "ByteArray"),
+        ("charValue", "Char"),
+        ("chars", "CharArray"),
+        ("doubles", "DoubleArray"),
+        ("email", "String"),
+        ("emptyBooleans", "BooleanArray"),
+        ("emptyBytes", "ByteArray"),
+        ("emptyChars", "CharArray"),
+        ("emptyDoubles", "DoubleArray"),
+        ("emptyFloats", "FloatArray"),
+        ("emptyIntegers", "IntegerArray"),
+        ("emptyLongs", "LongArray"),
+        ("emptyShorts", "ShortArray"),
+        ("emptyStrings", "StringArray"),
+        ("floatValue", "Float"),
+        ("floats", "FloatArray"),
+        ("integerValue", "Integer"),
+        ("integers", "IntegerArray"),
+        ("name", "String"),
+        ("numbers", "LongArray"),
+        ("score", "Double"),
+        ("shortValue", "Short"),
+        ("shorts", "ShortArray"),
+        ("tags", "StringArray"),
+    ]
+    .into_iter()
+    .map(|(property, property_type)| {
+        vec![
+            Value::String(":`Admin`:`Person`".to_owned()),
+            admin_person_labels.clone(),
+            Value::String(property.to_owned()),
+            Value::List(vec![Value::String(property_type.to_owned())]),
+            Value::Boolean(true),
+        ]
+    })
+    .collect::<Vec<_>>();
+    let mut many_labels = (0..20)
+        .map(|index| format!("Label{index}"))
+        .collect::<Vec<_>>();
+    many_labels.sort();
+    expected_node_schema.push(vec![
+        Value::String(
+            many_labels
+                .iter()
+                .map(|label| format!(":`{label}`"))
+                .collect::<String>(),
+        ),
+        Value::List(many_labels.into_iter().map(Value::String).collect()),
+        Value::String("name".to_owned()),
+        Value::List(vec![Value::String("String".to_owned())]),
+        Value::Boolean(true),
+    ]);
+    expected_node_schema.push(vec![
+        Value::String(":`Target`".to_owned()),
+        Value::List(vec![Value::String("Target".to_owned())]),
+        Value::String("index".to_owned()),
+        Value::List(vec![Value::String("Long".to_owned())]),
+        Value::Boolean(true),
+    ]);
+    expected_node_schema.sort_by_key(|row| property_schema_key(row, 2));
+    assert_eq!(node_schema_rows, expected_node_schema);
+
+    let relationship_schema = graph
+        .query("CALL db.schema.relTypeProperties()", Params::new())
+        .unwrap();
+    assert_eq!(
+        relationship_schema.columns,
+        ["relType", "propertyName", "propertyTypes", "mandatory"]
+    );
+    assert_eq!(
+        relationship_schema
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect::<Vec<_>>(),
+        [
+            vec![
+                Value::String(":`KNOWS`".to_owned()),
+                Value::String("since".to_owned()),
+                Value::List(vec![Value::String("Long".to_owned())]),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::String(":`SELF`".to_owned()),
+                Value::String("byteValue".to_owned()),
+                Value::List(vec![Value::String("Byte".to_owned())]),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::String(":`SELF`".to_owned()),
+                Value::String("floatValue".to_owned()),
+                Value::List(vec![Value::String("Float".to_owned())]),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::String(":`SELF`".to_owned()),
+                Value::String("integers".to_owned()),
+                Value::List(vec![Value::String("IntegerArray".to_owned())]),
+                Value::Boolean(true),
+            ],
+            vec![
+                Value::String(":`SELF`".to_owned()),
+                Value::String("note".to_owned()),
+                Value::List(vec![Value::String("String".to_owned())]),
+                Value::Boolean(true),
+            ],
+        ]
+    );
+
+    let visualization = graph
+        .query("CALL db.schema.visualization()", Params::new())
+        .unwrap();
+    assert_eq!(visualization.columns, ["nodes", "relationships"]);
+    assert_eq!(visualization.rows.len(), 1);
+    let [Value::List(nodes), Value::List(relationships)] = visualization.rows[0].values.as_slice()
+    else {
+        panic!("expected one virtual schema graph row")
+    };
+    let node_names = nodes
+        .iter()
+        .map(|value| match value {
+            Value::Node(node) => {
+                let Value::String(name) = &node.properties["name"] else {
+                    panic!("expected virtual-node name")
+                };
+                assert_eq!(node.labels.as_slice(), [name.as_str()]);
+                assert_eq!(node.properties["indexes"], Value::List(Vec::new()));
+                assert_eq!(node.properties["constraints"], Value::List(Vec::new()));
+                (node.id.clone(), name.clone())
+            }
+            value => panic!("expected virtual node, got {value:?}"),
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        node_names.values().cloned().collect::<Vec<_>>(),
+        expected_labels
+    );
+    let mut normalized_relationships = relationships
+        .iter()
+        .map(|value| match value {
+            Value::Relationship(relationship) => {
+                assert_eq!(
+                    relationship.properties["name"],
+                    Value::String(relationship.r#type.clone())
+                );
+                assert_eq!(relationship.properties.len(), 1);
+                (
+                    relationship.r#type.clone(),
+                    node_names[&relationship.start].clone(),
+                    node_names[&relationship.end].clone(),
+                )
+            }
+            value => panic!("expected virtual relationship, got {value:?}"),
+        })
+        .collect::<Vec<_>>();
+    normalized_relationships.sort();
+    assert_eq!(
+        normalized_relationships,
+        [
+            ("KNOWS".to_owned(), "Admin".to_owned(), "Target".to_owned()),
+            ("KNOWS".to_owned(), "Person".to_owned(), "Target".to_owned()),
+            ("SELF".to_owned(), "Admin".to_owned(), "Admin".to_owned()),
+            ("SELF".to_owned(), "Admin".to_owned(), "Person".to_owned()),
+            ("SELF".to_owned(), "Person".to_owned(), "Admin".to_owned()),
+            ("SELF".to_owned(), "Person".to_owned(), "Person".to_owned()),
+        ]
+    );
+
+    let info = graph.query("CALL db.info()", Params::new()).unwrap();
+    assert_eq!(info.columns, ["id", "name", "creationDate"]);
+    assert_eq!(info.rows.len(), 1);
+    let [Value::String(id), Value::String(name), Value::String(creation_date)] =
+        info.rows[0].values.as_slice()
+    else {
+        panic!("expected string database information")
+    };
+    assert_eq!(id.len(), 64);
+    assert!(id
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte)));
+    assert_eq!(
+        name,
+        Path::new(&path).file_name().unwrap().to_str().unwrap()
+    );
+    DateTime::parse_from_rfc3339(creation_date).expect("RFC 3339 creation date");
+    drop(graph);
+
+    let mut reopened = Graph::open_neo4j(&path).expect("reopen real Neo4j fixture");
+    assert_eq!(
+        reopened.query("CALL db.info()", Params::new()).unwrap(),
+        info
+    );
+
+    assert_matches_neo4j_procedure_golden(&mut reopened, Path::new(&path));
+}
+
+#[test]
+#[ignore = "requires a schema database generated by tools/neo4j-fixture-generator"]
+fn reads_schema_rules_for_visualization() {
+    let path = std::env::var("NEO4J_SCHEMA_FIXTURE")
+        .expect("NEO4J_SCHEMA_FIXTURE must point to the Neo4j database directory");
+    let mut graph = Graph::open_neo4j(&path).expect("open schema fixture read-only");
+    let result = graph
+        .query("CALL db.schema.visualization()", Params::new())
+        .expect("visualize schema fixture");
+    let [Value::List(nodes), Value::List(_)] = result.rows[0].values.as_slice() else {
+        panic!("expected virtual schema graph")
+    };
+    let person = nodes
+        .iter()
+        .find_map(|value| match value {
+            Value::Node(node) if node.properties["name"] == Value::String("Person".to_owned()) => {
+                Some(node)
+            }
+            _ => None,
+        })
+        .expect("Person virtual node");
+    assert_eq!(
+        person.properties["indexes"],
+        Value::List(
+            ["name,age", "bio", "score", "bio"]
+                .into_iter()
+                .map(|value| Value::String(value.to_owned()))
+                .collect()
+        )
+    );
+    let Value::List(constraints) = &person.properties["constraints"] else {
+        panic!("expected constraint descriptions")
+    };
+    assert_eq!(constraints.len(), 2);
+    assert!(constraints.iter().any(|constraint| matches!(
+        constraint,
+        Value::String(description)
+            if description.contains("name='person_email'")
+                && description.contains("type='NODE PROPERTY UNIQUENESS'")
+                && description.contains("schema=(:Person {email})")
+    )));
+    assert!(constraints.iter().any(|constraint| matches!(
+        constraint,
+        Value::String(description)
+            if description.contains("name='person_name_score_unique'")
+                && description.contains("type='NODE PROPERTY UNIQUENESS'")
+                && description.contains("schema=(:Person {name, score})")
+    )));
+    assert_matches_neo4j_procedure_golden(&mut graph, Path::new(&path));
+    drop(graph);
+
+    assert!(matches!(
+        Graph::open_neo4j_writable(path),
+        Err(Error::Neo4jStore(
+            littlegraph_core::Neo4jStoreError::UnsupportedWritableStore { .. }
+        ))
+    ));
+}
+
+#[test]
+#[ignore = "requires a database generated by tools/neo4j-fixture-generator"]
+fn creates_procedure_tokens_for_neo4j_reopen() {
+    let source = std::env::var("NEO4J_REAL_FIXTURE")
+        .expect("NEO4J_REAL_FIXTURE must point to the Neo4j database directory");
+    let source = Path::new(&source);
+    let source_data = source.parent().unwrap().parent().unwrap();
+    let source_transactions = source_data
+        .join("transactions")
+        .join(source.file_name().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("data/databases/neo4j");
+    let transactions = directory.path().join("data/transactions/neo4j");
+    copy_directory(source, &database);
+    copy_directory(&source_transactions, &transactions);
+
+    let mut graph = Graph::open_neo4j_writable(&database).expect("open writable token fixture");
+    for query in [
+        "CALL db.createLabel('LittlegraphProcedureLabel')",
+        "CALL db.createRelationshipType('LITTLEGRAPH_PROCEDURE_REL')",
+        "CALL db.createProperty('littlegraphProcedureProperty')",
+    ] {
+        let result = graph.query(query, Params::new()).expect("create token");
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+    }
+    assert!(!procedure_strings(&mut graph, "CALL db.labels()", "label")
+        .contains(&"LittlegraphProcedureLabel".to_owned()));
+    assert!(!procedure_strings(
+        &mut graph,
+        "CALL db.relationshipTypes()",
+        "relationshipType"
+    )
+    .contains(&"LITTLEGRAPH_PROCEDURE_REL".to_owned()));
+    assert!(
+        procedure_strings(&mut graph, "CALL db.propertyKeys()", "propertyKey")
+            .contains(&"littlegraphProcedureProperty".to_owned())
+    );
+    drop(graph);
+
+    let mut reopened = Graph::open_neo4j(&database).expect("reopen token fixture");
+    assert!(
+        procedure_strings(&mut reopened, "CALL db.propertyKeys()", "propertyKey")
+            .contains(&"littlegraphProcedureProperty".to_owned())
+    );
+    drop(reopened);
+
+    if let Ok(output) = std::env::var("NEO4J_TOKEN_OUTPUT") {
+        copy_directory(directory.path(), Path::new(&output));
+    }
 }
 
 #[test]

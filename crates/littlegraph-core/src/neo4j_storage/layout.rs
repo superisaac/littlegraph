@@ -1,6 +1,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use uuid::Uuid;
 
 use crate::error::{Neo4jStoreError, Result};
 
@@ -8,6 +11,7 @@ use super::page;
 
 const METADATA_FILE: &str = "neostore";
 const METADATA_RECORD_SIZE: u64 = 9;
+const EXTERNAL_STORE_ID_FIRST_SLOT: u64 = 0;
 const LEGACY_VERSION_SLOT: u64 = 4;
 const STORE_ID_FIRST_SLOT: u64 = 5;
 const STORE_ID_SLOT_COUNT: usize = 8;
@@ -17,11 +21,12 @@ const LEGACY_STORE_VERSION: u64 = 0xcf1b_bcdc_b7a5_6463;
 const IN_USE: u8 = 1;
 const EMPTY_DYNAMIC_RECORD_SIZE: u32 = 9;
 
-// Relationship groups and indexes are deliberately excluded: the first
-// implementation builds adjacency by scanning relationships and ignores
-// schema/index data.
+// Relationship groups and index-provider files are deliberately excluded:
+// adjacency is built by scanning relationships and schema rules are decoded
+// from the schema and property stores without opening index contents.
 const REQUIRED_STORE_FILES: &[&str] = &[
     METADATA_FILE,
+    "neostore.schemastore.db",
     "neostore.nodestore.db",
     "neostore.nodestore.db.labels",
     "neostore.relationshipstore.db",
@@ -45,10 +50,7 @@ const DYNAMIC_STORE_FILES: &[&str] = &[
     "neostore.labeltokenstore.db.names",
 ];
 
-const WRITABLE_FIXED_STORE_FILES: &[&str] = &[
-    "neostore.schemastore.db",
-    "neostore.relationshipgroupstore.db",
-];
+const WRITABLE_FIXED_STORE_FILES: &[&str] = &["neostore.relationshipgroupstore.db"];
 
 const ID_GENERATOR_STORES: &[(&str, u64)] = &[
     ("neostore.propertystore.db", 0),
@@ -91,10 +93,17 @@ impl Neo4jStoreFormat {
 
 #[derive(Debug, PartialEq, Eq)]
 struct StoreId {
+    creation_time: i64,
     storage_engine: String,
     format_name: String,
     major_version: i8,
     minor_version: i8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoreMetadata {
+    pub(super) external_store_id: [u8; 16],
+    pub(super) creation_time_millis: i64,
 }
 
 pub(super) fn validate(database_directory: &Path) -> Result<Neo4jStoreFormat> {
@@ -156,7 +165,7 @@ pub(super) fn initialize_if_empty(database_directory: &Path) -> Result<bool> {
     }
 
     super::checkpoint::validate_initialization_path(database_directory)?;
-    write_file(&database_directory.join(METADATA_FILE), &empty_metadata())?;
+    write_file(&database_directory.join(METADATA_FILE), &empty_metadata()?)?;
     let dynamic_header = EMPTY_DYNAMIC_RECORD_SIZE.to_be_bytes();
     for file_name in REQUIRED_STORE_FILES.iter().skip(1) {
         let mut bytes = vec![0_u8; page::PAGE_SIZE];
@@ -189,11 +198,27 @@ pub(super) fn initialize_if_empty(database_directory: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn empty_metadata() -> Vec<u8> {
+fn empty_metadata() -> Result<Vec<u8>> {
+    let creation_time: i64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|source| {
+            crate::Error::Validation(format!("system time precedes Unix epoch: {source}"))
+        })?
+        .as_millis()
+        .try_into()
+        .map_err(|_| {
+            crate::Error::Validation("system time exceeds Neo4j timestamp range".to_owned())
+        })?;
+    let external_store_id = *Uuid::new_v4().as_bytes();
+    let random_id = i64::from_be_bytes(external_store_id[..8].try_into().expect("UUID half"));
     let mut store_id = [0_u8; STORE_ID_SIZE];
     let mut position = 0;
     store_id[position] = STORE_ID_SERIALIZATION_VERSION;
-    position += 1 + 16;
+    position += 1;
+    store_id[position..position + 8].copy_from_slice(&creation_time.to_be_bytes());
+    position += 8;
+    store_id[position..position + 8].copy_from_slice(&random_id.to_be_bytes());
+    position += 8;
     store_id[position] = 6;
     position += 1;
     store_id[position..position + 6].copy_from_slice(b"record");
@@ -206,6 +231,12 @@ fn empty_metadata() -> Vec<u8> {
     store_id[position + 1] = 1;
 
     let mut metadata = vec![0_u8; (STORE_ID_FIRST_SLOT as usize + STORE_ID_SLOT_COUNT) * 9];
+    for (index, payload) in external_store_id.chunks_exact(8).enumerate() {
+        let offset =
+            (EXTERNAL_STORE_ID_FIRST_SLOT as usize + index) * METADATA_RECORD_SIZE as usize;
+        metadata[offset] = IN_USE;
+        metadata[offset + 1..offset + 9].copy_from_slice(payload);
+    }
     let legacy_offset = LEGACY_VERSION_SLOT as usize * METADATA_RECORD_SIZE as usize;
     metadata[legacy_offset] = IN_USE;
     metadata[legacy_offset + 1..legacy_offset + 9]
@@ -215,7 +246,7 @@ fn empty_metadata() -> Vec<u8> {
         metadata[offset] = IN_USE;
         metadata[offset + 1..offset + 9].copy_from_slice(payload);
     }
-    metadata
+    Ok(metadata)
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -301,6 +332,35 @@ fn read_store_id(path: &Path) -> Result<StoreId> {
     decode_store_id(path, &serialized)
 }
 
+pub(super) fn read_metadata(database_directory: &Path) -> Result<StoreMetadata> {
+    let path = database_directory.join(METADATA_FILE);
+    let mut file = File::open(&path).map_err(|source| Neo4jStoreError::Read {
+        path: path.clone(),
+        source,
+    })?;
+    let mut external_store_id = [0_u8; 16];
+    for slot_index in 0..2 {
+        let slot = EXTERNAL_STORE_ID_FIRST_SLOT + slot_index as u64;
+        let offset = slot * METADATA_RECORD_SIZE;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|source| Neo4jStoreError::Read {
+                path: path.clone(),
+                source,
+            })?;
+        let mut record = [0_u8; METADATA_RECORD_SIZE as usize];
+        read_exact_at(&mut file, &path, offset, &mut record)?;
+        // Older littlegraph-created stores left these slots unused. Their
+        // zero payload remains a stable legacy identity; new stores always
+        // write the Neo4j-required in-use UUID records.
+        external_store_id[slot_index * 8..(slot_index + 1) * 8].copy_from_slice(&record[1..]);
+    }
+    let store_id = read_store_id(&path)?;
+    Ok(StoreMetadata {
+        external_store_id,
+        creation_time_millis: store_id.creation_time,
+    })
+}
+
 fn read_metadata_payload(file: &mut File, path: &Path, slot: u64) -> Result<[u8; 8]> {
     let offset = slot * METADATA_RECORD_SIZE;
     file.seek(SeekFrom::Start(offset))
@@ -361,13 +421,14 @@ fn decode_store_id(path: &Path, bytes: &[u8; STORE_ID_SIZE]) -> Result<StoreId> 
     }
 
     // StoreId integer fields use Java ByteBuffer's default big-endian order.
-    let _creation_time = cursor.u64()?;
+    let creation_time = cursor.u64()? as i64;
     let _random_id = cursor.u64()?;
     let storage_engine = cursor.string("storage engine")?;
     let format_name = cursor.string("format name")?;
     let major_version = cursor.byte()? as i8;
     let minor_version = cursor.byte()? as i8;
     Ok(StoreId {
+        creation_time,
         storage_engine,
         format_name,
         major_version,
@@ -500,6 +561,11 @@ mod tests {
 
     fn write_metadata(path: &Path, serialized_store_id: &[u8; 64]) {
         let mut bytes = vec![0_u8; (STORE_ID_FIRST_SLOT as usize + STORE_ID_SLOT_COUNT) * 9];
+        for (index, payload) in [0x11_u8; 16].chunks_exact(8).enumerate() {
+            let offset = (EXTERNAL_STORE_ID_FIRST_SLOT as usize + index) * 9;
+            bytes[offset] = IN_USE;
+            bytes[offset + 1..offset + 9].copy_from_slice(payload);
+        }
         let legacy_offset = LEGACY_VERSION_SLOT as usize * 9;
         bytes[legacy_offset] = IN_USE;
         bytes[legacy_offset + 1..legacy_offset + 9]
@@ -526,12 +592,43 @@ mod tests {
         assert_eq!(
             id,
             StoreId {
+                creation_time: 0,
                 storage_engine: "record".to_owned(),
                 format_name: "aligned".to_owned(),
                 major_version: 1,
                 minor_version: 1,
             }
         );
+    }
+
+    #[test]
+    fn metadata_identity_and_creation_time_are_persistent() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(initialize_if_empty(directory.path()).unwrap());
+        let first = read_metadata(directory.path()).unwrap();
+        let second = read_metadata(directory.path()).unwrap();
+
+        assert_eq!(first, second);
+        assert_ne!(first.external_store_id, [0_u8; 16]);
+        assert!(first.creation_time_millis > 0);
+    }
+
+    #[test]
+    fn reads_metadata_for_standard_and_aligned_store_ids() {
+        for format in [b"standard".as_slice(), b"aligned".as_slice()] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut store_id = serialized_store_id(b"record", format, 1, 1);
+            store_id[1..9].copy_from_slice(&1_704_164_645_006_i64.to_be_bytes());
+            write_metadata(&directory.path().join(METADATA_FILE), &store_id);
+
+            assert_eq!(
+                read_metadata(directory.path()).unwrap(),
+                StoreMetadata {
+                    external_store_id: [0x11; 16],
+                    creation_time_millis: 1_704_164_645_006,
+                }
+            );
+        }
     }
 
     #[test]
@@ -550,6 +647,7 @@ mod tests {
             ("aligned", Neo4jStoreFormat::AlignedV5_0),
         ] {
             let id = StoreId {
+                creation_time: 0,
                 storage_engine: "record".to_owned(),
                 format_name: format.to_owned(),
                 major_version: 1,
@@ -566,18 +664,21 @@ mod tests {
     fn rejects_block_high_limit_and_unknown_versions() {
         for id in [
             StoreId {
+                creation_time: 0,
                 storage_engine: "block".to_owned(),
                 format_name: "block".to_owned(),
                 major_version: 1,
                 minor_version: 1,
             },
             StoreId {
+                creation_time: 0,
                 storage_engine: "record".to_owned(),
                 format_name: "high_limit".to_owned(),
                 major_version: 1,
                 minor_version: 1,
             },
             StoreId {
+                creation_time: 0,
                 storage_engine: "record".to_owned(),
                 format_name: "aligned".to_owned(),
                 major_version: 1,
@@ -635,7 +736,7 @@ mod tests {
         assert!(matches!(
             error,
             crate::Error::Neo4jStore(Neo4jStoreError::MissingFile { path })
-                if path.ends_with("neostore.nodestore.db")
+                if path.ends_with("neostore.schemastore.db")
         ));
     }
 }

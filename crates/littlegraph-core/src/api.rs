@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -17,9 +18,10 @@ use crate::cypher::ast::{
     ReturnItem, ReturnProjection, RoundingMode, SetItem, SetStatement, Statement, StringOperator,
     StringSliceMode, TrigonometricMode, TrimMode,
 };
-use crate::cypher::executor::execute;
+use crate::cypher::executor::{evaluate_write_procedure_invocations, execute, WriteProcedureStage};
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
+use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureHandler, ProcedureMode};
 use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
 use crate::neo4j_backend::{Neo4jBackend, Neo4jBackendSavepoint, WorkspaceUsage};
@@ -85,6 +87,8 @@ pub struct Graph {
 struct QueryControl {
     deadline: Option<Instant>,
     cancellation_token: Option<CancellationToken>,
+    max_query_memory_bytes: Option<usize>,
+    query_memory_bytes: Cell<usize>,
 }
 
 impl QueryControl {
@@ -104,6 +108,22 @@ impl QueryControl {
             Ok(())
         }
     }
+
+    fn charge_memory(&self, bytes: usize) -> Result<()> {
+        let total = self
+            .query_memory_bytes
+            .get()
+            .checked_add(bytes)
+            .ok_or(Error::Transaction(TransactionErrorKind::ResourceLimit))?;
+        if self
+            .max_query_memory_bytes
+            .is_some_and(|limit| total > limit)
+        {
+            return Err(Error::Transaction(TransactionErrorKind::ResourceLimit));
+        }
+        self.query_memory_bytes.set(total);
+        Ok(())
+    }
 }
 
 struct ControlledStorage<'a> {
@@ -116,8 +136,25 @@ impl StorageInterface for ControlledStorage<'_> {
         self.control.map_or(Ok(()), QueryControl::check)
     }
 
+    fn charge_query_memory(&self, bytes: usize) -> Result<()> {
+        self.control
+            .map_or(Ok(()), |control| control.charge_memory(bytes))
+    }
+
+    fn database_metadata(&self) -> Option<&crate::storage_interface::DatabaseMetadata> {
+        self.storage.database_metadata()
+    }
+
+    fn schema_metadata(&self) -> Option<&crate::storage_interface::SchemaMetadata> {
+        self.storage.schema_metadata()
+    }
+
     fn node_ids(&self) -> Vec<NodeId> {
         self.storage.node_ids()
+    }
+
+    fn relationship_ids(&self) -> Vec<RelationshipId> {
+        self.storage.relationship_ids()
     }
 
     fn node(&self, id: NodeId) -> Option<&crate::graph_model::Node> {
@@ -147,6 +184,26 @@ impl StorageInterface for ControlledStorage<'_> {
     fn relationship_by_external_id(&self, external_id: &str) -> Option<RelationshipId> {
         self.storage.relationship_by_external_id(external_id)
     }
+
+    fn label_tokens(&self) -> Vec<String> {
+        self.storage.label_tokens()
+    }
+
+    fn relationship_type_tokens(&self) -> Vec<String> {
+        self.storage.relationship_type_tokens()
+    }
+
+    fn property_key_tokens(&self) -> Vec<String> {
+        self.storage.property_key_tokens()
+    }
+
+    fn node_property_type(&self, id: NodeId, property_key: &str) -> Option<String> {
+        self.storage.node_property_type(id, property_key)
+    }
+
+    fn relationship_property_type(&self, id: RelationshipId, property_key: &str) -> Option<String> {
+        self.storage.relationship_property_type(id, property_key)
+    }
 }
 
 /// Limits and cancellation controls applied to an explicit transaction.
@@ -163,6 +220,9 @@ pub struct TransactionOptions {
     /// Maximum number of staged records retained by the transaction and its
     /// savepoints.
     pub max_records: Option<usize>,
+    /// Maximum estimated heap bytes materialized by a single query. This is
+    /// independent from the writable transaction workspace limit.
+    pub max_query_memory_bytes: Option<usize>,
     /// Spill staged record images to a private temporary file when their
     /// estimated in-memory payload exceeds this threshold.
     pub spill_threshold_bytes: Option<usize>,
@@ -229,6 +289,7 @@ pub struct Transaction<'graph> {
     locally_cancelled: bool,
     max_workspace_bytes: Option<usize>,
     max_records: Option<usize>,
+    max_query_memory_bytes: Option<usize>,
     not_send: PhantomData<Rc<()>>,
 }
 
@@ -290,7 +351,7 @@ impl Graph {
 
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
         let statement = parse_statement(query)?;
-        let is_write = is_write_statement(&statement);
+        let is_write = is_write_statement(&statement)?;
         if !is_write {
             self.backend.refresh_read_view()?;
             return self.execute_statement(statement, &params);
@@ -360,6 +421,7 @@ impl Graph {
             locally_cancelled: false,
             max_workspace_bytes: options.max_workspace_bytes,
             max_records: options.max_records,
+            max_query_memory_bytes: options.max_query_memory_bytes,
             not_send: PhantomData,
         })
     }
@@ -466,10 +528,71 @@ impl Graph {
     }
 
     fn execute_plan(
-        &self,
-        plan: crate::cypher::planner::Plan,
+        &mut self,
+        mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
+        let procedure_stages = [
+            &plan.procedure_calls,
+            &plan.post_with_procedure_calls,
+            &plan.post_with_with_procedure_calls,
+        ];
+        let has_write = procedure_stages
+            .iter()
+            .flat_map(|calls| calls.iter())
+            .any(|call| call.mode == ProcedureMode::Write);
+        if has_write {
+            if procedure_stages
+                .iter()
+                .flat_map(|calls| calls.iter())
+                .any(|call| call.mode != ProcedureMode::Write)
+            {
+                return Err(Error::Validation(
+                    "mixing READ and WRITE procedures in one query is not supported".to_owned(),
+                ));
+            }
+            if procedure_stages
+                .iter()
+                .filter(|calls| !calls.is_empty())
+                .count()
+                != 1
+            {
+                return Err(Error::Validation(
+                    "WRITE procedures in multiple query stages are not supported".to_owned(),
+                ));
+            }
+            let invocations =
+                evaluate_write_procedure_invocations(&self.read_storage(), params, &plan)?;
+            let calls = match invocations.stage {
+                WriteProcedureStage::Initial => &plan.procedure_calls,
+                WriteProcedureStage::PostWith => &plan.post_with_procedure_calls,
+                WriteProcedureStage::PostSecondWith => &plan.post_with_with_procedure_calls,
+            };
+            for (call, arguments_by_row) in calls.iter().zip(invocations.arguments_by_call) {
+                let signature = resolve_procedure(&call.name)?;
+                let ProcedureHandler::Write(handler) = signature.handler else {
+                    return Err(Error::Validation(format!(
+                        "procedure `{}` does not have a WRITE handler",
+                        call.name
+                    )));
+                };
+                for arguments in arguments_by_row {
+                    self.check_query_control()?;
+                    handler(self.write_storage()?, &arguments)?;
+                }
+            }
+            if plan.returns.is_empty() {
+                return Ok(QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                });
+            }
+            match invocations.stage {
+                WriteProcedureStage::Initial => plan.procedure_calls.clear(),
+                WriteProcedureStage::PostWith => plan.post_with_procedure_calls.clear(),
+                WriteProcedureStage::PostSecondWith => plan.post_with_with_procedure_calls.clear(),
+            }
+        }
         execute(&self.read_storage(), plan, params)
     }
 
@@ -1100,6 +1223,8 @@ impl Transaction<'_> {
         let control = QueryControl {
             deadline: self.deadline,
             cancellation_token: self.cancellation_token.clone(),
+            max_query_memory_bytes: self.max_query_memory_bytes,
+            query_memory_bytes: Cell::new(0),
         };
         let result = parse_statement(query).and_then(|statement| {
             self.graph
@@ -1328,8 +1453,33 @@ impl Drop for Transaction<'_> {
     }
 }
 
-fn is_write_statement(statement: &Statement) -> bool {
-    !matches!(statement, Statement::Single(_) | Statement::Union { .. })
+fn is_write_statement(statement: &Statement) -> Result<bool> {
+    fn query_writes(query: &Query) -> Result<bool> {
+        query
+            .procedure_calls
+            .iter()
+            .chain(query.post_with_procedure_calls.iter())
+            .chain(query.post_with_with_procedure_calls.iter())
+            .try_fold(false, |writes, call| {
+                Ok(writes || resolve_procedure(&call.name)?.mode == ProcedureMode::Write)
+            })
+    }
+
+    match statement {
+        Statement::Single(query) => query_writes(query),
+        Statement::Union { first, parts } => {
+            if query_writes(first)? {
+                return Ok(true);
+            }
+            for part in parts {
+                if query_writes(&part.query)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(true),
+    }
 }
 
 fn create_properties(
@@ -1373,6 +1523,10 @@ mod transaction_option_tests {
             Vec::new()
         }
 
+        fn relationship_ids(&self) -> Vec<RelationshipId> {
+            Vec::new()
+        }
+
         fn node(&self, _id: NodeId) -> Option<&crate::graph_model::Node> {
             None
         }
@@ -1400,6 +1554,639 @@ mod transaction_option_tests {
         fn relationship_by_external_id(&self, _external_id: &str) -> Option<RelationshipId> {
             None
         }
+
+        fn label_tokens(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn relationship_type_tokens(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn property_key_tokens(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn read_procedures_use_public_api_and_transaction_read_view() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let empty = graph.query("CALL db.labels()", Params::new()).unwrap();
+        assert_eq!(empty.columns, ["label"]);
+        assert!(empty.rows.is_empty());
+        let initial_info = graph.query("CALL db.info()", Params::new()).unwrap();
+        assert_eq!(initial_info.columns, ["id", "name", "creationDate"]);
+        assert_eq!(initial_info.rows.len(), 1);
+        assert_eq!(
+            initial_info.rows[0].values[1],
+            Value::String("neo4j".to_owned())
+        );
+        let post_with_ping = graph
+            .query(
+                "UNWIND [1, 2] AS n WITH n \
+                 CALL db.ping() YIELD success RETURN n, success",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(post_with_ping.columns, ["n", "success"]);
+        assert_eq!(post_with_ping.rows.len(), 2);
+
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query("CREATE (:Start {id: 1, name: 'start'})", Params::new())
+            .unwrap();
+        transaction
+            .query("CREATE (:Finish {id: 2})", Params::new())
+            .unwrap();
+        transaction
+            .query(
+                "MATCH (a:Start {id: 1}), (b:Finish {id: 2}) \
+                 CREATE (a)-[:CONNECTS]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+
+        let match_after_call = transaction
+            .query(
+                "CALL db.ping() YIELD success MATCH (start:Start) \
+                 RETURN start.id, success",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(match_after_call.columns, ["start.id", "success"]);
+        assert_eq!(
+            match_after_call.rows[0].values,
+            [Value::Integer(1), Value::Boolean(true)]
+        );
+
+        let labels = transaction
+            .query("CALL db.labels() YIELD label RETURN label", Params::new())
+            .unwrap();
+        assert_eq!(labels.columns, ["label"]);
+        assert_eq!(
+            labels
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [
+                Value::String("Start".to_owned()),
+                Value::String("Finish".to_owned())
+            ]
+        );
+
+        let relationship_types = transaction
+            .query("CALL db.relationshipTypes()", Params::new())
+            .unwrap();
+        assert_eq!(relationship_types.columns, ["relationshipType"]);
+        assert_eq!(
+            relationship_types.rows[0].values,
+            [Value::String("CONNECTS".to_owned())]
+        );
+
+        let property_keys = transaction
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap();
+        assert_eq!(property_keys.columns, ["propertyKey"]);
+        assert_eq!(
+            property_keys
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [
+                Value::String("id".to_owned()),
+                Value::String("name".to_owned())
+            ]
+        );
+
+        let node_schema = transaction
+            .query("CALL db.schema.nodeTypeProperties()", Params::new())
+            .unwrap();
+        assert_eq!(
+            node_schema.columns,
+            [
+                "nodeType",
+                "nodeLabels",
+                "propertyName",
+                "propertyTypes",
+                "mandatory"
+            ]
+        );
+        assert_eq!(node_schema.rows.len(), 3);
+        assert!(node_schema.rows.iter().any(|row| {
+            row.values
+                == [
+                    Value::String(":`Start`".to_owned()),
+                    Value::List(vec![Value::String("Start".to_owned())]),
+                    Value::String("name".to_owned()),
+                    Value::List(vec![Value::String("String".to_owned())]),
+                    Value::Boolean(true),
+                ]
+        }));
+
+        let relationship_schema = transaction
+            .query("CALL db.schema.relTypeProperties()", Params::new())
+            .unwrap();
+        assert_eq!(
+            relationship_schema.columns,
+            ["relType", "propertyName", "propertyTypes", "mandatory"]
+        );
+        assert_eq!(
+            relationship_schema.rows[0].values,
+            [
+                Value::String(":`CONNECTS`".to_owned()),
+                Value::Null,
+                Value::Null,
+                Value::Boolean(false),
+            ]
+        );
+
+        let visualization = transaction
+            .query("CALL db.schema.visualization()", Params::new())
+            .unwrap();
+        assert_eq!(visualization.columns, ["nodes", "relationships"]);
+        let [Value::List(virtual_nodes), Value::List(virtual_relationships)] =
+            visualization.rows[0].values.as_slice()
+        else {
+            panic!("expected virtual schema graph lists")
+        };
+        assert_eq!(virtual_nodes.len(), 2);
+        assert_eq!(virtual_relationships.len(), 1);
+        assert!(virtual_nodes.iter().all(|value| {
+            matches!(value, Value::Node(node)
+                if node.properties["indexes"] == Value::List(Vec::new())
+                    && node.properties["constraints"] == Value::List(Vec::new()))
+        }));
+
+        let before_delete = transaction.savepoint().unwrap();
+        transaction
+            .query("MATCH (n) DETACH DELETE n", Params::new())
+            .unwrap();
+        assert!(transaction
+            .query("CALL db.labels()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(transaction
+            .query("CALL db.relationshipTypes()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(transaction
+            .query("CALL db.schema.nodeTypeProperties()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(transaction
+            .query("CALL db.schema.relTypeProperties()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(
+            transaction
+                .query("CALL db.schema.visualization()", Params::new())
+                .unwrap()
+                .rows[0]
+                .values,
+            [Value::List(Vec::new()), Value::List(Vec::new())]
+        );
+        assert_eq!(
+            transaction
+                .query("CALL db.propertyKeys()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        transaction.rollback_to(before_delete).unwrap();
+        transaction.commit().unwrap();
+        drop(graph);
+
+        let mut reopened = Graph::open_neo4j(&database).unwrap();
+        let ping = reopened.query("CALL db.ping()", Params::new()).unwrap();
+        assert_eq!(ping.rows[0].values, [Value::Boolean(true)]);
+        assert_eq!(
+            reopened
+                .query("CALL db.info()", Params::new())
+                .unwrap()
+                .rows[0],
+            initial_info.rows[0]
+        );
+        assert_eq!(
+            reopened
+                .query("CALL db.labels()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        assert_eq!(
+            reopened
+                .query("CALL db.propertyKeys()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        assert_eq!(
+            reopened
+                .query("CALL db.relationshipTypes()", Params::new())
+                .unwrap()
+                .rows[0]
+                .values,
+            [Value::String("CONNECTS".to_owned())]
+        );
+    }
+
+    #[test]
+    fn database_info_keeps_store_identity_when_the_directory_is_copied() {
+        fn copy_directory(source: &Path, target: &Path) {
+            std::fs::create_dir_all(target).unwrap();
+            for entry in std::fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let source_path = entry.path();
+                let target_path = target.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_directory(&source_path, &target_path);
+                } else {
+                    std::fs::copy(source_path, target_path).unwrap();
+                }
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("data/databases/original");
+        Neo4jStorage::initialize_if_empty(&source).unwrap();
+        let source_info = {
+            let mut graph = Graph::open_neo4j(&source).unwrap();
+            graph
+                .query("CALL db.info()", Params::new())
+                .unwrap()
+                .rows
+                .remove(0)
+        };
+
+        let copied = home.path().join("data/databases/copied");
+        copy_directory(&source, &copied);
+        let copied_info = {
+            let mut graph = Graph::open_neo4j(&copied).unwrap();
+            graph
+                .query("CALL db.info()", Params::new())
+                .unwrap()
+                .rows
+                .remove(0)
+        };
+
+        assert_eq!(source_info.values[0], copied_info.values[0]);
+        assert_eq!(source_info.values[2], copied_info.values[2]);
+        assert_eq!(source_info.values[1], Value::String("original".to_owned()));
+        assert_eq!(copied_info.values[1], Value::String("copied".to_owned()));
+    }
+
+    #[test]
+    fn token_creation_procedures_follow_transaction_and_reader_semantics() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let result = graph
+            .query("CALL db.createLabel('Reserved')", Params::new())
+            .unwrap();
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+        let projected = graph
+            .query(
+                "CALL db.createLabel('Projected') RETURN 1 AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(projected.columns, ["value"]);
+        assert_eq!(projected.rows[0].values, [Value::Integer(1)]);
+        graph
+            .query("CALL db.createLabel('Reserved')", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CALL db.createRelationshipType('RESERVED_FOR')",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CALL db.createProperty($name)",
+                Params::from([("name".to_owned(), Value::String("reservedKey".to_owned()))]),
+            )
+            .unwrap();
+
+        assert!(graph
+            .query("CALL db.labels()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert!(graph
+            .query("CALL db.relationshipTypes()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(
+            graph
+                .query("CALL db.propertyKeys()", Params::new())
+                .unwrap()
+                .rows[0]
+                .values,
+            [Value::String("reservedKey".to_owned())]
+        );
+
+        let mut transaction = graph.transaction().unwrap();
+        let before_tokens = transaction.savepoint().unwrap();
+        transaction
+            .query("CALL db.createProperty('rolledBackKey')", Params::new())
+            .unwrap();
+        assert_eq!(
+            transaction
+                .query("CALL db.propertyKeys()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        transaction.rollback_to(before_tokens).unwrap();
+        assert_eq!(
+            transaction
+                .query("CALL db.propertyKeys()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        transaction.commit().unwrap();
+        drop(graph);
+
+        let mut reopened = Graph::open_neo4j(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query("CALL db.propertyKeys()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert!(matches!(
+            reopened.query("CALL db.createProperty('denied')", Params::new()),
+            Err(Error::UnsupportedWriteQuery(_))
+                | Err(Error::Transaction(TransactionErrorKind::NotActive))
+        ));
+    }
+
+    #[test]
+    fn write_procedures_execute_once_per_input_row() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let batch = graph
+            .query(
+                "UNWIND ['batchOne', 'batchTwo'] AS name \
+                 CALL db.createProperty(name) RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(batch.columns, ["name"]);
+        assert_eq!(
+            batch
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [
+                Value::String("batchOne".to_owned()),
+                Value::String("batchTwo".to_owned()),
+            ]
+        );
+
+        graph
+            .query("CREATE (:TokenSource {name: 'fromMatch'})", Params::new())
+            .unwrap();
+        let matched = graph
+            .query(
+                "MATCH (source:TokenSource) CALL db.createProperty(source.name) \
+                 RETURN source.name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            matched.rows[0].values,
+            [Value::String("fromMatch".to_owned())]
+        );
+        let empty = graph
+            .query(
+                "UNWIND [] AS name CALL db.createProperty('emptyInput') RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(empty.rows.is_empty());
+
+        let property_keys = graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>();
+        for expected in ["batchOne", "batchTwo", "name", "fromMatch"] {
+            assert!(property_keys.contains(&Value::String(expected.to_owned())));
+        }
+        assert!(!property_keys.contains(&Value::String("emptyInput".to_owned())));
+
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "UNWIND ['rollbackOne', 'rollbackTwo'] AS name \
+                 CALL db.createProperty(name) RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        transaction.rollback().unwrap();
+
+        let property_keys = graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>();
+        assert!(!property_keys.contains(&Value::String("rollbackOne".to_owned())));
+        assert!(!property_keys.contains(&Value::String("rollbackTwo".to_owned())));
+    }
+
+    #[test]
+    fn write_procedures_execute_after_supported_with_scopes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let first_scope = graph
+            .query(
+                "UNWIND ['afterWithOne', 'afterWithTwo'] AS name WITH name \
+                 CALL db.createProperty(name) RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(first_scope.rows.len(), 2);
+
+        let second_scope = graph
+            .query(
+                "UNWIND ['afterSecondWith'] AS name WITH name WITH name \
+                 CALL db.createProperty(name) RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(second_scope.rows.len(), 1);
+
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "UNWIND ['lateRollbackOne', 'lateRollbackTwo'] AS name WITH name \
+                 CALL db.createProperty(name) RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        transaction.rollback().unwrap();
+
+        for query in [
+            "CALL db.ping() YIELD success WITH success \
+             CALL db.createProperty('mixedMode') RETURN success",
+            "CALL db.createProperty('firstStage') WITH 1 AS n \
+             CALL db.createProperty('secondStage') RETURN n",
+        ] {
+            assert!(matches!(
+                graph.query(query, Params::new()),
+                Err(Error::Validation(_))
+            ));
+        }
+
+        let property_keys = graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>();
+        for expected in ["afterWithOne", "afterWithTwo", "afterSecondWith"] {
+            assert!(property_keys.contains(&Value::String(expected.to_owned())));
+        }
+        for absent in [
+            "lateRollbackOne",
+            "lateRollbackTwo",
+            "mixedMode",
+            "firstStage",
+            "secondStage",
+        ] {
+            assert!(!property_keys.contains(&Value::String(absent.to_owned())));
+        }
+    }
+
+    #[test]
+    fn token_creation_procedures_validate_arguments_without_committing_artifacts() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        for query in [
+            "CALL db.createProperty()",
+            "CALL db.createProperty(null)",
+            "CALL db.createProperty(1)",
+            "CALL db.createProperty('')",
+        ] {
+            assert!(graph.query(query, Params::new()).is_err(), "{query}");
+        }
+        assert!(graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+
+    #[test]
+    fn concurrent_token_procedures_use_existing_mvcc_conflict_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut first_graph = Graph::open_neo4j_writable(&database).unwrap();
+        let mut second_graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let mut first = first_graph.transaction().unwrap();
+        let mut second = second_graph.transaction().unwrap();
+        first
+            .query("CALL db.createProperty('firstKey')", Params::new())
+            .unwrap();
+        second
+            .query("CALL db.createProperty('secondKey')", Params::new())
+            .unwrap();
+        first.commit().unwrap();
+        assert!(matches!(
+            second.commit(),
+            Err(Error::Transaction(TransactionErrorKind::Conflict))
+        ));
+
+        let mut third = first_graph.transaction().unwrap();
+        let mut fourth = second_graph.transaction().unwrap();
+        third
+            .query("CALL db.createLabel('ConcurrentLabel')", Params::new())
+            .unwrap();
+        fourth
+            .query("CALL db.createProperty('disjointKey')", Params::new())
+            .unwrap();
+        third.commit().unwrap();
+        fourth.commit().unwrap();
+
+        drop(first_graph);
+        drop(second_graph);
+        let mut reopened = Graph::open_neo4j(&database).unwrap();
+        let keys = reopened
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap();
+        assert_eq!(
+            keys.rows
+                .into_iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [
+                Value::String("firstKey".to_owned()),
+                Value::String("disjointKey".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn token_procedure_commit_failure_leaves_no_artifacts() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        crate::neo4j_storage::fail_next_commit_after_patch(0);
+        assert!(graph
+            .query("CALL db.createProperty('notCommitted')", Params::new())
+            .is_err());
+        drop(graph);
+
+        assert!(!database.join(".littlegraph-write-journal").exists());
+        let mut reopened = Graph::open_neo4j(&database).unwrap();
+        assert!(reopened
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
     }
 
     #[test]
@@ -1733,6 +2520,39 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn procedure_materialization_obeys_the_query_memory_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j(&database).unwrap();
+
+        assert_eq!(
+            graph
+                .query("CALL db.schema.visualization()", Params::new())
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+
+        let mut transaction = graph
+            .transaction_with_options(TransactionOptions {
+                max_query_memory_bytes: Some(0),
+                ..TransactionOptions::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            transaction.query("CALL db.schema.visualization()", Params::new()),
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        ));
+        assert!(matches!(
+            transaction.query("CALL db.ping()", Params::new()),
+            Err(Error::Transaction(TransactionErrorKind::ResourceLimit))
+        ));
+        transaction.rollback().unwrap();
+    }
+
+    #[test]
     fn controlled_executor_propagates_deadlines_and_clears_control_state() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -1747,6 +2567,8 @@ mod transaction_option_tests {
                 QueryControl {
                     deadline: Some(Instant::now()),
                     cancellation_token: None,
+                    max_query_memory_bytes: None,
+                    query_memory_bytes: Cell::new(0),
                 },
             ),
             Err(Error::Transaction(TransactionErrorKind::TimedOut))
@@ -1768,6 +2590,8 @@ mod transaction_option_tests {
         let control = QueryControl {
             deadline: Some(Instant::now()),
             cancellation_token: None,
+            max_query_memory_bytes: None,
+            query_memory_bytes: Cell::new(0),
         };
         let storage = ControlledStorage {
             storage: graph.backend.read(),
@@ -6031,6 +6855,9 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         extra_matches: matches.into_iter().skip(1).collect(),
         unwinds: Vec::new(),
         post_unwind_matches: Vec::new(),
+        procedure_calls: Vec::new(),
+        post_procedure_unwinds: Vec::new(),
+        post_procedure_matches: Vec::new(),
         with: None,
         with_predicate: None,
         with_order_by: Vec::new(),
@@ -6038,6 +6865,9 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         with_limit: None,
         post_with_unwinds: Vec::new(),
         post_with_matches: Vec::new(),
+        post_with_procedure_calls: Vec::new(),
+        post_with_procedure_unwinds: Vec::new(),
+        post_with_procedure_matches: Vec::new(),
         post_with_with: None,
         post_with_with_predicate: None,
         post_with_with_order_by: Vec::new(),
@@ -6045,6 +6875,9 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         post_with_with_limit: None,
         post_with_with_unwinds: Vec::new(),
         post_with_with_matches: Vec::new(),
+        post_with_with_procedure_calls: Vec::new(),
+        post_with_with_procedure_unwinds: Vec::new(),
+        post_with_with_procedure_matches: Vec::new(),
         post_with_with_calls: Vec::new(),
         calls: Vec::new(),
         post_call_unwinds: Vec::new(),
@@ -6058,6 +6891,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         post_call_with_matches: Vec::new(),
         distinct: false,
         returns,
+        implicit_return: false,
         order_by: Vec::new(),
         skip: None,
         limit: None,

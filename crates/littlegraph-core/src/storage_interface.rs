@@ -2,13 +2,80 @@ use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
 use crate::value::{Properties, Value};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DatabaseMetadata {
+    pub name: String,
+    pub external_store_id: [u8; 16],
+    pub creation_time_millis: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchemaEntityType {
+    Node,
+    Relationship,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaDescriptor {
+    pub entity_type: SchemaEntityType,
+    pub entity_tokens: Vec<String>,
+    pub property_keys: Vec<String>,
+    pub matching_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaIndexDescriptor {
+    pub id: u64,
+    pub name: String,
+    pub schema: SchemaDescriptor,
+    pub index_type: String,
+    pub provider: String,
+    pub unique: bool,
+    pub owning_constraint: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaConstraintDescriptor {
+    pub id: u64,
+    pub name: String,
+    pub schema: SchemaDescriptor,
+    pub constraint_type: String,
+    pub graph_type_dependence: String,
+    pub index_type: Option<String>,
+    pub owned_index: Option<u64>,
+    pub property_types: Vec<String>,
+    pub endpoint_type: Option<String>,
+    pub endpoint_label: Option<String>,
+    pub required_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SchemaMetadata {
+    pub indexes: Vec<SchemaIndexDescriptor>,
+    pub constraints: Vec<SchemaConstraintDescriptor>,
+}
+
 /// Read-only storage operations required to execute a query plan.
 pub(crate) trait StorageInterface {
     fn check_query_control(&self) -> Result<()> {
         Ok(())
     }
 
+    fn charge_query_memory(&self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn database_metadata(&self) -> Option<&DatabaseMetadata> {
+        None
+    }
+
+    fn schema_metadata(&self) -> Option<&SchemaMetadata> {
+        None
+    }
+
     fn node_ids(&self) -> Vec<NodeId>;
+
+    fn relationship_ids(&self) -> Vec<RelationshipId>;
 
     fn node(&self, id: NodeId) -> Option<&Node>;
 
@@ -23,12 +90,34 @@ pub(crate) trait StorageInterface {
     fn node_by_external_id(&self, external_id: &str) -> Option<NodeId>;
 
     fn relationship_by_external_id(&self, external_id: &str) -> Option<RelationshipId>;
+
+    fn label_tokens(&self) -> Vec<String>;
+
+    fn relationship_type_tokens(&self) -> Vec<String>;
+
+    fn property_key_tokens(&self) -> Vec<String>;
+
+    fn node_property_type(&self, _id: NodeId, _property_key: &str) -> Option<String> {
+        None
+    }
+
+    fn relationship_property_type(
+        &self,
+        _id: RelationshipId,
+        _property_key: &str,
+    ) -> Option<String> {
+        None
+    }
 }
 
 pub(crate) struct EmptyEntityLookup;
 
 impl StorageInterface for EmptyEntityLookup {
     fn node_ids(&self) -> Vec<NodeId> {
+        Vec::new()
+    }
+
+    fn relationship_ids(&self) -> Vec<RelationshipId> {
         Vec::new()
     }
 
@@ -58,6 +147,18 @@ impl StorageInterface for EmptyEntityLookup {
 
     fn relationship_by_external_id(&self, _external_id: &str) -> Option<RelationshipId> {
         None
+    }
+
+    fn label_tokens(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn relationship_type_tokens(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn property_key_tokens(&self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -97,6 +198,12 @@ pub(crate) trait TransactionalStorage: StorageInterface {
 
 /// Mutating operations used by Cypher write statements.
 pub(crate) trait WritableStorage: TransactionalStorage {
+    fn ensure_label_token(&mut self, label: &str) -> Result<()>;
+
+    fn ensure_relationship_type_token(&mut self, relationship_type: &str) -> Result<()>;
+
+    fn ensure_property_key_token(&mut self, property_key: &str) -> Result<()>;
+
     fn create_node(&mut self, labels: Vec<String>, properties: Properties) -> Result<NodeId>;
 
     fn create_relationship(

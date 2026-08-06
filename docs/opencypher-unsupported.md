@@ -10,7 +10,7 @@ a feature is executable.
 The public `Graph::query` path does not currently support:
 
 - `UNION` or `UNION ALL`;
-- `CALL` procedures or `CALL { ... }` subqueries;
+- `CALL { ... }` subqueries;
 - `LOAD CSV`, `START`, or schema commands;
 - more than two `WITH` clauses; or
 - arbitrary interleaving of `MATCH`, `UNWIND`, and `WITH` beyond the scopes
@@ -40,6 +40,20 @@ only function translated by the current adapter.
 The executor and planner contain implementations for some items in this list.
 They remain unsupported until the parser adapter can construct the
 corresponding IR and public query tests cover the complete path.
+
+## Procedures
+
+Namespaced READ procedure calls are supported at the initial query stage and
+after either of the two supported `WITH` clauses. Calls include arguments,
+`YIELD`, aliases, `YIELD WHERE`, and downstream `UNWIND`, `MATCH`, `WITH`, or
+`RETURN` clauses. Within one scope, post-procedure unwinds and matches cannot
+be followed by another procedure call. WRITE procedures may appear in one of
+the initial, first-`WITH`, or second-`WITH` stages; mixing READ and WRITE
+procedures or using multiple WRITE stages remains unsupported.
+Only the built-ins listed in [Neo4j Procedures](neo4j-procedures.md) are
+executable. Known Neo4j procedures whose backing service is unavailable return
+a deferred-procedure error; an unrecognized name returns an unknown-procedure
+error.
 
 ## Writes
 

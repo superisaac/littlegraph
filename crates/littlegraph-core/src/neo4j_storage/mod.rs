@@ -20,6 +20,8 @@ mod relationship_group;
 mod schema;
 mod token;
 mod transaction;
+#[cfg(test)]
+pub(crate) use transaction::fail_next_commit_after_patch;
 mod workspace_spill;
 mod writable;
 
@@ -31,7 +33,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
-use crate::storage_interface::StorageInterface;
+use crate::storage_interface::{DatabaseMetadata, SchemaMetadata, StorageInterface};
 
 pub use layout::Neo4jStoreFormat;
 
@@ -40,8 +42,10 @@ pub use layout::Neo4jStoreFormat;
 pub struct Neo4jStorage {
     _lock: Option<Arc<transaction::DatabaseLock>>,
     database_directory: PathBuf,
+    database_metadata: DatabaseMetadata,
     format: Neo4jStoreFormat,
     tokens: token::TokenCatalog,
+    schema: SchemaMetadata,
     nodes: node::NodeCatalog,
     relationships: relationship::RelationshipCatalog,
     #[allow(dead_code)]
@@ -496,7 +500,23 @@ impl Neo4jStorage {
     ) -> Result<Self> {
         transaction::ensure_no_pending_journal(database_directory)?;
         let format = layout::validate(database_directory)?;
+        let store_metadata = layout::read_metadata(database_directory)?;
+        let database_metadata = DatabaseMetadata {
+            name: database_directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            external_store_id: store_metadata.external_store_id,
+            creation_time_millis: store_metadata.creation_time_millis,
+        };
         let tokens = token::load(database_directory, format)?;
+        let schema = schema::load(
+            database_directory,
+            format,
+            &tokens.labels,
+            &tokens.relationship_types,
+            &tokens.property_keys,
+        )?;
         let mut nodes = node::load(database_directory, format, &tokens.labels)?;
         let mut properties = property::load_node_properties(
             database_directory,
@@ -551,8 +571,10 @@ impl Neo4jStorage {
         Ok(Self {
             _lock: lock,
             database_directory: database_directory.to_path_buf(),
+            database_metadata,
             format,
             tokens,
+            schema,
             nodes,
             relationships,
             relationship_groups: Box::new(relationship_groups),
@@ -584,6 +606,24 @@ impl Neo4jStorage {
 
     pub fn property_key_tokens(&self) -> &BTreeMap<u32, String> {
         &self.tokens.property_keys
+    }
+
+    fn public_label_token_names(&self) -> Vec<String> {
+        public_token_names(&self.tokens.labels, &self.tokens.internal_labels)
+    }
+
+    fn public_relationship_type_token_names(&self) -> Vec<String> {
+        public_token_names(
+            &self.tokens.relationship_types,
+            &self.tokens.internal_relationship_types,
+        )
+    }
+
+    fn public_property_key_token_names(&self) -> Vec<String> {
+        public_token_names(
+            &self.tokens.property_keys,
+            &self.tokens.internal_property_keys,
+        )
     }
 
     #[allow(dead_code)]
@@ -2086,6 +2126,24 @@ impl Neo4jStorage {
         self.incoming.get(node_id).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    fn node_property_type(&self, node_id: NodeId, property_key: &str) -> Option<String> {
+        let node = self.nodes.records.get(node_id)?;
+        let key_id = self.existing_property_key_id(property_key)?;
+        self.properties
+            .type_name_for_key(node.next_property, key_id)
+    }
+
+    fn relationship_property_type(
+        &self,
+        relationship_id: RelationshipId,
+        property_key: &str,
+    ) -> Option<String> {
+        let relationship = self.relationships.records.get(relationship_id)?;
+        let key_id = self.existing_property_key_id(property_key)?;
+        self.properties
+            .type_name_for_key(relationship.next_property, key_id)
+    }
+
     pub fn nodes_with_label(&self, label: &str) -> &[NodeId] {
         self.label_index
             .get(label)
@@ -2166,8 +2224,20 @@ fn build_query_view(
 }
 
 impl StorageInterface for Neo4jStorage {
+    fn database_metadata(&self) -> Option<&DatabaseMetadata> {
+        Some(&self.database_metadata)
+    }
+
+    fn schema_metadata(&self) -> Option<&SchemaMetadata> {
+        Some(&self.schema)
+    }
+
     fn node_ids(&self) -> Vec<NodeId> {
         Neo4jStorage::node_ids(self)
+    }
+
+    fn relationship_ids(&self) -> Vec<RelationshipId> {
+        Neo4jStorage::relationship_ids(self)
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
@@ -2200,6 +2270,34 @@ impl StorageInterface for Neo4jStorage {
     fn relationship_by_external_id(&self, external_id: &str) -> Option<RelationshipId> {
         Neo4jStorage::relationship_by_external_id(self, external_id)
     }
+
+    fn label_tokens(&self) -> Vec<String> {
+        self.public_label_token_names()
+    }
+
+    fn relationship_type_tokens(&self) -> Vec<String> {
+        self.public_relationship_type_token_names()
+    }
+
+    fn property_key_tokens(&self) -> Vec<String> {
+        self.public_property_key_token_names()
+    }
+
+    fn node_property_type(&self, id: NodeId, property_key: &str) -> Option<String> {
+        Neo4jStorage::node_property_type(self, id, property_key)
+    }
+
+    fn relationship_property_type(&self, id: RelationshipId, property_key: &str) -> Option<String> {
+        Neo4jStorage::relationship_property_type(self, id, property_key)
+    }
+}
+
+fn public_token_names(tokens: &BTreeMap<u32, String>, internal: &BTreeSet<u32>) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|(id, _)| !internal.contains(id))
+        .map(|(_, name)| name.clone())
+        .collect()
 }
 
 #[cfg(test)]

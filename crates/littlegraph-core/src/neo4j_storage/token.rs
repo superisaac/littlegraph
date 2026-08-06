@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Neo4jStoreError, Result};
@@ -29,6 +29,14 @@ pub(super) struct TokenCatalog {
     pub(super) labels: BTreeMap<u32, String>,
     pub(super) relationship_types: BTreeMap<u32, String>,
     pub(super) property_keys: BTreeMap<u32, String>,
+    pub(super) internal_labels: BTreeSet<u32>,
+    pub(super) internal_relationship_types: BTreeSet<u32>,
+    pub(super) internal_property_keys: BTreeSet<u32>,
+}
+
+struct LoadedTokenStore {
+    names: BTreeMap<u32, String>,
+    internal: BTreeSet<u32>,
 }
 
 struct TokenStoreSpec<'a> {
@@ -74,9 +82,12 @@ pub(super) fn load(database_directory: &Path, format: Neo4jStoreFormat) -> Resul
         },
     )?;
     Ok(TokenCatalog {
-        labels,
-        relationship_types,
-        property_keys,
+        labels: labels.names,
+        relationship_types: relationship_types.names,
+        property_keys: property_keys.names,
+        internal_labels: labels.internal,
+        internal_relationship_types: relationship_types.internal,
+        internal_property_keys: property_keys.internal,
     })
 }
 
@@ -84,13 +95,14 @@ fn load_token_store(
     database_directory: &Path,
     format: Neo4jStoreFormat,
     spec: TokenStoreSpec<'_>,
-) -> Result<BTreeMap<u32, String>> {
+) -> Result<LoadedTokenStore> {
     let token_path = database_directory.join(spec.token_file);
     let token_layout = PageLayout::new(&token_path, format, spec.record_size)?;
     let mut token_reader = RecordReader::open(&token_path, spec.token_type, token_layout)?;
     let name_path = database_directory.join(spec.name_file);
     let mut names = DynamicStore::open(&name_path, format, "dynamic token name")?;
     let mut tokens = BTreeMap::new();
+    let mut internal = BTreeSet::new();
 
     for record_id in 0..token_reader.record_count() {
         let bytes = token_reader.read(record_id)?;
@@ -124,8 +136,14 @@ fn load_token_store(
             )
         })?;
         tokens.insert(token_id, name);
+        if bytes[0] & 2 != 0 {
+            internal.insert(token_id);
+        }
     }
-    Ok(tokens)
+    Ok(LoadedTokenStore {
+        names: tokens,
+        internal,
+    })
 }
 
 fn invalid_record(
@@ -180,9 +198,15 @@ mod tests {
         }
     }
 
-    fn create_token_store(path: &Path, record_size: usize, name_offset: usize, name_id: u32) {
+    fn create_token_store(
+        path: &Path,
+        record_size: usize,
+        name_offset: usize,
+        name_id: u32,
+        internal: bool,
+    ) {
         let mut record = vec![0_u8; record_size];
-        record[0] = 1;
+        record[0] = 1 | if internal { 2 } else { 0 };
         record[name_offset..name_offset + 4].copy_from_slice(&name_id.to_be_bytes());
         std::fs::write(path, record).unwrap();
     }
@@ -277,6 +301,7 @@ mod tests {
                     TOKEN_RECORD_SIZE,
                     1,
                     "Person",
+                    false,
                 ),
                 (
                     "neostore.relationshiptypestore.db",
@@ -284,6 +309,7 @@ mod tests {
                     TOKEN_RECORD_SIZE,
                     1,
                     "KNOWS",
+                    false,
                 ),
                 (
                     "neostore.propertystore.db.index",
@@ -291,14 +317,16 @@ mod tests {
                     PROPERTY_KEY_TOKEN_RECORD_SIZE,
                     5,
                     "名字",
+                    true,
                 ),
             ];
-            for (token_file, name_file, record_size, name_offset, name) in fixtures {
+            for (token_file, name_file, record_size, name_offset, name, internal) in fixtures {
                 create_token_store(
                     &directory.path().join(token_file),
                     record_size,
                     name_offset,
                     1,
+                    internal,
                 );
                 create_name_store(
                     &directory.path().join(name_file),
@@ -311,6 +339,9 @@ mod tests {
             assert_eq!(catalog.labels.get(&0).unwrap(), "Person");
             assert_eq!(catalog.relationship_types.get(&0).unwrap(), "KNOWS");
             assert_eq!(catalog.property_keys.get(&0).unwrap(), "名字");
+            assert!(catalog.internal_labels.is_empty());
+            assert!(catalog.internal_relationship_types.is_empty());
+            assert_eq!(catalog.internal_property_keys, BTreeSet::from([0]));
         }
     }
 

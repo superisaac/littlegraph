@@ -53,7 +53,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn fail_next_commit_after_patch(patch_index: usize) {
+pub(crate) fn fail_next_commit_after_patch(patch_index: usize) {
     COMMIT_FAILURE.with(|failure| failure.set(Some(CommitCheckpoint::AfterPatch(patch_index))));
 }
 

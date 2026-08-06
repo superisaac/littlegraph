@@ -1,2 +1,7 @@
-GenerateFixture.class
 VerifyTransactions.class
+ProcedureGolden.class
+ProcedureGolden$GoldenFile.class
+ProcedureGolden$ProcedureResult.class
+VerifyProcedureTokens.class
+VerifyMvccDense.class
+GenerateFixture.class
