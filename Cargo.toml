@@ -1,4 +1,3 @@
 [workspace]
-members = ["crates/littlegraph-core", "crates/littlegraph"]
+members = ["crates/bolt", "crates/littlegraph-core", "crates/littlegraph"]
 resolver = "2"
-
