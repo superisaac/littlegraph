@@ -38,7 +38,7 @@ pub(crate) async fn execute_cypher(
         Ok(encoded)
     })
     .await
-    .map_err(|error| format!("query worker failed: {error}"))?
+    .map_err(|error| worker_error("query", error))?
 }
 
 pub(crate) async fn get_schema(
@@ -61,6 +61,9 @@ pub(crate) async fn get_schema(
             .query("CALL db.schema.visualization()", Params::new())
             .map_err(public_core_error)?;
         let schema = build_schema(&node_properties, &relationship_properties, &visualization)?;
+        if schema.len() > limits.max_result_rows {
+            return Err("schema result exceeds the configured row limit".into());
+        }
         let encoded = if schema.is_empty() {
             EMPTY_SCHEMA.to_owned()
         } else {
@@ -73,7 +76,12 @@ pub(crate) async fn get_schema(
         Ok(encoded)
     })
     .await
-    .map_err(|error| format!("schema worker failed: {error}"))?
+    .map_err(|error| worker_error("schema", error))?
+}
+
+fn worker_error(operation: &str, error: tokio::task::JoinError) -> String {
+    log::error!("MCP {operation} worker failed: {error}");
+    "The database operation failed.".into()
 }
 
 fn transaction_options(
@@ -413,5 +421,25 @@ mod tests {
             .query("MATCH (n:ShouldRollback) RETURN n", Params::new())
             .unwrap();
         assert!(result.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn schema_results_obey_the_configured_row_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("neo4j");
+        littlegraph_core::Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph.query("CREATE (:First)", Params::new()).unwrap();
+        graph.query("CREATE (:Second)", Params::new()).unwrap();
+        drop(graph);
+
+        let limits = McpLimits {
+            max_result_rows: 1,
+            ..McpLimits::default()
+        };
+        let error = get_schema(database, limits, CoreCancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error, "schema result exceeds the configured row limit");
     }
 }
