@@ -108,7 +108,7 @@ impl McpServer {
             core_cancellation.clone(),
         );
         let protocol_shutdown = CancellationToken::new();
-        let allowed_hosts = allowed_hosts(local_addr);
+        let allowed_hosts = allowed_hosts(local_addr, &self.config.allowed_hosts);
         let service = StreamableHttpService::new(
             move || Ok(handler.clone()),
             Arc::new(NeverSessionManager::default()),
@@ -232,9 +232,11 @@ fn unauthorized() -> Response {
     response
 }
 
-fn allowed_hosts(address: SocketAddr) -> Vec<String> {
-    let mut hosts = vec![address.ip().to_string(), address.to_string()];
-    if address.ip().is_loopback() {
+fn allowed_hosts(address: SocketAddr, configured: &[String]) -> Vec<String> {
+    let mut hosts = configured.to_vec();
+    hosts.push(address.ip().to_string());
+    hosts.push(address.to_string());
+    if address.ip().is_loopback() || address.ip().is_unspecified() {
         hosts.push("localhost".into());
         hosts.push(format!("localhost:{}", address.port()));
         hosts.push("127.0.0.1".into());
@@ -277,6 +279,7 @@ mod tests {
 
         let server = McpServer::bind(McpServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            allowed_hosts: Vec::new(),
             database_path: database,
             bearer_token: None,
             tls: Some(McpTlsConfig {
@@ -317,5 +320,16 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn allowed_hosts_preserve_configured_authorities_for_wildcard_listeners() {
+        let hosts = allowed_hosts(
+            "0.0.0.0:3000".parse().unwrap(),
+            &["graph.example:3000".into()],
+        );
+        assert!(hosts.contains(&"graph.example:3000".to_owned()));
+        assert!(hosts.contains(&"localhost:3000".to_owned()));
+        assert!(hosts.contains(&"127.0.0.1:3000".to_owned()));
     }
 }

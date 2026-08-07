@@ -127,6 +127,8 @@ impl fmt::Debug for McpBearerToken {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerConfig {
     pub listen_addr: SocketAddr,
+    /// Additional hostnames or authorities accepted by MCP Host validation.
+    pub allowed_hosts: Vec<String>,
     pub database_path: PathBuf,
     pub bearer_token: Option<McpBearerToken>,
     pub tls: Option<McpTlsConfig>,
@@ -138,6 +140,11 @@ impl McpServerConfig {
         if self.database_path.as_os_str().is_empty() {
             return Err(McpServerError::InvalidConfiguration(
                 "database_path must not be empty".into(),
+            ));
+        }
+        if self.allowed_hosts.iter().any(|host| host.trim().is_empty()) {
+            return Err(McpServerError::InvalidConfiguration(
+                "MCP allowed hosts must not contain empty entries".into(),
             ));
         }
         if let Some(tls) = &self.tls {

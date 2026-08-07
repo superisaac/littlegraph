@@ -77,10 +77,10 @@ enum CliCommand {
         #[arg(
             long = "mcp",
             value_name = "HOST:PORT",
-            value_parser = resolve_address,
+            value_parser = resolve_mcp_address,
             required_unless_present_any = ["bolt_addr", "query_addr"]
         )]
-        mcp_addr: Option<SocketAddr>,
+        mcp_addr: Option<McpListenAddress>,
         /// Require this bearer token for MCP requests.
         #[arg(
             long = "mcp-bearer-token",
@@ -181,6 +181,19 @@ fn resolve_address(address: &str) -> std::result::Result<SocketAddr, String> {
         .ok_or_else(|| format!("address {address} resolved to no socket addresses"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct McpListenAddress {
+    socket_addr: SocketAddr,
+    allowed_host: String,
+}
+
+fn resolve_mcp_address(address: &str) -> std::result::Result<McpListenAddress, String> {
+    Ok(McpListenAddress {
+        socket_addr: resolve_address(address)?,
+        allowed_host: address.to_owned(),
+    })
+}
+
 fn parse_query_bearer_token(token: &str) -> std::result::Result<QueryBearerToken, String> {
     Ok(QueryBearerToken::from_cli_argument(token))
 }
@@ -193,7 +206,7 @@ struct ServeOptions {
     bolt_addr: Option<SocketAddr>,
     query_addr: Option<SocketAddr>,
     query_bearer_token: Option<QueryBearerToken>,
-    mcp_addr: Option<SocketAddr>,
+    mcp_addr: Option<McpListenAddress>,
     mcp_bearer_token: Option<McpBearerToken>,
     tls_cert: Option<PathBuf>,
     tls_ca: Option<PathBuf>,
@@ -257,9 +270,10 @@ fn run_server(
             None => None,
         };
         let mcp_server = match mcp_addr {
-            Some(listen_addr) => Some(
+            Some(address) => Some(
                 McpServer::bind(McpServerConfig {
-                    listen_addr,
+                    listen_addr: address.socket_addr,
+                    allowed_hosts: vec![address.allowed_host],
                     database_path,
                     bearer_token: mcp_bearer_token,
                     tls: tls_cert.map(|certificate_file| McpTlsConfig {
@@ -792,7 +806,13 @@ mod tests {
         };
         assert_eq!(bolt_addr, None);
         assert_eq!(query_addr, None);
-        assert_eq!(mcp_addr, Some("127.0.0.1:3000".parse().unwrap()));
+        assert_eq!(
+            mcp_addr,
+            Some(super::McpListenAddress {
+                socket_addr: "127.0.0.1:3000".parse().unwrap(),
+                allowed_host: "127.0.0.1:3000".into(),
+            })
+        );
         assert_eq!(
             format!("{mcp_bearer_token:?}"),
             "Some(McpBearerToken([REDACTED]))"
