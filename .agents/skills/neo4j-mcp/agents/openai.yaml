@@ -1,0 +1,4 @@
+interface:
+  display_name: "Neo4j MCP"
+  short_description: "Navigate the vendored Neo4j MCP server implementation"
+  default_prompt: "Use $neo4j-mcp to find the relevant Neo4j MCP implementation and tests for this littlegraph change."
