@@ -9,9 +9,9 @@ cargo run -p littlegraph -- load examples/user-friends/friends examples/user-fri
 ```
 
 If `examples/user-friends/friends` does not exist or is empty, littlegraph
-initializes it automatically. The script wraps the import in `:begin` and
-`:commit`, so every Cypher statement is committed atomically before the
-process exits.
+initializes it automatically. `load` runs every Cypher statement in one
+transaction, so the import is committed atomically only after the entire file
+succeeds.
 
 Open the same store in the writable console:
 
@@ -27,6 +27,5 @@ RETURN u.name, friend.name
 ORDER BY u.name, friend.name;
 ```
 
-To discard an explicit script transaction, end it with `:rollback` instead of
-`:commit`. Reaching end of input without either directive also rolls the
-transaction back and returns a failing process exit status.
+If any statement fails, `load` rolls back the entire import and returns a
+failing process exit status.

@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use littlegraph_bolt::{
     BoltAuth, BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
 };
-use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
+use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result};
 use littlegraph_mcp::{McpBearerToken, McpLimits, McpServer, McpServerConfig, McpTlsConfig};
 use littlegraph_query_api::{
     QueryApiLimits, QueryApiServer, QueryApiServerConfig, QueryApiTlsConfig, QueryBearerToken,
@@ -440,33 +440,27 @@ fn read_cypher(path: Option<&PathBuf>) -> Result<(String, String)> {
 
 fn execute_cypher_script(graph: &mut Graph, source: &str, input: &str) -> Result<()> {
     let items = parse_cypher_script(input);
-    let mut item_index = 0;
+    let mut transaction = graph.transaction().map_err(|error| {
+        Error::Execution(format!(
+            "{source}: failed to start script transaction: {error}"
+        ))
+    })?;
     let mut query_number = 0;
-    while item_index < items.len() {
-        let item = &items[item_index];
+    for item in &items {
         match &item.kind {
             ScriptItemKind::Query(query) => {
                 query_number += 1;
-                graph
+                transaction
                     .query(query, Params::new())
                     .map_err(|error| script_query_error(source, query_number, item.line, error))?;
-                item_index += 1;
             }
-            ScriptItemKind::Command(ShellCommand::Begin) => {
-                item_index = execute_transaction_block(
-                    graph,
-                    source,
-                    &items,
-                    item_index,
-                    &mut query_number,
-                )?;
-            }
-            ScriptItemKind::Command(ShellCommand::Commit | ShellCommand::Rollback) => {
-                return Err(script_command_error(
-                    source,
-                    item.line,
-                    Error::Transaction(TransactionErrorKind::NotActive),
-                ));
+            ScriptItemKind::Command(
+                ShellCommand::Begin | ShellCommand::Commit | ShellCommand::Rollback,
+            ) => {
+                return Err(Error::Execution(format!(
+                    "{source} line {}: transaction commands are not supported by load; the entire script runs in one transaction",
+                    item.line
+                )));
             }
             ScriptItemKind::Command(ShellCommand::Exit) => {
                 return Err(Error::Execution(format!(
@@ -476,74 +470,15 @@ fn execute_cypher_script(graph: &mut Graph, source: &str, input: &str) -> Result
             }
         }
     }
-    Ok(())
-}
-
-fn execute_transaction_block(
-    graph: &mut Graph,
-    source: &str,
-    items: &[ScriptItem],
-    begin_index: usize,
-    query_number: &mut usize,
-) -> Result<usize> {
-    let begin_line = items[begin_index].line;
-    let mut transaction = graph
-        .transaction()
-        .map_err(|error| script_command_error(source, begin_line, error))?;
-    let mut item_index = begin_index + 1;
-    while let Some(item) = items.get(item_index) {
-        match &item.kind {
-            ScriptItemKind::Query(query) => {
-                *query_number += 1;
-                transaction
-                    .query(query, Params::new())
-                    .map_err(|error| script_query_error(source, *query_number, item.line, error))?;
-                item_index += 1;
-            }
-            ScriptItemKind::Command(ShellCommand::Begin) => {
-                return Err(script_command_error(
-                    source,
-                    item.line,
-                    Error::Transaction(TransactionErrorKind::AlreadyActive),
-                ));
-            }
-            ScriptItemKind::Command(ShellCommand::Commit) => {
-                transaction
-                    .commit()
-                    .map_err(|error| script_command_error(source, item.line, error))?;
-                return Ok(item_index + 1);
-            }
-            ScriptItemKind::Command(ShellCommand::Rollback) => {
-                transaction
-                    .rollback()
-                    .map_err(|error| script_command_error(source, item.line, error))?;
-                return Ok(item_index + 1);
-            }
-            ScriptItemKind::Command(ShellCommand::Exit) => {
-                return Err(Error::Execution(format!(
-                    "{source} line {}: exit commands are not supported in scripts",
-                    item.line
-                )));
-            }
-        }
-    }
-
     transaction
-        .rollback()
-        .map_err(|error| script_command_error(source, begin_line, error))?;
-    Err(Error::Execution(format!(
-        "{source} line {begin_line}: transaction reaches end of script without :commit or :rollback"
-    )))
+        .commit()
+        .map_err(|error| Error::Execution(format!("{source}: failed to commit script: {error}")))
 }
 
 fn script_query_error(source: &str, number: usize, line: usize, error: Error) -> Error {
     Error::Execution(format!(
         "{source} statement {number} (line {line}): {error}"
     ))
-}
-
-fn script_command_error(source: &str, line: usize, error: Error) -> Error {
-    Error::Execution(format!("{source} line {line}: {error}"))
 }
 
 fn parse_cypher_script(input: &str) -> Vec<ScriptItem> {
@@ -1022,10 +957,15 @@ mod tests {
         let error = super::execute_cypher_script(
             &mut graph,
             "broken.cyp",
-            "CREATE (:Person); definitely not Cypher;",
+            "CREATE (:FailedScript); definitely not Cypher;",
         )
         .unwrap_err();
         assert!(error.to_string().contains("broken.cyp statement 2"));
+        assert!(graph
+            .query("MATCH (n:FailedScript) RETURN n", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
     }
 
     #[test]
@@ -1082,34 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn script_transactions_commit_and_roll_back() {
-        let home = tempfile::tempdir().unwrap();
-        let database = home.path().join("data/databases/neo4j");
-        Neo4jStorage::initialize_if_empty(&database).unwrap();
-        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
-
-        super::execute_cypher_script(
-            &mut graph,
-            "transactions.cyp",
-            concat!(
-                ":begin\n",
-                "CREATE (:ScriptNode {name: 'kept'});\n",
-                ":commit\n",
-                ":begin\n",
-                "CREATE (:ScriptNode {name: 'discarded'});\n",
-                ":rollback\n",
-            ),
-        )
-        .unwrap();
-
-        let result = graph
-            .query("MATCH (n:ScriptNode) RETURN n.name", Params::new())
-            .unwrap();
-        assert_eq!(result.rows[0].values, [Value::String("kept".to_owned())]);
-    }
-
-    #[test]
-    fn script_transaction_errors_and_eof_roll_back() {
+    fn script_rejects_transaction_commands_and_rolls_back() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
@@ -1117,46 +1030,18 @@ mod tests {
 
         let error = super::execute_cypher_script(
             &mut graph,
-            "failed.cyp",
-            ":begin\nCREATE (:FailedScript);\ndefinitely not Cypher;\n:commit\n",
+            "transactions.cyp",
+            "CREATE (:ScriptNode);\n:commit\n",
         )
         .unwrap_err();
+        assert!(error.to_string().contains("transactions.cyp line 2"));
         assert!(error
             .to_string()
-            .contains("failed.cyp statement 2 (line 3)"));
-        assert!(graph
-            .query("MATCH (n:FailedScript) RETURN n", Params::new())
-            .unwrap()
-            .rows
-            .is_empty());
+            .contains("the entire script runs in one transaction"));
 
-        let error =
-            super::execute_cypher_script(&mut graph, "eof.cyp", ":begin\nCREATE (:EofScript);")
-                .unwrap_err();
-        assert!(error.to_string().contains("eof.cyp line 1"));
-        assert!(error.to_string().contains("without :commit or :rollback"));
-        assert!(graph
-            .query("MATCH (n:EofScript) RETURN n", Params::new())
-            .unwrap()
-            .rows
-            .is_empty());
-    }
-
-    #[test]
-    fn script_rejects_invalid_transaction_command_order() {
-        let home = tempfile::tempdir().unwrap();
-        let database = home.path().join("data/databases/neo4j");
-        Neo4jStorage::initialize_if_empty(&database).unwrap();
-        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
-
-        let error =
-            super::execute_cypher_script(&mut graph, "commit.cyp", ":commit\n").unwrap_err();
-        assert!(error.to_string().contains("no transaction is active"));
-
-        let error =
-            super::execute_cypher_script(&mut graph, "nested.cyp", ":begin\n:begin\n:rollback\n")
-                .unwrap_err();
-        assert!(error.to_string().contains("nested.cyp line 2"));
-        assert!(error.to_string().contains("already active"));
+        let result = graph
+            .query("MATCH (n:ScriptNode) RETURN n", Params::new())
+            .unwrap();
+        assert!(result.rows.is_empty());
     }
 }

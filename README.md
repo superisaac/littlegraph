@@ -79,19 +79,10 @@ printf 'CREATE (:Person {name: "Alice"});' | \
   cargo run -p littlegraph -- load ./data/example -
 ```
 
-Statements outside an explicit transaction are auto-committed. A script can
-use shell commands on separate lines to define a transaction:
-
-```text
-:begin
-CREATE (:Person {name: 'Alice'});
-CREATE (:Person {name: 'Bob'});
-:commit
-```
-
-The supported transaction commands are `:begin`, `:commit`, and `:rollback`.
-If a script reaches EOF with an active transaction, littlegraph rolls it back
-and exits with a failure status.
+`load` executes the entire script in one transaction. It commits only after
+every statement succeeds; otherwise it rolls back all changes and exits with a
+failure status. Scripts do not use `:begin`, `:commit`, or `:rollback`; those
+transaction commands are available only in the interactive console.
 
 ## Bolt Server
 

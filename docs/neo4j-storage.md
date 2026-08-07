@@ -47,11 +47,10 @@ littlegraph load ./data/example import.cyp
 printf "CREATE (:Person {name: 'Alice'});" | littlegraph load ./data/example -
 ```
 
-Scripts may place `:begin`, `:commit`, and `:rollback` on separate lines.
-Statements outside an explicit transaction are auto-committed. A query error
-rolls back the active transaction and terminates the script. Reaching EOF with
-an active transaction also rolls it back and returns a failure status.
-`:exit`, `:quit`, `.exit`, and `.quit` are interactive-only commands.
+`load` executes every statement in the script in one transaction and commits
+only after all statements succeed. A query error rolls back the entire script
+and returns a failure status. Shell commands such as `:begin`, `:commit`,
+`:rollback`, `:exit`, and `:quit` are interactive-only.
 
 If the target database directory is missing or empty, the CLI initializes an
 empty `aligned-1.1` store. A non-empty directory is never initialized or
@@ -202,7 +201,7 @@ external side effects because it may execute more than once.
 
 The transaction handle exclusively borrows its `Graph`, is not `Send`, and
 does not support nested transactions. Savepoints are available through the
-Rust API; the CLI exposes only transaction boundaries.
+Rust API; the interactive CLI exposes transaction boundaries.
 
 See [Workspace Spill Benchmark](benchmarks/workspace-spill.md) for the
 repeatable spill benchmark and its interpretation.
