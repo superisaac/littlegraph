@@ -6,9 +6,12 @@ from neo4j.graph import Node, Relationship
 
 
 uri = os.environ.get("LITTLEGRAPH_BOLT_URI", "bolt://127.0.0.1:7687")
+username = os.environ.get("LITTLEGRAPH_BOLT_USER")
+password = os.environ.get("LITTLEGRAPH_BOLT_PASSWORD")
+auth = (username, password) if username is not None else Auth("none", None, None)
 driver = GraphDatabase.driver(
     uri,
-    auth=Auth("none", None, None),
+    auth=auth,
     encrypted=False,
 )
 driver.verify_connectivity()

@@ -65,6 +65,7 @@ Use `:exit`, `:quit`, or EOF to leave the console.
 littlegraph repl <neo4j-database-dir>
 littlegraph load <neo4j-database-dir> [<cypher-file|->]
 littlegraph serve <neo4j-database-dir> [--bolt <host:port>] \
+  [--bolt-auth-file <path>] \
   [--query <host:port>] [--query-bearer-token <token>]
 ```
 
@@ -104,6 +105,25 @@ Connect with a direct `bolt://` URI, encryption disabled, and the driver's
 no-auth authentication token. The server implements Bolt 5.4, auto-commit and
 explicit transactions, result paging, reset-after-failure, and a single-server
 routing table. The default database name is `neo4j`.
+
+Configure fixed Bolt usernames and passwords with `--bolt-auth-file`. It
+requires `--bolt`. The UTF-8 text file contains one `user:password` entry per
+line. Usernames and passwords must be non-empty, usernames must be unique, and
+blank lines are rejected. The first colon separates each username from its
+password, so passwords may contain additional colons:
+
+```bash
+printf '%s\n' 'app-user:local-secret' 'reader:another-secret' > auth.txt
+chmod 600 auth.txt
+cargo run -p littlegraph -- serve ./data/example \
+  --bolt 127.0.0.1:7687 --bolt-auth-file auth.txt
+```
+
+Clients must use the driver's Basic authentication token when this option is
+set. The credentials are loaded at startup and are not persisted in the
+database. User management, roles, authorization, and credential rotation are
+not provided. Restrict access to the authentication file and use TLS when
+clients connect over an untrusted network.
 
 ## Query API Server
 
@@ -158,9 +178,10 @@ plaintext. `--tls-ca` sends the private CA certificate as part of the server
 chain and does not enable client-certificate authentication. Clients must
 still trust that CA (or accept a self-signed certificate).
 
-Bolt password or bearer authentication, WebSocket transport, other Bolt
-versions, causal bookmarks, and clustering are not supported. Query parameters
-support null, booleans, signed integers, floats, strings, lists, and maps.
+Bolt bearer authentication, user management, authorization, WebSocket
+transport, other Bolt versions, causal bookmarks, and clustering are not
+supported. Query parameters support null, booleans, signed integers, floats,
+strings, lists, and maps.
 Results additionally support nodes, relationships, and paths. Temporal,
 spatial, byte-array, and vector values are not currently supported.
 

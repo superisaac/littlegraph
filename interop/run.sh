@@ -24,55 +24,74 @@ cd "$REPOSITORY_ROOT"
 cargo build -p littlegraph
 
 DATABASE_PATH="$WORK_DIRECTORY/neo4j"
-SERVER_LOG="$WORK_DIRECTORY/server.log"
 SERVER_BINARY="$REPOSITORY_ROOT/target/debug/littlegraph"
-"$SERVER_BINARY" serve "$DATABASE_PATH" --bolt 127.0.0.1:0 \
-    >"$WORK_DIRECTORY/server.stdout" 2>"$SERVER_LOG" &
-SERVER_PID=$!
-
-ADDRESS=""
-for _ in $(seq 1 200); do
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-        wait "$SERVER_PID" || true
-        cat "$SERVER_LOG" >&2
-        echo "littlegraph exited before reporting readiness" >&2
-        exit 1
-    fi
-    ADDRESS=$(sed -n 's/^Bolt server listening on //p' "$SERVER_LOG" | tail -n 1)
-    if [[ -n "$ADDRESS" ]]; then
-        break
-    fi
-    sleep 0.05
-done
-
-if [[ -z "$ADDRESS" ]]; then
-    cat "$SERVER_LOG" >&2
-    echo "timed out waiting for littlegraph readiness" >&2
-    exit 1
-fi
-
-export LITTLEGRAPH_BOLT_URI="bolt://$ADDRESS"
 
 npm ci --prefix interop/javascript --ignore-scripts
-npm run --prefix interop/javascript smoke
-
-mvn -q -f interop/java/pom.xml compile exec:java
-
 pip3 install \
     --disable-pip-version-check \
     --target "$WORK_DIRECTORY/python" \
     -r interop/python/requirements.txt
-PYTHONPATH="$WORK_DIRECTORY/python" python3 interop/python/smoke.py
 
-export LITTLEGRAPH_BOLT_URI="neo4j://$ADDRESS"
-PYTHONPATH="$WORK_DIRECTORY/python" python3 interop/python/smoke.py
+run_matrix() {
+    local mode=$1
+    local server_log="$WORK_DIRECTORY/server-$mode.log"
+    local auth_args=()
+    if [[ "$mode" == "basic" ]]; then
+        export LITTLEGRAPH_BOLT_USER="interop-user"
+        export LITTLEGRAPH_BOLT_PASSWORD="interop-password"
+        local auth_file="$WORK_DIRECTORY/bolt-auth.txt"
+        printf '%s\n' \
+            "unused-user:unused-password" \
+            "$LITTLEGRAPH_BOLT_USER:$LITTLEGRAPH_BOLT_PASSWORD" >"$auth_file"
+        chmod 600 "$auth_file"
+        auth_args=(--bolt-auth-file "$auth_file")
+    else
+        unset LITTLEGRAPH_BOLT_USER LITTLEGRAPH_BOLT_PASSWORD
+    fi
 
-kill -TERM "$SERVER_PID"
-if ! wait "$SERVER_PID"; then
-    echo "littlegraph did not shut down successfully" >&2
-    exit 1
-fi
-SERVER_PID=""
+    "$SERVER_BINARY" serve "$DATABASE_PATH" --bolt 127.0.0.1:0 "${auth_args[@]}" \
+        >"$WORK_DIRECTORY/server-$mode.stdout" 2>"$server_log" &
+    SERVER_PID=$!
+
+    local address=""
+    for _ in $(seq 1 200); do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            wait "$SERVER_PID" || true
+            cat "$server_log" >&2
+            echo "littlegraph exited before reporting readiness" >&2
+            exit 1
+        fi
+        address=$(sed -n 's/^Bolt server listening on //p' "$server_log" | tail -n 1)
+        if [[ -n "$address" ]]; then
+            break
+        fi
+        sleep 0.05
+    done
+
+    if [[ -z "$address" ]]; then
+        cat "$server_log" >&2
+        echo "timed out waiting for littlegraph readiness" >&2
+        exit 1
+    fi
+
+    export LITTLEGRAPH_BOLT_URI="bolt://$address"
+    npm run --prefix interop/javascript smoke
+    mvn -q -f interop/java/pom.xml compile exec:java
+    PYTHONPATH="$WORK_DIRECTORY/python" python3 interop/python/smoke.py
+
+    export LITTLEGRAPH_BOLT_URI="neo4j://$address"
+    PYTHONPATH="$WORK_DIRECTORY/python" python3 interop/python/smoke.py
+
+    kill -TERM "$SERVER_PID"
+    if ! wait "$SERVER_PID"; then
+        echo "littlegraph did not shut down successfully" >&2
+        exit 1
+    fi
+    SERVER_PID=""
+}
+
+run_matrix none
+run_matrix basic
 
 "$SERVER_BINARY" load "$DATABASE_PATH" - </dev/null
-echo "all Bolt driver interoperability and routing suites passed"
+echo "all no-auth and Basic Auth Bolt driver interoperability and routing suites passed"

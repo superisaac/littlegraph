@@ -183,6 +183,7 @@ async fn open_session_and_serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         Some("neo4j".into()),
         config.limits.transaction_timeout,
     )
+    .with_authentication(config.auth.clone())
     .with_retained_result_limits(
         config.limits.max_retained_rows,
         config.limits.max_retained_bytes,
@@ -445,6 +446,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: database,
+            auth: None,
             tls: Some(tls),
             limits: crate::BoltLimits::default(),
         };
@@ -498,6 +500,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: Some(BoltTlsConfig {
                 certificate_file,
                 ca_file: None,
@@ -519,6 +522,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: None,
             limits: crate::BoltLimits::default(),
         };
@@ -536,6 +540,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_authentication_failure_is_sent_before_connection_close() {
+        let directory = tempfile::tempdir().unwrap();
+        Neo4jStorage::initialize_if_empty(directory.path()).unwrap();
+        let server = BoltServer::bind(BoltServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_addr: "127.0.0.1:7687".parse().unwrap(),
+            database_path: directory.path().to_path_buf(),
+            auth: Some(crate::BoltAuth::new("alice", "secret").unwrap()),
+            tls: None,
+            limits: crate::BoltLimits::default(),
+        })
+        .await
+        .unwrap();
+        let address = server.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(server.serve(shutdown.clone()));
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        negotiate(&mut stream).await;
+        let hello = PackValue::Structure {
+            tag: 0x01,
+            fields: vec![PackValue::Map(std::collections::BTreeMap::from([
+                ("user_agent".into(), PackValue::String("test/1".into())),
+                (
+                    "bolt_agent".into(),
+                    PackValue::Map(std::collections::BTreeMap::from([(
+                        "product".into(),
+                        PackValue::String("test/1".into()),
+                    )])),
+                ),
+            ]))],
+        };
+        assert!(matches!(
+            send(&mut stream, hello).await,
+            PackValue::Structure { tag: 0x70, .. }
+        ));
+        let logon = PackValue::Structure {
+            tag: 0x6A,
+            fields: vec![PackValue::Map(std::collections::BTreeMap::from([
+                ("scheme".into(), PackValue::String("basic".into())),
+                ("principal".into(), PackValue::String("alice".into())),
+                ("credentials".into(), PackValue::String("wrong".into())),
+            ]))],
+        };
+        assert!(matches!(
+            send(&mut stream, logon).await,
+            PackValue::Structure { tag: 0x7F, .. }
+        ));
+        let mut byte = [0_u8; 1];
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn advertises_the_bound_port_when_configured_with_port_zero() {
         let directory = tempfile::tempdir().unwrap();
         Neo4jStorage::initialize_if_empty(directory.path()).unwrap();
@@ -543,6 +603,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:0".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: None,
             limits: crate::BoltLimits::default(),
         };
@@ -607,6 +668,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: None,
             limits: crate::BoltLimits {
                 outbound_chunk_bytes: 3,
@@ -701,6 +763,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: None,
             limits: crate::BoltLimits {
                 max_connections: 1,
@@ -812,6 +875,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: None,
             limits: crate::BoltLimits::default(),
         };
@@ -969,6 +1033,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            auth: None,
             tls: None,
             limits: crate::BoltLimits::default(),
         };

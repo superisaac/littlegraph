@@ -1,7 +1,13 @@
 import neo4j from "neo4j-driver";
 
 const uri = process.env.LITTLEGRAPH_BOLT_URI ?? "bolt://127.0.0.1:7687";
-const driver = neo4j.driver(uri, neo4j.auth.none(), {
+const auth = process.env.LITTLEGRAPH_BOLT_USER === undefined
+  ? neo4j.auth.none()
+  : neo4j.auth.basic(
+      process.env.LITTLEGRAPH_BOLT_USER,
+      process.env.LITTLEGRAPH_BOLT_PASSWORD,
+    );
+const driver = neo4j.driver(uri, auth, {
   encrypted: "ENCRYPTION_OFF",
 });
 

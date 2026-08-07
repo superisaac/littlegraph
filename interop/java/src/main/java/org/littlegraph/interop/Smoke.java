@@ -20,8 +20,12 @@ public final class Smoke {
         var uri = System.getenv().getOrDefault(
                 "LITTLEGRAPH_BOLT_URI", "bolt://127.0.0.1:7687");
         var config = Config.builder().withoutEncryption().build();
+        var username = System.getenv("LITTLEGRAPH_BOLT_USER");
+        var auth = username == null
+                ? AuthTokens.none()
+                : AuthTokens.basic(username, System.getenv("LITTLEGRAPH_BOLT_PASSWORD"));
 
-        try (Driver driver = GraphDatabase.driver(uri, AuthTokens.none(), config)) {
+        try (Driver driver = GraphDatabase.driver(uri, auth, config)) {
             driver.verifyConnectivity();
             runSessionChecks(driver);
             runConcurrentChecks(driver);

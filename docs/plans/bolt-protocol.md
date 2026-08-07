@@ -43,6 +43,9 @@ implementation includes:
   timeouts, and TLS-required listeners;
 - the explicit Bolt 5.4 state machine, including all request/state pairs,
   failure recovery, RESET, LOGOFF, GOODBYE, and result multiplexing by query ID;
+- optional auth-file username/password authentication using Bolt Basic Auth,
+  with constant-time credential comparison and terminal authentication
+  failures;
 - retained auto-commit and explicit database transactions with rollback on
   reset, disconnect, half-close, shutdown, timeout, and cancellation;
 - configurable connection, authentication, transaction, query memory,
@@ -112,7 +115,8 @@ wire behavior and use the vendored source and tests as a compatibility oracle.
 - Node, relationship, unbound-relationship, and path result structures in the
   Bolt 5.4 layout.
 - Direct connections from at least the official Neo4j Java, Python, and
-  JavaScript drivers with encryption disabled and an explicit no-auth token.
+  JavaScript drivers with encryption disabled, using either an explicit
+  no-auth token or configured Basic Auth credentials.
 - `ROUTE` returns a single-server routing table using the configured advertised
   Bolt address, so `neo4j://` can be tested without claiming cluster support.
 
@@ -121,10 +125,9 @@ wire behavior and use the vendored source and tests as a compatibility oracle.
 - WebSocket, Unix-domain sockets, HTTP discovery, and the PROXY protocol.
 - Optional plaintext and TLS on the same listener, mutual TLS, encrypted
   private keys, certificate reload, and revocation checking.
-- Password authentication, users, roles, authorization, impersonation, and
-  credential rotation. Until littlegraph has an authentication subsystem,
-  only `scheme: "none"` is accepted; basic or bearer credentials fail rather
-  than being silently trusted.
+- Persistent users, roles, authorization, impersonation, credential rotation,
+  and bearer authentication. Fixed Basic Auth is only enabled when the server
+  is configured with `--bolt-auth-file`.
 - Bolt 4.x, other Bolt 5.x revisions, Bolt 6.x, the modern v2 handshake, and
   negotiated capabilities. Version-specific codecs must make adding them
   possible without branching throughout the session logic.
@@ -302,8 +305,11 @@ metadata fields must be derived from the Bolt 5.4 classes in `vendors/neo4j`.
 Important behavior includes:
 
 - `HELLO` validates the user agent and returns `server`, `connection_id`, and
-  authentication hints appropriate to no-auth operation.
-- `LOGON` accepts only the no-auth scheme. `LOGOFF` returns to authentication.
+  authentication hints appropriate to the configured authentication mode.
+- `LOGON` accepts `scheme: "none"` when authentication is disabled, or the
+  configured username and password with `scheme: "basic"` when enabled.
+  Authentication failures return `Neo.ClientError.Security.Unauthorized` and
+  close the connection. `LOGOFF` returns to authentication.
 - `RUN` validates metadata (`db`, access mode, timeout, bookmarks, and
   unsupported impersonation/notification options), executes the query in a
   retained transaction, stores a cursor, and returns field names.
@@ -452,8 +458,9 @@ Exit criterion: the command starts on an ephemeral or fixed port, rejects a
 ### Phase 5: Driver interoperability and hardening
 
 - Run Java, Python, and JavaScript official-driver matrices using direct Bolt,
-  no authentication, plaintext, auto-commit, managed explicit transactions,
-  parameters, paging, reset-after-failure, and concurrent clients.
+  both no authentication and Basic Auth, plaintext, auto-commit, managed
+  explicit transactions, parameters, paging, reset-after-failure, and
+  concurrent clients.
 - Add selected cases from Neo4j `bolt-it`, especially handshake ranges,
   malformed messages, state violations, and streaming.
 - Add cargo-fuzz targets for handshake, chunks, PackStream, and message decode;
@@ -492,8 +499,8 @@ separate opt-in job when their language runtimes are not available locally.
 The first Bolt release is complete when:
 
 1. `littlegraph serve <dir> --bolt <host:port>` starts and stops predictably.
-2. A supported official driver negotiates Bolt 5.4 with no auth and can execute
-   parameterized read and write queries.
+2. A supported official driver negotiates Bolt 5.4 with no auth or configured
+   Basic Auth and can execute parameterized read and write queries.
 3. Auto-commit and explicit commit/rollback preserve littlegraph transaction
    semantics, including rollback on disconnect and reset.
 4. Results page correctly through `PULL`/`DISCARD` and encode all currently
@@ -510,7 +517,7 @@ The first Bolt release is complete when:
 ## 14. Follow-up Roadmap
 
 After the initial contract is stable, add features independently in this
-order: real authentication/authorization; additional Bolt 5.x and 4.4
+order: persistent users and authorization; additional Bolt 5.x and 4.4
 compatibility; true streaming execution in core;
 durable bookmarks and richer summary metadata; then Bolt 6.x and modern
 handshake capabilities. Each protocol version must have its own conformance

@@ -69,9 +69,16 @@ pub mod fuzzing {
     }
 }
 
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
 
 pub use error::{BoltError, Result};
 pub use server::BoltServer;
@@ -248,9 +255,148 @@ pub struct BoltServerConfig {
     pub listen_addr: SocketAddr,
     pub advertised_addr: SocketAddr,
     pub database_path: PathBuf,
+    /// Optional fixed username/password authentication for Bolt clients.
+    pub auth: Option<BoltAuth>,
     /// TLS certificate chain and private key configuration. When present, TLS is required.
     pub tls: Option<BoltTlsConfig>,
     pub limits: BoltLimits,
+}
+
+/// A fixed set of Bolt username/password credentials.
+///
+/// The cleartext values are hashed during construction and are never included
+/// in debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BoltAuth(Arc<BoltAuthData>);
+
+#[derive(PartialEq, Eq)]
+struct BoltAuthData {
+    credentials: Vec<BoltCredential>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BoltCredential {
+    username_digest: [u8; 32],
+    password_digest: [u8; 32],
+}
+
+impl BoltAuth {
+    pub fn new(username: impl AsRef<str>, password: impl AsRef<str>) -> Result<Self> {
+        let username = username.as_ref();
+        let password = password.as_ref();
+        if username.is_empty() {
+            return Err(BoltError::InvalidConfiguration(
+                "Bolt authentication username must not be empty".into(),
+            ));
+        }
+        if username
+            .chars()
+            .any(|character| matches!(character, ':' | '\r' | '\n'))
+        {
+            return Err(BoltError::InvalidConfiguration(
+                "Bolt authentication username contains an auth-file delimiter".into(),
+            ));
+        }
+        if password.is_empty() {
+            return Err(BoltError::InvalidConfiguration(
+                "Bolt authentication password must not be empty".into(),
+            ));
+        }
+        if password
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n'))
+        {
+            return Err(BoltError::InvalidConfiguration(
+                "Bolt authentication password contains an auth-file line ending".into(),
+            ));
+        }
+        Ok(Self(Arc::new(BoltAuthData {
+            credentials: vec![BoltCredential {
+                username_digest: Sha256::digest(username.as_bytes()).into(),
+                password_digest: Sha256::digest(password.as_bytes()).into(),
+            }],
+        })))
+    }
+
+    /// Load newline-delimited `user:password` credentials from a UTF-8 file.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let contents = fs::read_to_string(path).map_err(|error| {
+            BoltError::InvalidConfiguration(format!(
+                "failed to read Bolt auth file {}: {error}",
+                path.display()
+            ))
+        })?;
+        Self::from_lines(
+            contents
+                .lines()
+                .enumerate()
+                .map(|(index, line)| (index + 1, line)),
+        )
+    }
+
+    fn from_lines<'a>(lines: impl IntoIterator<Item = (usize, &'a str)>) -> Result<Self> {
+        let mut credentials = Vec::new();
+        let mut usernames = HashSet::new();
+        for (line_number, line) in lines {
+            let Some((username, password)) = line.split_once(':') else {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "must use the format user:password",
+                ));
+            };
+            if username.is_empty() {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "username must not be empty",
+                ));
+            }
+            if password.is_empty() {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "password must not be empty",
+                ));
+            }
+            let username_digest: [u8; 32] = Sha256::digest(username.as_bytes()).into();
+            if !usernames.insert(username_digest) {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "username is duplicated",
+                ));
+            }
+            credentials.push(BoltCredential {
+                username_digest,
+                password_digest: Sha256::digest(password.as_bytes()).into(),
+            });
+        }
+        if credentials.is_empty() {
+            return Err(BoltError::InvalidConfiguration(
+                "Bolt auth file must contain at least one credential".into(),
+            ));
+        }
+        Ok(Self(Arc::new(BoltAuthData { credentials })))
+    }
+
+    pub(crate) fn matches(&self, username: &str, password: &str) -> bool {
+        let username_digest: [u8; 32] = Sha256::digest(username.as_bytes()).into();
+        let password_digest: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        let mut matched = Choice::from(0);
+        for credential in &self.0.credentials {
+            matched |= credential.username_digest.ct_eq(&username_digest)
+                & credential.password_digest.ct_eq(&password_digest);
+        }
+        bool::from(matched)
+    }
+}
+
+fn invalid_auth_file_line(line_number: usize, reason: &str) -> BoltError {
+    BoltError::InvalidConfiguration(format!("Bolt auth file line {line_number} {reason}"))
+}
+
+impl fmt::Debug for BoltAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BoltAuth([REDACTED])")
+    }
 }
 
 /// PEM files used by a TLS-enabled Bolt server.
@@ -295,6 +441,49 @@ impl BoltServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bolt_auth_validates_hashes_and_redacts_credentials() {
+        let auth = BoltAuth::new("alice", "secret:with:colons").unwrap();
+        assert!(auth.matches("alice", "secret:with:colons"));
+        assert!(!auth.matches("alice", "wrong"));
+        assert!(!auth.matches("bob", "secret:with:colons"));
+        assert_eq!(format!("{auth:?}"), "BoltAuth([REDACTED])");
+    }
+
+    #[test]
+    fn bolt_auth_file_loads_multiple_credentials_and_rejects_invalid_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.txt");
+        fs::write(&path, "alice:secret:with:colons\r\nbob:password\n").unwrap();
+        let auth = BoltAuth::from_file(&path).unwrap();
+        assert!(auth.matches("alice", "secret:with:colons"));
+        assert!(auth.matches("bob", "password"));
+        assert!(!auth.matches("bob", "wrong"));
+        assert_eq!(format!("{auth:?}"), "BoltAuth([REDACTED])");
+
+        for (contents, expected) in [
+            ("", "at least one credential"),
+            ("missing-separator\n", "line 1 must use the format"),
+            (":password\n", "line 1 username must not be empty"),
+            ("alice:\n", "line 1 password must not be empty"),
+            ("alice:one\n\nalice:two\n", "line 2 must use the format"),
+            ("alice:one\nalice:two\n", "line 2 username is duplicated"),
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert!(matches!(
+                BoltAuth::from_file(&path),
+                Err(BoltError::InvalidConfiguration(message)) if message.contains(expected)
+            ));
+        }
+
+        fs::write(&path, [0xff]).unwrap();
+        assert!(matches!(
+            BoltAuth::from_file(&path),
+            Err(BoltError::InvalidConfiguration(message))
+                if message.contains("failed to read Bolt auth file")
+        ));
+    }
 
     #[test]
     fn pre_authentication_limits_match_neo4j_defaults() {

@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::message::{Metadata, RequestMessage, ResponseMessage, RunMessage, StreamMessage};
 use crate::packstream::PackValue;
+use crate::BoltAuth;
 
 const INVALID_REQUEST: &str = "Neo.ClientError.Request.Invalid";
 const SECURITY_UNAUTHORIZED: &str = "Neo.ClientError.Security.Unauthorized";
@@ -84,6 +85,7 @@ pub(crate) struct Session<E> {
     retained_bytes: usize,
     max_transaction_timeout: Duration,
     transaction_deadline: Option<Instant>,
+    auth: Option<BoltAuth>,
 }
 
 impl<E: QueryEngine> Session<E> {
@@ -112,7 +114,13 @@ impl<E: QueryEngine> Session<E> {
             retained_bytes: 0,
             max_transaction_timeout,
             transaction_deadline: None,
+            auth: None,
         }
+    }
+
+    pub(crate) fn with_authentication(mut self, auth: Option<BoltAuth>) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub(crate) fn with_retained_result_limits(
@@ -187,20 +195,12 @@ impl<E: QueryEngine> Session<E> {
                 ]))]
             }
             (SessionState::Authentication, RequestMessage::Logon(auth)) => {
-                match auth.get("scheme") {
-                    Some(PackValue::String(scheme)) if scheme == "none" => {
-                        self.state = SessionState::Ready;
-                        self.reset_state = SessionState::Ready;
-                        vec![ResponseMessage::Success(BTreeMap::new())]
-                    }
-                    _ => {
-                        self.fail(
-                            SECURITY_UNAUTHORIZED,
-                            "only the `none` authentication scheme is supported",
-                        )
-                        .await
-                    }
+                if let Err(message) = self.authenticate(&auth) {
+                    return self.fail_authentication(message).await;
                 }
+                self.state = SessionState::Ready;
+                self.reset_state = SessionState::Ready;
+                vec![ResponseMessage::Success(BTreeMap::new())]
             }
             (SessionState::Ready, RequestMessage::Logoff) => {
                 self.state = SessionState::Authentication;
@@ -632,6 +632,29 @@ impl<E: QueryEngine> Session<E> {
         metadata
     }
 
+    fn authenticate(&self, token: &Metadata) -> std::result::Result<(), String> {
+        let scheme = auth_string(token, "scheme")?;
+        let Some(expected) = &self.auth else {
+            return if scheme == "none" {
+                Ok(())
+            } else {
+                Err("only the `none` authentication scheme is supported".into())
+            };
+        };
+        if scheme != "basic" {
+            return Err(format!(
+                "Unsupported authentication token, scheme '{scheme}' is not supported."
+            ));
+        }
+        let username = auth_string(token, "principal")?;
+        let password = auth_string(token, "credentials")?;
+        if expected.matches(username, password) {
+            Ok(())
+        } else {
+            Err("The client is unauthorized due to authentication failure.".into())
+        }
+    }
+
     async fn fail(&mut self, code: &str, message: impl Into<String>) -> Vec<ResponseMessage> {
         self.fail_engine(EngineFailure::new(code, message)).await
     }
@@ -647,12 +670,35 @@ impl<E: QueryEngine> Session<E> {
         }]
     }
 
+    async fn fail_authentication(&mut self, message: impl Into<String>) -> Vec<ResponseMessage> {
+        self.clear_cursors();
+        self.transaction_deadline = None;
+        let _ = self.engine.reset().await;
+        self.state = SessionState::Closed;
+        vec![ResponseMessage::Failure {
+            code: SECURITY_UNAUTHORIZED.into(),
+            message: message.into(),
+        }]
+    }
+
     pub(crate) async fn close(&mut self) {
         self.clear_cursors();
         self.transaction_deadline = None;
         self.engine.cancel();
         let _ = self.engine.reset().await;
         self.state = SessionState::Closed;
+    }
+}
+
+fn auth_string<'a>(token: &'a Metadata, key: &str) -> std::result::Result<&'a str, String> {
+    match token.get(key) {
+        Some(PackValue::String(value)) => Ok(value),
+        Some(_) => Err(format!(
+            "Unsupported authentication token, the value associated with the key `{key}` must be a String"
+        )),
+        None => Err(format!(
+            "Unsupported authentication token, missing key `{key}`"
+        )),
     }
 }
 
@@ -737,6 +783,10 @@ mod tests {
             Some("neo4j".into()),
             Duration::from_secs(30),
         )
+    }
+
+    fn password_session() -> Session<FakeEngine> {
+        session().with_authentication(Some(BoltAuth::new("alice", "secret").unwrap()))
     }
 
     fn hello() -> RequestMessage {
@@ -975,9 +1025,74 @@ mod tests {
             .await;
         assert!(matches!(
             response.as_slice(),
-            [ResponseMessage::Failure { .. }]
+            [ResponseMessage::Failure { code, .. }] if code == SECURITY_UNAUTHORIZED
         ));
-        assert_eq!(session.state(), SessionState::Failed);
+        assert_eq!(session.state(), SessionState::Closed);
+    }
+
+    #[tokio::test]
+    async fn configured_basic_authentication_supports_logoff_and_reauthentication() {
+        let mut session = password_session();
+        session.handle(hello()).await;
+        let logon = RequestMessage::Logon(BTreeMap::from([
+            ("scheme".into(), PackValue::String("basic".into())),
+            ("principal".into(), PackValue::String("alice".into())),
+            ("credentials".into(), PackValue::String("secret".into())),
+        ]));
+        assert!(matches!(
+            session.handle(logon.clone()).await.as_slice(),
+            [ResponseMessage::Success(metadata)] if metadata.is_empty()
+        ));
+        assert_eq!(session.state(), SessionState::Ready);
+
+        assert!(matches!(
+            session.handle(RequestMessage::Logoff).await.as_slice(),
+            [ResponseMessage::Success(metadata)] if metadata.is_empty()
+        ));
+        assert_eq!(session.state(), SessionState::Authentication);
+        assert!(matches!(
+            session.handle(logon).await.as_slice(),
+            [ResponseMessage::Success(_)]
+        ));
+        assert_eq!(session.state(), SessionState::Ready);
+    }
+
+    #[tokio::test]
+    async fn configured_basic_authentication_rejects_invalid_tokens_and_closes() {
+        let tokens = [
+            BTreeMap::new(),
+            BTreeMap::from([("scheme".into(), PackValue::String("none".into()))]),
+            BTreeMap::from([
+                ("scheme".into(), PackValue::String("basic".into())),
+                ("principal".into(), PackValue::String("bob".into())),
+                ("credentials".into(), PackValue::String("secret".into())),
+            ]),
+            BTreeMap::from([
+                ("scheme".into(), PackValue::String("basic".into())),
+                ("principal".into(), PackValue::String("alice".into())),
+                ("credentials".into(), PackValue::String("wrong".into())),
+            ]),
+            BTreeMap::from([
+                ("scheme".into(), PackValue::String("basic".into())),
+                ("principal".into(), PackValue::Integer(1)),
+                ("credentials".into(), PackValue::String("secret".into())),
+            ]),
+            BTreeMap::from([
+                ("scheme".into(), PackValue::String("basic".into())),
+                ("principal".into(), PackValue::String("alice".into())),
+            ]),
+        ];
+
+        for token in tokens {
+            let mut session = password_session();
+            session.handle(hello()).await;
+            let response = session.handle(RequestMessage::Logon(token)).await;
+            assert!(matches!(
+                response.as_slice(),
+                [ResponseMessage::Failure { code, .. }] if code == SECURITY_UNAUTHORIZED
+            ));
+            assert_eq!(session.state(), SessionState::Closed);
+        }
     }
 
     #[tokio::test]

@@ -127,3 +127,37 @@ fn invalid_arguments_have_nonzero_exit_code() {
     assert!(diagnostics.contains("invalid value 'not-an-address'"));
     assert!(diagnostics.contains("--bolt <HOST:PORT>"));
 }
+
+#[test]
+fn invalid_bolt_auth_file_has_nonzero_exit_code_without_echoing_contents() {
+    for (contents, expected) in [
+        ("", "at least one credential"),
+        ("missing-separator\n", "line 1 must use the format"),
+        (":password\n", "line 1 username must not be empty"),
+        ("alice:\n", "line 1 password must not be empty"),
+        ("alice:one\nalice:two\n", "line 2 username is duplicated"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("neo4j");
+        let auth_file = directory.path().join("auth.txt");
+        std::fs::write(&auth_file, contents).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
+            .args([
+                "serve",
+                database.to_str().unwrap(),
+                "--bolt",
+                "127.0.0.1:0",
+                "--bolt-auth-file",
+                auth_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostics.contains(expected), "{diagnostics}");
+        if !contents.trim().is_empty() {
+            assert!(!diagnostics.contains(contents.trim()), "{diagnostics}");
+        }
+    }
+}

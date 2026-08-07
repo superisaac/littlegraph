@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use littlegraph_bolt::{
-    BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
+    BoltAuth, BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
 };
 use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
 use littlegraph_mcp::{McpBearerToken, McpLimits, McpServer, McpServerConfig, McpTlsConfig};
@@ -57,6 +57,14 @@ enum CliCommand {
             required_unless_present_any = ["query_addr", "mcp_addr"]
         )]
         bolt_addr: Option<SocketAddr>,
+        /// Load allowed Bolt usernames and passwords from this file.
+        #[arg(
+            long = "bolt-auth-file",
+            value_name = "PATH",
+            requires = "bolt_addr",
+            value_parser = parse_bolt_auth_file
+        )]
+        bolt_auth_file: Option<Box<PathBuf>>,
         /// Start the Neo4j Query API on this address.
         #[arg(
             long = "query",
@@ -151,6 +159,7 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
         CliCommand::Serve {
             database_path,
             bolt_addr,
+            bolt_auth_file,
             query_addr,
             query_bearer_token,
             mcp_addr,
@@ -161,6 +170,7 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
             database_path,
             ServeOptions {
                 bolt_addr,
+                bolt_auth_file,
                 query_addr,
                 query_bearer_token,
                 mcp_addr,
@@ -198,12 +208,17 @@ fn parse_query_bearer_token(token: &str) -> std::result::Result<QueryBearerToken
     Ok(QueryBearerToken::from_cli_argument(token))
 }
 
+fn parse_bolt_auth_file(path: &str) -> std::result::Result<Box<PathBuf>, String> {
+    Ok(Box::new(PathBuf::from(path)))
+}
+
 fn parse_mcp_bearer_token(token: &str) -> std::result::Result<McpBearerToken, String> {
     Ok(McpBearerToken::from_cli_argument(token))
 }
 
 struct ServeOptions {
     bolt_addr: Option<SocketAddr>,
+    bolt_auth_file: Option<Box<PathBuf>>,
     query_addr: Option<SocketAddr>,
     query_bearer_token: Option<QueryBearerToken>,
     mcp_addr: Option<McpListenAddress>,
@@ -218,6 +233,7 @@ fn run_server(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let ServeOptions {
         bolt_addr,
+        bolt_auth_file,
         query_addr,
         query_bearer_token,
         mcp_addr,
@@ -232,6 +248,9 @@ fn run_server(
         )
         .into());
     }
+    let bolt_auth = bolt_auth_file
+        .map(|path| BoltAuth::from_file(path.as_ref()))
+        .transpose()?;
     let tls_enabled = tls_cert.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -243,6 +262,7 @@ fn run_server(
                     listen_addr,
                     advertised_addr: listen_addr,
                     database_path: database_path.clone(),
+                    auth: bolt_auth,
                     tls: tls_cert.clone().map(|certificate_file| BoltTlsConfig {
                         certificate_file,
                         ca_file: tls_ca.clone(),
@@ -698,6 +718,7 @@ mod tests {
         let expected = Ok(super::CliCommand::Serve {
             database_path: std::path::PathBuf::from("/data/graph"),
             bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
+            bolt_auth_file: None,
             query_addr: None,
             query_bearer_token: None,
             mcp_addr: None,
@@ -728,10 +749,32 @@ mod tests {
     }
 
     #[test]
+    fn resolves_bolt_auth_file_path() {
+        let command = cli_args(&[
+            "littlegraph",
+            "serve",
+            "/data/graph",
+            "--bolt",
+            "127.0.0.1:7687",
+            "--bolt-auth-file",
+            "auth.txt",
+        ])
+        .unwrap();
+        let super::CliCommand::Serve { bolt_auth_file, .. } = command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(
+            bolt_auth_file,
+            Some(Box::new(std::path::PathBuf::from("auth.txt")))
+        );
+    }
+
+    #[test]
     fn resolves_serve_tls_files_in_any_order() {
         let expected = Ok(super::CliCommand::Serve {
             database_path: std::path::PathBuf::from("/data/graph"),
             bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
+            bolt_auth_file: None,
             query_addr: None,
             query_bearer_token: None,
             mcp_addr: None,
@@ -856,6 +899,22 @@ mod tests {
                 "127.0.0.1:7687",
                 "--query",
                 "not-an-address",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--query",
+                "127.0.0.1:7474",
+                "--bolt-auth-file",
+                "auth.txt",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--bolt-auth",
+                "alice:secret",
             ],
             vec![
                 "serve",
