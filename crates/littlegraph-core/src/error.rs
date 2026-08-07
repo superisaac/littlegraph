@@ -159,6 +159,8 @@ pub enum Error {
     UnsupportedQueryFeature(String),
     #[error("write queries are not supported: {0}")]
     UnsupportedWriteQuery(String),
+    #[error("writing is not allowed in a read-only transaction")]
+    AccessMode,
     #[error("invalid query: {0}")]
     Validation(String),
     #[error("unknown procedure: {name}")]

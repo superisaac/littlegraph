@@ -233,6 +233,8 @@ pub struct TransactionOptions {
     pub max_journal_bytes: Option<u64>,
     /// Optional token that may be cancelled from another thread.
     pub cancellation_token: Option<CancellationToken>,
+    /// Reject statements and procedures which may write data.
+    pub read_only: bool,
 }
 
 /// A thread-safe signal used to cancel a transaction cooperatively.
@@ -290,6 +292,7 @@ pub struct Transaction<'graph> {
     max_workspace_bytes: Option<usize>,
     max_records: Option<usize>,
     max_query_memory_bytes: Option<usize>,
+    read_only: bool,
     not_send: PhantomData<Rc<()>>,
 }
 
@@ -422,6 +425,7 @@ impl Graph {
             max_workspace_bytes: options.max_workspace_bytes,
             max_records: options.max_records,
             max_query_memory_bytes: options.max_query_memory_bytes,
+            read_only: options.read_only,
             not_send: PhantomData,
         })
     }
@@ -1227,6 +1231,9 @@ impl Transaction<'_> {
             query_memory_bytes: Cell::new(0),
         };
         let result = parse_statement(query).and_then(|statement| {
+            if self.read_only && is_write_statement(&statement)? {
+                return Err(Error::AccessMode);
+            }
             self.graph
                 .execute_controlled_statement(statement, &params, control)
         });
@@ -2024,6 +2031,36 @@ mod transaction_option_tests {
             .collect::<Vec<_>>();
         assert!(!property_keys.contains(&Value::String("rollbackOne".to_owned())));
         assert!(!property_keys.contains(&Value::String("rollbackTwo".to_owned())));
+    }
+
+    #[test]
+    fn read_only_transaction_options_reject_writes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        {
+            let mut transaction = graph
+                .transaction_with_options(TransactionOptions {
+                    read_only: true,
+                    ..TransactionOptions::default()
+                })
+                .unwrap();
+            assert_eq!(
+                transaction.query("RETURN 1", Params::new()).unwrap().rows[0].values,
+                [Value::Integer(1)]
+            );
+            assert!(matches!(
+                transaction.query("CREATE (:ReadOnlyDenied)", Params::new()),
+                Err(Error::AccessMode)
+            ));
+        }
+
+        let result = graph
+            .query("MATCH (n:ReadOnlyDenied) RETURN n", Params::new())
+            .unwrap();
+        assert!(result.rows.is_empty());
     }
 
     #[test]

@@ -9,6 +9,9 @@ use littlegraph_bolt::{
     BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
 };
 use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
+use littlegraph_query_api::{
+    QueryApiLimits, QueryApiServer, QueryApiServerConfig, QueryApiTlsConfig, QueryBearerToken,
+};
 
 use crate::shell::{parse_shell_command, ShellCommand};
 
@@ -40,12 +43,35 @@ enum CliCommand {
         #[arg(value_name = "CYPHER_FILE")]
         cypher_path: Option<PathBuf>,
     },
-    /// Start a Bolt server.
+    /// Start one or both network API servers.
+    #[command(after_help = "At least one of --bolt or --query is required.")]
     Serve {
         #[arg(value_name = "NEO4J_DATABASE_DIR")]
         database_path: PathBuf,
-        #[arg(long = "bolt", value_name = "HOST:PORT", value_parser = resolve_address)]
-        bolt_addr: SocketAddr,
+        /// Start the Bolt server on this address.
+        #[arg(
+            long = "bolt",
+            value_name = "HOST:PORT",
+            value_parser = resolve_address,
+            required_unless_present = "query_addr"
+        )]
+        bolt_addr: Option<SocketAddr>,
+        /// Start the Neo4j Query API on this address.
+        #[arg(
+            long = "query",
+            value_name = "HOST:PORT",
+            value_parser = resolve_address,
+            required_unless_present = "bolt_addr"
+        )]
+        query_addr: Option<SocketAddr>,
+        /// Require this bearer token for Query API requests.
+        #[arg(
+            long = "query-bearer-token",
+            value_name = "BEARER_TOKEN",
+            requires = "query_addr",
+            value_parser = parse_query_bearer_token
+        )]
+        query_bearer_token: Option<QueryBearerToken>,
         /// PEM bundle containing the server certificate chain and private key.
         #[arg(long = "tls-cert", value_name = "CERTFILE")]
         tls_cert: Option<PathBuf>,
@@ -108,9 +134,18 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
         CliCommand::Serve {
             database_path,
             bolt_addr,
+            query_addr,
+            query_bearer_token,
             tls_cert,
             tls_ca,
-        } => run_server(database_path, bolt_addr, tls_cert, tls_ca)?,
+        } => run_server(
+            database_path,
+            bolt_addr,
+            query_addr,
+            query_bearer_token,
+            tls_cert,
+            tls_ca,
+        )?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -123,28 +158,62 @@ fn resolve_address(address: &str) -> std::result::Result<SocketAddr, String> {
         .ok_or_else(|| format!("address {address} resolved to no socket addresses"))
 }
 
+fn parse_query_bearer_token(token: &str) -> std::result::Result<QueryBearerToken, String> {
+    Ok(QueryBearerToken::from_cli_argument(token))
+}
+
 fn run_server(
     database_path: PathBuf,
-    bolt_addr: SocketAddr,
+    bolt_addr: Option<SocketAddr>,
+    query_addr: Option<SocketAddr>,
+    query_bearer_token: Option<QueryBearerToken>,
     tls_cert: Option<PathBuf>,
     tls_ca: Option<PathBuf>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if bolt_addr.is_none() && query_addr.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "serve requires at least one of --bolt or --query",
+        )
+        .into());
+    }
     let tls_enabled = tls_cert.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let server = BoltServer::bind(BoltServerConfig {
-            listen_addr: bolt_addr,
-            advertised_addr: bolt_addr,
-            database_path,
-            tls: tls_cert.map(|certificate_file| BoltTlsConfig {
-                certificate_file,
-                ca_file: tls_ca,
-            }),
-            limits: BoltLimits::default(),
-        })
-        .await?;
+        let bolt_server = match bolt_addr {
+            Some(listen_addr) => Some(
+                BoltServer::bind(BoltServerConfig {
+                    listen_addr,
+                    advertised_addr: listen_addr,
+                    database_path: database_path.clone(),
+                    tls: tls_cert.clone().map(|certificate_file| BoltTlsConfig {
+                        certificate_file,
+                        ca_file: tls_ca.clone(),
+                    }),
+                    limits: BoltLimits::default(),
+                })
+                .await?,
+            ),
+            None => None,
+        };
+        let query_server = match query_addr {
+            Some(listen_addr) => Some(
+                QueryApiServer::bind(QueryApiServerConfig {
+                    listen_addr,
+                    database_path,
+                    bearer_token: query_bearer_token,
+                    tls: tls_cert.map(|certificate_file| QueryApiTlsConfig {
+                        certificate_file,
+                        ca_file: tls_ca,
+                    }),
+                    limits: QueryApiLimits::default(),
+                })
+                .await?,
+            ),
+            None => None,
+        };
         let shutdown = CancellationToken::new();
         let signal_shutdown = shutdown.clone();
         let (signal_ready, signal_ready_receiver) = tokio::sync::oneshot::channel();
@@ -155,12 +224,54 @@ fn run_server(
         signal_ready_receiver
             .await
             .map_err(|_| io::Error::other("shutdown signal handler failed to start"))?;
-        eprintln!(
-            "Bolt server listening on {}{}",
-            server.local_addr()?,
-            if tls_enabled { " with TLS" } else { "" }
-        );
-        let result = server.serve(shutdown).await;
+        if let Some(server) = &bolt_server {
+            eprintln!(
+                "Bolt server listening on {}{}",
+                server.local_addr()?,
+                if tls_enabled { " with TLS" } else { "" }
+            );
+        }
+        if let Some(server) = &query_server {
+            eprintln!(
+                "Query API server listening on {}{}",
+                server.local_addr()?,
+                if tls_enabled { " with TLS" } else { "" }
+            );
+        }
+        let result: std::result::Result<(), Box<dyn std::error::Error>> =
+            match (bolt_server, query_server) {
+                (Some(bolt_server), Some(query_server)) => {
+                    let bolt_shutdown = shutdown.clone();
+                    let query_shutdown = shutdown.clone();
+                    let finish_shutdown = shutdown.clone();
+                    let bolt = async move {
+                        let result = bolt_server.serve(bolt_shutdown).await;
+                        finish_shutdown.cancel();
+                        result.map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+                    };
+                    let finish_shutdown = shutdown.clone();
+                    let query = async move {
+                        let result = query_server.serve(query_shutdown).await;
+                        finish_shutdown.cancel();
+                        result.map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
+                    };
+                    let (bolt_result, query_result) = tokio::join!(bolt, query);
+                    bolt_result.and(query_result)
+                }
+                (Some(bolt_server), None) => bolt_server
+                    .serve(shutdown)
+                    .await
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error>),
+                (None, Some(query_server)) => query_server
+                    .serve(shutdown)
+                    .await
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error>),
+                (None, None) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "serve requires at least one of --bolt or --query",
+                )
+                .into()),
+            };
         signal_task.abort();
         result
     })?;
@@ -491,7 +602,9 @@ mod tests {
     fn resolves_serve_with_bolt_before_or_after_the_database() {
         let expected = Ok(super::CliCommand::Serve {
             database_path: std::path::PathBuf::from("/data/graph"),
-            bolt_addr: "127.0.0.1:7687".parse().unwrap(),
+            bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
+            query_addr: None,
+            query_bearer_token: None,
             tls_cert: None,
             tls_ca: None,
         });
@@ -521,7 +634,9 @@ mod tests {
     fn resolves_serve_tls_files_in_any_order() {
         let expected = Ok(super::CliCommand::Serve {
             database_path: std::path::PathBuf::from("/data/graph"),
-            bolt_addr: "127.0.0.1:7687".parse().unwrap(),
+            bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
+            query_addr: None,
+            query_bearer_token: None,
             tls_cert: Some(std::path::PathBuf::from("server.pem")),
             tls_ca: Some(std::path::PathBuf::from("ca.pem")),
         });
@@ -542,9 +657,78 @@ mod tests {
     }
 
     #[test]
+    fn resolves_query_api_address_and_redacted_bearer_token() {
+        let command = cli_args(&[
+            "littlegraph",
+            "serve",
+            "/data/graph",
+            "--bolt",
+            "127.0.0.1:7687",
+            "--query",
+            "127.0.0.1:7474",
+            "--query-bearer-token",
+            "secret-token",
+        ])
+        .unwrap();
+        let super::CliCommand::Serve {
+            query_addr,
+            query_bearer_token,
+            ..
+        } = command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(query_addr, Some("127.0.0.1:7474".parse().unwrap()));
+        assert_eq!(
+            format!("{query_bearer_token:?}"),
+            "Some(QueryBearerToken([REDACTED]))"
+        );
+    }
+
+    #[test]
+    fn accepts_query_only_and_rejects_serve_without_a_listener() {
+        let command = cli_args(&[
+            "littlegraph",
+            "serve",
+            "/data/graph",
+            "--query",
+            "127.0.0.1:7474",
+        ])
+        .unwrap();
+        let super::CliCommand::Serve {
+            bolt_addr,
+            query_addr,
+            ..
+        } = command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(bolt_addr, None);
+        assert_eq!(query_addr, Some("127.0.0.1:7474".parse().unwrap()));
+
+        assert!(cli_args(&["littlegraph", "serve", "/data/graph"]).is_err());
+    }
+
+    #[test]
     fn rejects_invalid_serve_addresses_options_and_duplicates() {
         for arguments in [
             vec!["serve", "database", "--bolt", "not-an-address"],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--query",
+                "not-an-address",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--query-bearer-token",
+                "secret-token",
+            ],
             vec!["serve", "database", "--http", "127.0.0.1:7687"],
             vec![
                 "serve",

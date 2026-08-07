@@ -64,8 +64,11 @@ Use `:exit`, `:quit`, or EOF to leave the console.
 ```text
 littlegraph repl <neo4j-database-dir>
 littlegraph load <neo4j-database-dir> [<cypher-file|->]
-littlegraph serve <neo4j-database-dir> --bolt <host:port>
+littlegraph serve <neo4j-database-dir> [--bolt <host:port>] \
+  [--query <host:port>] [--query-bearer-token <token>]
 ```
+
+`serve` requires at least one of `--bolt` or `--query`.
 
 `load` reads the named script. When the file is omitted or is `-`, it reads
 standard input:
@@ -102,6 +105,37 @@ no-auth authentication token. The server implements Bolt 5.4, auto-commit and
 explicit transactions, result paging, reset-after-failure, and a single-server
 routing table. The default database name is `neo4j`.
 
+## Query API Server
+
+Use `--query` to start Neo4j's HTTP Query API v2, either alone or beside Bolt:
+
+```bash
+cargo run -p littlegraph -- serve ./data/example \
+  --query 127.0.0.1:7474
+```
+
+littlegraph exposes its single database as `self`. Execute an auto-commit
+query at `POST /db/self/query/v2`:
+
+```bash
+curl http://127.0.0.1:7474/db/self/query/v2 \
+  -H 'Content-Type: application/json' \
+  -d '{"statement":"RETURN 1"}'
+```
+
+The `/tx`, `/tx/{id}`, and `/tx/{id}/commit` endpoints support explicit
+transactions. Plain JSON, typed Query API JSON v1.0/v1.1, and their JSON Lines
+response formats are available for the value types supported by littlegraph.
+
+Configure an HTTP bearer credential with `--query-bearer-token`. It requires
+`--query` and does not change Bolt authentication:
+
+```bash
+cargo run -p littlegraph -- serve ./data/example \
+  --bolt 127.0.0.1:7687 --query 127.0.0.1:7474 \
+  --query-bearer-token local-secret
+```
+
 To require TLS, provide a PEM bundle containing the server certificate chain
 and its unencrypted private key:
 
@@ -118,18 +152,17 @@ cargo run -p littlegraph -- serve ./data/example \
   --bolt 127.0.0.1:7687 --tls-cert server.pem --tls-ca root-ca.pem
 ```
 
-TLS is required whenever `--tls-cert` is present; the listener does not also
-accept plaintext. `--tls-ca` sends the private CA certificate as part of the
-server chain and does not enable client-certificate authentication. The driver
-must still be configured to trust that CA (or to accept a self-signed
-certificate). Use an encrypted Bolt driver configuration rather than disabling
-encryption.
+TLS is required whenever `--tls-cert` is present; every configured Bolt and
+Query API listener uses the same certificate and does not also accept
+plaintext. `--tls-ca` sends the private CA certificate as part of the server
+chain and does not enable client-certificate authentication. Clients must
+still trust that CA (or accept a self-signed certificate).
 
-Password or bearer authentication, WebSocket transport, other Bolt versions,
-causal bookmarks, and clustering are not supported. Query parameters support
-null, booleans, signed integers, floats, strings, lists, and maps. Results
-additionally support nodes, relationships, and paths. Temporal, spatial,
-byte-array, and vector values are not currently supported.
+Bolt password or bearer authentication, WebSocket transport, other Bolt
+versions, causal bookmarks, and clustering are not supported. Query parameters
+support null, booleans, signed integers, floats, strings, lists, and maps.
+Results additionally support nodes, relationships, and paths. Temporal,
+spatial, byte-array, and vector values are not currently supported.
 
 Pinned JavaScript, Java, and Python official-driver smoke suites and their
 running instructions are available in [interop/README.md](interop/README.md).

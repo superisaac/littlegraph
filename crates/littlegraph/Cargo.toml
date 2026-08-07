@@ -7,6 +7,7 @@ edition = "2021"
 clap = { version = "4.5", features = ["derive"] }
 littlegraph-bolt = { path = "../bolt" }
 littlegraph-core = { path = "../littlegraph-core" }
+littlegraph-query-api = { path = "../query-api" }
 rustyline = "14.0"
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 tokio = { version = "1.39", features = ["rt-multi-thread", "signal", "sync"] }

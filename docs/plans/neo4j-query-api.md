@@ -7,17 +7,16 @@ Query API v2 for littlegraph. Expose it through the existing server command:
 
 ```text
 littlegraph serve <neo4j-database-dir> \
-  --bolt <host:port> \
+  [--bolt <host:port>] \
   [--query <host:port>] \
   [--query-bearer-token <bearer-token>] \
   [--tls-cert <certfile>] \
   [--tls-ca <cafile>]
 ```
 
-`--query` is optional. When it is absent, `serve` retains its current Bolt-only
-behavior. When it is present, the process binds both Bolt and Query API
-listeners against the same Neo4j store. The existing `--bolt` argument remains
-required.
+`--bolt` and `--query` are individually optional, but at least one must be
+provided. This supports Bolt-only, Query-API-only, and combined listeners. In
+the combined mode, both listeners use the same Neo4j store.
 
 littlegraph has one database. The Query API database name is therefore fixed
 to `self`, and the only exposed root is:
@@ -32,6 +31,20 @@ Requests using another database name must not be silently redirected to
 All implementation and documentation must be independently written in Rust
 and English. The GPL-licensed vendored Neo4j source is a behavioral oracle, not
 source to copy or mechanically translate.
+
+### 1.1 Implementation status
+
+The initial implementation described by this plan was completed on
+2026-08-07. It includes the five fixed-`self` endpoints, auto-commit and
+explicit transactions, plain and typed JSON, JSON Lines, optional bearer
+authentication, shared CLI TLS settings, coordinated Bolt/HTTP lifecycle,
+bounded requests/results/transactions, and process-level CLI coverage.
+
+The compatibility limitations documented below remain deliberate: the core
+engine does not yet expose causal bookmarks, counters, notifications, query
+plans, profiles, GQL status objects, or temporal/spatial/vector value types.
+The server rejects inputs requiring unsupported semantics and does not
+fabricate response metadata.
 
 ## 2. Neo4j Reference Sources
 
@@ -95,7 +108,8 @@ The initial behavior is:
 - `maxExecutionTime` is converted from seconds into a bounded
   `TransactionOptions` deadline;
 - `accessMode` accepts Neo4j's `READ` and `WRITE` spellings. It is carried into
-  request validation but does not claim cluster routing;
+  transaction execution, where `READ` rejects statements and procedures that
+  may write, but it does not claim cluster routing;
 - absent or empty `bookmarks` are accepted. Non-empty bookmarks are rejected
   with a clear client error until littlegraph exposes causal bookmark state;
 - absent `impersonatedUser`, `txType`, and `txMetadata` are accepted. Values
@@ -236,8 +250,8 @@ impl QueryApiServer {
 
 `bind` validates configuration, database access, bearer token, TLS material,
 and listener binding before readiness is reported. Port zero must be supported
-for tests. `QueryApiLimits` supplies conservative defaults for connections,
-body size, value depth/items, result rows/bytes, open transactions,
+for tests. `QueryApiLimits` supplies conservative defaults for concurrent
+requests, body size, value depth/items, result rows/bytes, open transactions,
 transaction idle timeout, query timeout, database channel capacity, query
 memory, transaction workspace/records/journal, TLS handshake timeout, and
 shutdown grace period.
@@ -292,13 +306,15 @@ conflicts and visibility in integration tests instead of introducing a global
 Extend `CliCommand::Serve` with:
 
 ```rust,ignore
+bolt_addr: Option<SocketAddr>,
 query_addr: Option<SocketAddr>,
 query_bearer_token: Option<QueryBearerToken>,
 ```
 
 Use the existing `resolve_address` parser for `--query`. Clap must reject an
-invalid address, a duplicate option, and `--query-bearer-token` without
-`--query`. Help text uses the exact names `--query <HOST:PORT>` and
+invalid address, a duplicate option, no listener option, and
+`--query-bearer-token` without `--query`. Help text uses the exact names
+`--bolt <HOST:PORT>`, `--query <HOST:PORT>`, and
 `--query-bearer-token <BEARER_TOKEN>`.
 
 Refactor `run_server` into coordinated multi-listener startup:
@@ -416,4 +432,3 @@ The initial implementation is complete when:
   paths close listeners and roll back transactions; and
 - formatting, Clippy, query-api tests, CLI tests, mixed-protocol tests, and the
   full workspace test suite pass.
-
