@@ -13,6 +13,7 @@ use rmcp::transport::{
     streamable_http_server::session::never::NeverSessionManager, StreamableHttpServerConfig,
     StreamableHttpService,
 };
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
@@ -234,13 +235,9 @@ fn authenticate_bearer(
     {
         return Err(BearerAuthError::Malformed);
     }
-    if token.len() == expected.expose().len()
-        && token
-            .as_bytes()
-            .ct_eq(expected.expose().as_bytes())
-            .unwrap_u8()
-            == 1
-    {
+    let supplied_digest = Sha256::digest(token.as_bytes());
+    let expected_digest = Sha256::digest(expected.expose().as_bytes());
+    if supplied_digest.ct_eq(&expected_digest).unwrap_u8() == 1 {
         Ok(())
     } else {
         Err(BearerAuthError::Unauthorized)
