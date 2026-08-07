@@ -147,7 +147,7 @@ fn build_schema(
     for row in result_maps(node_properties)? {
         let labels = string_list(row.get("nodeLabels"));
         let property_name = optional_string(row.get("propertyName"));
-        let property_type = first_string(row.get("propertyTypes"));
+        let property_type = property_type(row.get("propertyTypes"));
         for label in labels {
             let detail = details.entry(label).or_insert_with(|| SchemaDetail {
                 kind: "node".into(),
@@ -170,7 +170,7 @@ fn build_schema(
             .or_default();
         if let (Some(name), Some(kind)) = (
             optional_string(row.get("propertyName")),
-            first_string(row.get("propertyTypes")),
+            property_type(row.get("propertyTypes")),
         ) {
             properties.insert(name, kind);
         }
@@ -309,8 +309,33 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn first_string(value: Option<&Value>) -> Option<String> {
-    string_list(value).into_iter().next()
+fn property_type(value: Option<&Value>) -> Option<String> {
+    let types = string_list(value)
+        .into_iter()
+        .map(|kind| normalize_property_type(&kind))
+        .collect::<BTreeSet<_>>();
+    match types.len() {
+        0 => None,
+        1 => types.into_iter().next(),
+        _ if types
+            .iter()
+            .all(|kind| kind == "INTEGER" || kind == "FLOAT") =>
+        {
+            Some("FLOAT".into())
+        }
+        _ => Some("ANY".into()),
+    }
+}
+
+fn normalize_property_type(kind: &str) -> String {
+    match kind {
+        "Long" | "Integer" => "INTEGER".into(),
+        "Double" | "Float" => "FLOAT".into(),
+        "Boolean" => "BOOLEAN".into(),
+        "String" => "STRING".into(),
+        kind if kind.ends_with("Array") => "LIST".into(),
+        kind => kind.to_ascii_uppercase(),
+    }
 }
 
 fn normalize_token(value: &str) -> String {
@@ -319,4 +344,45 @@ fn normalize_token(value: &str) -> String {
         .and_then(|value| value.strip_suffix('`'))
         .unwrap_or(value)
         .replace("``", "`")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_types_match_vendored_schema_names() {
+        let types = |values: &[&str]| {
+            Value::List(
+                values
+                    .iter()
+                    .map(|value| Value::String((*value).into()))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            property_type(Some(&types(&["String"]))),
+            Some("STRING".into())
+        );
+        assert_eq!(
+            property_type(Some(&types(&["Long"]))),
+            Some("INTEGER".into())
+        );
+        assert_eq!(
+            property_type(Some(&types(&["Double"]))),
+            Some("FLOAT".into())
+        );
+        assert_eq!(
+            property_type(Some(&types(&["Double", "Long"]))),
+            Some("FLOAT".into())
+        );
+        assert_eq!(
+            property_type(Some(&types(&["Long", "String"]))),
+            Some("ANY".into())
+        );
+        assert_eq!(
+            property_type(Some(&types(&["StringArray"]))),
+            Some("LIST".into())
+        );
+    }
 }

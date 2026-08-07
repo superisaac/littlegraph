@@ -212,11 +212,13 @@ fn serves_authenticated_mcp_and_releases_the_database() {
     assert_eq!(body["result"]["isError"], false, "schema response: {body}");
     let schema: serde_json::Value =
         serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(schema
+    let person = schema
         .as_array()
         .unwrap()
         .iter()
-        .any(|entry| entry["key"] == "Person"));
+        .find(|entry| entry["key"] == "Person")
+        .expect("Person schema entry");
+    assert_eq!(person["value"]["properties"]["name"], "STRING");
 
     terminate_and_wait(&mut child);
     littlegraph_core::Graph::open_neo4j_writable(&database).unwrap();
