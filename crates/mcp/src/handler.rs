@@ -103,6 +103,7 @@ impl McpHandler {
     /// no data, no schema information is returned.
     #[tool(
         name = "get-schema",
+        description = "Retrieve the schema information from the Neo4j database, including node labels, relationship types, and property keys. If the database contains no data, no schema information is returned.",
         annotations(
             title = "Get Neo4j Schema",
             read_only_hint = true,
@@ -127,9 +128,11 @@ impl McpHandler {
     }
 
     /// read-cypher can run only read-only Cypher statements. For write
-    /// operations, schema/admin commands, or PROFILE queries, use write-cypher.
+    /// operations (CREATE, MERGE, DELETE, SET, etc...), schema/admin commands,
+    /// or PROFILE queries, use write-cypher instead.
     #[tool(
         name = "read-cypher",
+        description = "read-cypher can run only read-only Cypher statements. For write operations (CREATE, MERGE, DELETE, SET, etc...), schema/admin commands, or PROFILE queries, use write-cypher instead.",
         annotations(
             title = "Read Cypher",
             read_only_hint = true,
@@ -150,6 +153,7 @@ impl McpHandler {
     /// against the user-configured Neo4j database.
     #[tool(
         name = "write-cypher",
+        description = "write-cypher executes any arbitrary Cypher query, with write access, against the user-configured Neo4j database.",
         annotations(
             title = "Write Cypher",
             read_only_hint = false,
@@ -266,5 +270,68 @@ mod tests {
             bridge.await.unwrap();
             assert!(core.is_cancelled());
         }
+    }
+
+    #[test]
+    fn tool_catalog_matches_the_vendored_contract() {
+        let tools = McpHandler::tool_router().list_all();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["get-schema", "read-cypher", "write-cypher"]
+        );
+
+        let get_schema = &tools[0];
+        assert_eq!(
+            get_schema.description.as_deref(),
+            Some(
+                "Retrieve the schema information from the Neo4j database, including node labels, relationship types, and property keys. If the database contains no data, no schema information is returned."
+            )
+        );
+        assert_tool_annotations(get_schema, "Get Neo4j Schema", true, false, true);
+
+        let read = &tools[1];
+        assert_eq!(
+            read.description.as_deref(),
+            Some(
+                "read-cypher can run only read-only Cypher statements. For write operations (CREATE, MERGE, DELETE, SET, etc...), schema/admin commands, or PROFILE queries, use write-cypher instead."
+            )
+        );
+        assert_cypher_schema(read);
+        assert_tool_annotations(read, "Read Cypher", true, false, true);
+
+        let write = &tools[2];
+        assert_eq!(
+            write.description.as_deref(),
+            Some(
+                "write-cypher executes any arbitrary Cypher query, with write access, against the user-configured Neo4j database."
+            )
+        );
+        assert_cypher_schema(write);
+        assert_tool_annotations(write, "Write Cypher", false, true, false);
+    }
+
+    fn assert_cypher_schema(tool: &rmcp::model::Tool) {
+        assert_eq!(tool.input_schema["type"], "object");
+        assert_eq!(tool.input_schema["required"], serde_json::json!(["query"]));
+        assert_eq!(tool.input_schema["properties"]["query"]["type"], "string");
+        assert_eq!(tool.input_schema["properties"]["params"]["type"], "object");
+    }
+
+    fn assert_tool_annotations(
+        tool: &rmcp::model::Tool,
+        title: &str,
+        read_only: bool,
+        destructive: bool,
+        idempotent: bool,
+    ) {
+        let annotations = tool.annotations.as_ref().expect("tool annotations");
+        assert_eq!(annotations.title.as_deref(), Some(title));
+        assert_eq!(annotations.read_only_hint, Some(read_only));
+        assert_eq!(annotations.destructive_hint, Some(destructive));
+        assert_eq!(annotations.idempotent_hint, Some(idempotent));
+        assert_eq!(annotations.open_world_hint, Some(true));
     }
 }
