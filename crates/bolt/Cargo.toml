@@ -9,10 +9,14 @@ fuzzing = []
 [dependencies]
 littlegraph-core = { path = "../littlegraph-core" }
 log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
 thiserror = "1.0"
 tokio = { version = "1.39", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
+rcgen = "0.13"
 tokio = { version = "1.39", features = ["macros", "rt", "io-util"] }
 tempfile = "3.10"

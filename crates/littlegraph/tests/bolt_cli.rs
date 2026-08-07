@@ -123,5 +123,7 @@ fn invalid_arguments_have_nonzero_exit_code() {
         .wait_with_output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("invalid value 'not-an-address'"));
+    assert!(diagnostics.contains("--bolt <HOST:PORT>"));
 }

@@ -1,11 +1,13 @@
-use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use littlegraph_bolt::{BoltLimits, BoltServer, BoltServerConfig, CancellationToken};
+use clap::{Parser, Subcommand};
+use littlegraph_bolt::{
+    BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
+};
 use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
 
 use crate::shell::{parse_shell_command, ShellCommand};
@@ -13,20 +15,43 @@ use crate::shell::{parse_shell_command, ShellCommand};
 mod console;
 mod shell;
 
-const USAGE: &str = "usage:\n  littlegraph repl <neo4j-database-dir>\n  littlegraph load <neo4j-database-dir> [<cypher-file|->]\n  littlegraph serve <neo4j-database-dir> --bolt <host:port>";
+#[derive(Debug, Parser)]
+#[command(
+    name = "littlegraph",
+    version,
+    about = "An embedded openCypher graph database"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: CliCommand,
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 enum CliCommand {
+    /// Open an interactive Cypher shell.
     Repl {
+        #[arg(value_name = "NEO4J_DATABASE_DIR")]
         database_path: PathBuf,
     },
+    /// Execute Cypher statements from a file or standard input.
     Load {
+        #[arg(value_name = "NEO4J_DATABASE_DIR")]
         database_path: PathBuf,
+        #[arg(value_name = "CYPHER_FILE")]
         cypher_path: Option<PathBuf>,
     },
+    /// Start a Bolt server.
     Serve {
+        #[arg(value_name = "NEO4J_DATABASE_DIR")]
         database_path: PathBuf,
+        #[arg(long = "bolt", value_name = "HOST:PORT", value_parser = resolve_address)]
         bolt_addr: SocketAddr,
+        /// PEM bundle containing the server certificate chain and private key.
+        #[arg(long = "tls-cert", value_name = "CERTFILE")]
+        tls_cert: Option<PathBuf>,
+        /// Private CA certificate to append to the server certificate chain.
+        #[arg(long = "tls-ca", value_name = "CAFILE", requires = "tls_cert")]
+        tls_ca: Option<PathBuf>,
     },
 }
 
@@ -53,11 +78,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
-    let args = env::args().collect::<Vec<_>>();
-    let Some(command) = cli_args(&args) else {
-        eprintln!("{USAGE}");
-        return Ok(ExitCode::FAILURE);
-    };
+    let command = Cli::parse().command;
 
     let database_path = match &command {
         CliCommand::Repl { database_path } | CliCommand::Load { database_path, .. } => {
@@ -87,48 +108,28 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
         CliCommand::Serve {
             database_path,
             bolt_addr,
-        } => run_server(database_path, bolt_addr)?,
+            tls_cert,
+            tls_ca,
+        } => run_server(database_path, bolt_addr, tls_cert, tls_ca)?,
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn cli_args(args: &[String]) -> Option<CliCommand> {
-    match args {
-        [_, command, database] if command == "repl" => Some(CliCommand::Repl {
-            database_path: PathBuf::from(database),
-        }),
-        [_, command, database] if command == "load" => Some(CliCommand::Load {
-            database_path: PathBuf::from(database),
-            cypher_path: None,
-        }),
-        [_, command, database, cypher] if command == "load" => Some(CliCommand::Load {
-            database_path: PathBuf::from(database),
-            cypher_path: Some(PathBuf::from(cypher)),
-        }),
-        [_, command, database, option, address] if command == "serve" && option == "--bolt" => {
-            resolve_address(address).map(|bolt_addr| CliCommand::Serve {
-                database_path: PathBuf::from(database),
-                bolt_addr,
-            })
-        }
-        [_, command, option, address, database] if command == "serve" && option == "--bolt" => {
-            resolve_address(address).map(|bolt_addr| CliCommand::Serve {
-                database_path: PathBuf::from(database),
-                bolt_addr,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn resolve_address(address: &str) -> Option<SocketAddr> {
-    address.to_socket_addrs().ok()?.next()
+fn resolve_address(address: &str) -> std::result::Result<SocketAddr, String> {
+    address
+        .to_socket_addrs()
+        .map_err(|error| format!("failed to resolve {address}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("address {address} resolved to no socket addresses"))
 }
 
 fn run_server(
     database_path: PathBuf,
     bolt_addr: SocketAddr,
+    tls_cert: Option<PathBuf>,
+    tls_ca: Option<PathBuf>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let tls_enabled = tls_cert.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -137,6 +138,10 @@ fn run_server(
             listen_addr: bolt_addr,
             advertised_addr: bolt_addr,
             database_path,
+            tls: tls_cert.map(|certificate_file| BoltTlsConfig {
+                certificate_file,
+                ca_file: tls_ca,
+            }),
             limits: BoltLimits::default(),
         })
         .await?;
@@ -150,7 +155,11 @@ fn run_server(
         signal_ready_receiver
             .await
             .map_err(|_| io::Error::other("shutdown signal handler failed to start"))?;
-        eprintln!("Bolt server listening on {}", server.local_addr()?);
+        eprintln!(
+            "Bolt server listening on {}{}",
+            server.local_addr()?,
+            if tls_enabled { " with TLS" } else { "" }
+        );
         let result = server.serve(shutdown).await;
         signal_task.abort();
         result
@@ -418,7 +427,14 @@ fn parse_cypher_script(input: &str) -> Vec<ScriptItem> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use littlegraph_core::{Graph, Neo4jStorage, Params, Value};
+
+    fn cli_args(args: &[&str]) -> std::result::Result<super::CliCommand, String> {
+        super::Cli::try_parse_from(args.iter().copied())
+            .map(|cli| cli.command)
+            .map_err(|error| error.to_string())
+    }
 
     fn query_texts(input: &str) -> Vec<String> {
         super::parse_cypher_script(input)
@@ -432,15 +448,11 @@ mod tests {
 
     #[test]
     fn resolves_repl_database_directory() {
-        let args = super::cli_args(&[
-            "littlegraph".to_string(),
-            "repl".to_string(),
-            "/data/graph".to_string(),
-        ]);
+        let args = cli_args(&["littlegraph", "repl", "/data/graph"]);
 
         assert_eq!(
             args,
-            Some(super::CliCommand::Repl {
+            Ok(super::CliCommand::Repl {
                 database_path: std::path::PathBuf::from("/data/graph")
             })
         );
@@ -448,57 +460,82 @@ mod tests {
 
     #[test]
     fn resolves_load_from_stdin_or_file() {
-        let stdin = super::cli_args(&[
-            "littlegraph".to_string(),
-            "load".to_string(),
-            "/data/graph".to_string(),
-        ]);
+        let stdin = cli_args(&["littlegraph", "load", "/data/graph"]);
         assert_eq!(
             stdin,
-            Some(super::CliCommand::Load {
+            Ok(super::CliCommand::Load {
                 database_path: std::path::PathBuf::from("/data/graph"),
                 cypher_path: None,
             })
         );
 
-        let file = super::cli_args(&[
-            "littlegraph".to_string(),
-            "load".to_string(),
-            "/data/graph".to_string(),
-            "fixture.cypher".to_string(),
-        ]);
+        let file = cli_args(&["littlegraph", "load", "/data/graph", "fixture.cypher"]);
         assert_eq!(
             file,
-            Some(super::CliCommand::Load {
+            Ok(super::CliCommand::Load {
                 database_path: std::path::PathBuf::from("/data/graph"),
                 cypher_path: Some(std::path::PathBuf::from("fixture.cypher")),
+            })
+        );
+
+        assert_eq!(
+            cli_args(&["littlegraph", "load", "/data/graph", "-"]),
+            Ok(super::CliCommand::Load {
+                database_path: std::path::PathBuf::from("/data/graph"),
+                cypher_path: Some(std::path::PathBuf::from("-")),
             })
         );
     }
 
     #[test]
     fn resolves_serve_with_bolt_before_or_after_the_database() {
-        let expected = Some(super::CliCommand::Serve {
+        let expected = Ok(super::CliCommand::Serve {
             database_path: std::path::PathBuf::from("/data/graph"),
             bolt_addr: "127.0.0.1:7687".parse().unwrap(),
+            tls_cert: None,
+            tls_ca: None,
         });
         assert_eq!(
-            super::cli_args(&[
-                "littlegraph".into(),
-                "serve".into(),
-                "/data/graph".into(),
-                "--bolt".into(),
-                "127.0.0.1:7687".into(),
+            cli_args(&[
+                "littlegraph",
+                "serve",
+                "/data/graph",
+                "--bolt",
+                "127.0.0.1:7687",
             ]),
             expected
         );
         assert_eq!(
-            super::cli_args(&[
-                "littlegraph".into(),
-                "serve".into(),
-                "--bolt".into(),
-                "127.0.0.1:7687".into(),
-                "/data/graph".into(),
+            cli_args(&[
+                "littlegraph",
+                "serve",
+                "--bolt",
+                "127.0.0.1:7687",
+                "/data/graph",
+            ]),
+            expected
+        );
+    }
+
+    #[test]
+    fn resolves_serve_tls_files_in_any_order() {
+        let expected = Ok(super::CliCommand::Serve {
+            database_path: std::path::PathBuf::from("/data/graph"),
+            bolt_addr: "127.0.0.1:7687".parse().unwrap(),
+            tls_cert: Some(std::path::PathBuf::from("server.pem")),
+            tls_ca: Some(std::path::PathBuf::from("ca.pem")),
+        });
+        assert_eq!(
+            cli_args(&[
+                "littlegraph",
+                "serve",
+                "--tls-ca",
+                "ca.pem",
+                "/data/graph",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--tls-cert",
+                "server.pem",
             ]),
             expected
         );
@@ -514,26 +551,35 @@ mod tests {
                 "database",
                 "--bolt",
                 "127.0.0.1:7687",
+                "--tls-ca",
+                "ca.pem",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--tls-cert",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
                 "--bolt",
                 "127.0.0.1:7688",
             ],
         ] {
-            let mut args = vec!["littlegraph".to_owned()];
-            args.extend(arguments.into_iter().map(str::to_owned));
-            assert!(super::cli_args(&args).is_none());
+            let mut args = vec!["littlegraph"];
+            args.extend(arguments);
+            assert!(cli_args(&args).is_err());
         }
     }
 
     #[test]
     fn rejects_invalid_arguments() {
-        assert!(super::cli_args(&["littlegraph".to_string()]).is_none());
-        assert!(super::cli_args(&[
-            "littlegraph".to_string(),
-            "repl".to_string(),
-            "database-dir".to_string(),
-            "extra".to_string(),
-        ])
-        .is_none());
+        assert!(cli_args(&["littlegraph"]).is_err());
+        assert!(cli_args(&["littlegraph", "repl", "database-dir", "extra"]).is_err());
     }
 
     #[test]

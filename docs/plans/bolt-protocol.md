@@ -19,6 +19,11 @@ The first release targets ordinary Neo4j drivers using a direct `bolt://`
 connection. The protocol crate must remain independent of CLI parsing so it
 can also be embedded by another Rust application.
 
+TLS was added after the initial release. It is enabled with
+`--tls-cert <certfile>` and optionally `--tls-ca <cafile>`. The certificate file
+is a PEM bundle containing the server certificate chain and private key. When
+configured, the listener requires TLS before the Bolt handshake.
+
 This document records both the original implementation plan and the completed
 initial-release contract. The `littlegraph-bolt` crate, CLI command, hardening
 tests, fuzz targets, and official-driver smoke suites are implemented.
@@ -34,6 +39,8 @@ The initial Bolt 5.4 release described by this plan is complete. The
 implementation includes:
 
 - bounded handshake, chunk framing, PackStream decoding, and response writes;
+- optional TLS with startup-time PEM validation, private-CA chains, handshake
+  timeouts, and TLS-required listeners;
 - the explicit Bolt 5.4 state machine, including all request/state pairs,
   failure recovery, RESET, LOGOFF, GOODBYE, and result multiplexing by query ID;
 - retained auto-commit and explicit database transactions with rollback on
@@ -89,7 +96,7 @@ wire behavior and use the vendored source and tests as a compatibility oracle.
 
 ### 3.1 Included in the first release
 
-- Bolt 5.4 over plaintext TCP.
+- Bolt 5.4 over plaintext TCP, or TLS-over-TCP when TLS is configured.
 - The legacy 20-byte handshake, including version ranges, selecting exactly
   Bolt 5.4 or returning version `0.0` when no proposal matches.
 - PackStream primitives needed by littlegraph: null, booleans, signed
@@ -111,7 +118,9 @@ wire behavior and use the vendored source and tests as a compatibility oracle.
 
 ### 3.2 Explicitly deferred
 
-- TLS, WebSocket, Unix-domain sockets, HTTP discovery, and the PROXY protocol.
+- WebSocket, Unix-domain sockets, HTTP discovery, and the PROXY protocol.
+- Optional plaintext and TLS on the same listener, mutual TLS, encrypted
+  private keys, certificate reload, and revocation checking.
 - Password authentication, users, roles, authorization, impersonation, and
   credential rotation. Until littlegraph has an authentication subsystem,
   only `scheme: "none"` is accepted; basic or bearer credentials fail rather
@@ -162,6 +171,7 @@ pub struct BoltServerConfig {
     pub listen_addr: SocketAddr,
     pub advertised_addr: SocketAddr,
     pub database_path: PathBuf,
+    pub tls: Option<BoltTlsConfig>,
     pub limits: BoltLimits,
 }
 
@@ -222,6 +232,20 @@ network message. Apply an idle transaction timeout using
 `TransactionOptions`, and close or reset expired sessions after rollback.
 
 ## 6. Wire Layers
+
+### 6.0 TLS transport
+
+- TLS is negotiated before any Bolt bytes are read or written.
+- `--tls-cert` points to a PEM bundle containing the leaf certificate,
+  intermediate certificates, and one unencrypted PKCS#1, PKCS#8, or SEC1
+  private key. Its presence makes TLS required for every connection.
+- `--tls-ca` optionally appends one or more private-CA certificates to the
+  server chain. It is intended for privately issued or self-managed
+  certificates; it is not a client trust store and does not enable mTLS.
+- Certificate and key files are parsed and validated before the listener
+  reports readiness. TLS handshakes use the configured handshake timeout.
+- Plaintext Bolt traffic sent to a TLS listener receives no Bolt response and
+  is closed after the TLS implementation emits any applicable alert.
 
 ### 6.1 Handshake
 
@@ -454,6 +478,8 @@ The implementation should include:
   relationship direction, and paths;
 - resource tests for every configured limit and backpressure path;
 - CLI parsing, bind failure, port-zero, signal shutdown, and exit-code tests;
+- TLS certificate/key validation, private-CA chains, encrypted Bolt negotiation,
+  plaintext rejection on TLS listeners, and TLS handshake shutdown tests;
 - compatibility tests using official drivers, with driver versions pinned in
   a test manifest for reproducibility.
 
@@ -484,8 +510,8 @@ The first Bolt release is complete when:
 ## 14. Follow-up Roadmap
 
 After the initial contract is stable, add features independently in this
-order: TLS and certificate configuration; real authentication/authorization;
-additional Bolt 5.x and 4.4 compatibility; true streaming execution in core;
+order: real authentication/authorization; additional Bolt 5.x and 4.4
+compatibility; true streaming execution in core;
 durable bookmarks and richer summary metadata; then Bolt 6.x and modern
 handshake capabilities. Each protocol version must have its own conformance
 matrix rather than being advertised because its messages happen to decode.

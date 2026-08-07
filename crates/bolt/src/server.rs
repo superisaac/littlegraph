@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -7,22 +9,37 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 
 use crate::connection::serve_stream;
 use crate::database::DatabaseEngine;
 use crate::state::Session;
-use crate::{BoltError, BoltServerConfig, CancellationToken, Result};
+use crate::{BoltError, BoltServerConfig, BoltTlsConfig, CancellationToken, Result};
 
 /// A bound Bolt TCP server.
 pub struct BoltServer {
     listener: TcpListener,
     config: BoltServerConfig,
+    tls_acceptor: Option<TlsAcceptor>,
 }
 
 impl BoltServer {
     /// Validate writable database access and bind the configured listener.
     pub async fn bind(mut config: BoltServerConfig) -> Result<Self> {
         config.validate()?;
+        let tls_acceptor = if let Some(tls) = config.tls.clone() {
+            Some(
+                tokio::task::spawn_blocking(move || load_tls_acceptor(&tls))
+                    .await
+                    .map_err(|error| {
+                        BoltError::InvalidConfiguration(format!(
+                            "TLS configuration task failed: {error}"
+                        ))
+                    })??,
+            )
+        } else {
+            None
+        };
         let database_path = config.database_path.clone();
         tokio::task::spawn_blocking(move || Graph::open_neo4j_writable(database_path))
             .await
@@ -34,7 +51,11 @@ impl BoltServer {
                 .advertised_addr
                 .set_port(listener.local_addr()?.port());
         }
-        Ok(Self { listener, config })
+        Ok(Self {
+            listener,
+            config,
+            tls_acceptor,
+        })
     }
 
     /// Return the actual bound address, including an operating-system assigned port.
@@ -65,10 +86,18 @@ impl BoltServer {
                     let (stream, peer_address) = accepted?;
                     let id = connection_ids.fetch_add(1, Ordering::Relaxed);
                     let config = self.config.clone();
+                    let tls_acceptor = self.tls_acceptor.clone();
                     let session_shutdown = shutdown.clone();
                     tasks.spawn(async move {
-                        let result =
-                            serve_connection(stream, permit, config, id, session_shutdown).await;
+                        let result = serve_connection(
+                            stream,
+                            permit,
+                            config,
+                            tls_acceptor,
+                            id,
+                            session_shutdown,
+                        )
+                        .await;
                         (id, peer_address, result)
                     });
                 }
@@ -115,9 +144,31 @@ fn log_connection_result(
 }
 
 async fn serve_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     _permit: OwnedSemaphorePermit,
     config: BoltServerConfig,
+    tls_acceptor: Option<TlsAcceptor>,
+    connection_id: u64,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    if let Some(acceptor) = tls_acceptor {
+        let mut stream = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            result = timeout(config.limits.handshake_timeout, acceptor.accept(stream)) => {
+                result
+                    .map_err(|_| BoltError::Protocol("TLS handshake timed out".into()))??
+            }
+        };
+        open_session_and_serve(&mut stream, &config, connection_id, shutdown).await
+    } else {
+        let mut stream = stream;
+        open_session_and_serve(&mut stream, &config, connection_id, shutdown).await
+    }
+}
+
+async fn open_session_and_serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &BoltServerConfig,
     connection_id: u64,
     shutdown: CancellationToken,
 ) -> Result<()> {
@@ -137,21 +188,105 @@ async fn serve_connection(
         config.limits.max_retained_bytes,
         config.limits.max_open_results_per_transaction,
     );
-    let result = tokio::select! {
-        result = serve_stream(&mut stream, &mut session, &config.limits) => result,
+    tokio::select! {
+        result = serve_stream(stream, &mut session, &config.limits) => result,
         _ = shutdown.cancelled() => {
             session.close().await;
             Ok(())
         }
-    };
-    result
+    }
+}
+
+fn load_tls_acceptor(config: &BoltTlsConfig) -> Result<TlsAcceptor> {
+    let certificate_file = File::open(&config.certificate_file).map_err(|error| {
+        BoltError::InvalidConfiguration(format!(
+            "failed to open TLS certificate file {}: {error}",
+            config.certificate_file.display()
+        ))
+    })?;
+    let mut certificate_reader = BufReader::new(certificate_file);
+    let mut certificates = rustls_pemfile::certs(&mut certificate_reader)
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| {
+            BoltError::InvalidConfiguration(format!(
+                "failed to read TLS certificates from {}: {error}",
+                config.certificate_file.display()
+            ))
+        })?;
+    if certificates.is_empty() {
+        return Err(BoltError::InvalidConfiguration(format!(
+            "TLS certificate file {} contains no certificates",
+            config.certificate_file.display()
+        )));
+    }
+
+    if let Some(ca_file) = &config.ca_file {
+        let file = File::open(ca_file).map_err(|error| {
+            BoltError::InvalidConfiguration(format!(
+                "failed to open TLS CA file {}: {error}",
+                ca_file.display()
+            ))
+        })?;
+        let mut reader = BufReader::new(file);
+        let ca_certificates = rustls_pemfile::certs(&mut reader)
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| {
+                BoltError::InvalidConfiguration(format!(
+                    "failed to read TLS CA certificates from {}: {error}",
+                    ca_file.display()
+                ))
+            })?;
+        if ca_certificates.is_empty() {
+            return Err(BoltError::InvalidConfiguration(format!(
+                "TLS CA file {} contains no certificates",
+                ca_file.display()
+            )));
+        }
+        for certificate in ca_certificates {
+            if !certificates.contains(&certificate) {
+                certificates.push(certificate);
+            }
+        }
+    }
+
+    let key_file = File::open(&config.certificate_file).map_err(|error| {
+        BoltError::InvalidConfiguration(format!(
+            "failed to reopen TLS certificate file {}: {error}",
+            config.certificate_file.display()
+        ))
+    })?;
+    let mut key_reader = BufReader::new(key_file);
+    let private_key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|error| {
+            BoltError::InvalidConfiguration(format!(
+                "failed to read TLS private key from {}: {error}",
+                config.certificate_file.display()
+            ))
+        })?
+        .ok_or_else(|| {
+            BoltError::InvalidConfiguration(format!(
+                "TLS certificate file {} contains no private key",
+                config.certificate_file.display()
+            ))
+        })?;
+    let server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certificates, private_key)
+        .map_err(|error| {
+            BoltError::InvalidConfiguration(format!("invalid TLS certificate or key: {error}"))
+        })?;
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use rustls::pki_types::{CertificateDer, ServerName};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsConnector;
 
     use super::*;
     use crate::chunk::{self, ChunkFrame};
@@ -160,7 +295,10 @@ mod tests {
     use crate::state::QueryEngine;
     use littlegraph_core::Neo4jStorage;
 
-    async fn negotiate(stream: &mut TcpStream) {
+    async fn negotiate<S>(stream: &mut S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let mut handshake = BOLT_MAGIC_PREAMBLE.to_be_bytes().to_vec();
         handshake.extend_from_slice(&0x0000_0405_u32.to_be_bytes());
         handshake.extend_from_slice(&[0; 12]);
@@ -267,6 +405,112 @@ mod tests {
         ));
     }
 
+    fn private_ca_tls_config(
+        directory: &tempfile::TempDir,
+    ) -> (BoltTlsConfig, CertificateDer<'static>) {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_certificate = ca_params.self_signed(&ca_key).unwrap();
+
+        let server_key = KeyPair::generate().unwrap();
+        let server_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let server_certificate = server_params
+            .signed_by(&server_key, &ca_certificate, &ca_key)
+            .unwrap();
+        let certificate_file = directory.path().join("server.pem");
+        let ca_file = directory.path().join("ca.pem");
+        std::fs::write(
+            &certificate_file,
+            format!("{}{}", server_certificate.pem(), server_key.serialize_pem()),
+        )
+        .unwrap();
+        std::fs::write(&ca_file, ca_certificate.pem()).unwrap();
+        (
+            BoltTlsConfig {
+                certificate_file,
+                ca_file: Some(ca_file),
+            },
+            ca_certificate.der().clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn negotiates_bolt_over_tls_with_a_private_ca_and_rejects_plaintext() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let (tls, ca_certificate) = private_ca_tls_config(&directory);
+        let config = BoltServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_addr: "127.0.0.1:7687".parse().unwrap(),
+            database_path: database,
+            tls: Some(tls),
+            limits: crate::BoltLimits::default(),
+        };
+        let server = BoltServer::bind(config).await.unwrap();
+        let address = server.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(server.serve(shutdown.clone()));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_certificate).unwrap();
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let mut tls_stream = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        negotiate(&mut tls_stream).await;
+
+        let mut plaintext = TcpStream::connect(address).await.unwrap();
+        let mut handshake = BOLT_MAGIC_PREAMBLE.to_be_bytes().to_vec();
+        handshake.extend_from_slice(&0x0000_0405_u32.to_be_bytes());
+        handshake.extend_from_slice(&[0; 12]);
+        plaintext.write_all(&handshake).await.unwrap();
+        let mut selected = [0_u8; 4];
+        if plaintext.read_exact(&mut selected).await.is_ok() {
+            assert_ne!(selected, [0, 0, 4, 5], "plaintext negotiated Bolt");
+        }
+        let mut remaining = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            plaintext.read_to_end(&mut remaining),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        shutdown.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_tls_certificate_files_without_a_private_key() {
+        let directory = tempfile::tempdir().unwrap();
+        Neo4jStorage::initialize_if_empty(directory.path()).unwrap();
+        let (tls, _) = private_ca_tls_config(&directory);
+        let certificate_file = tls.ca_file.unwrap();
+        let result = BoltServer::bind(BoltServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_addr: "127.0.0.1:7687".parse().unwrap(),
+            database_path: directory.path().to_path_buf(),
+            tls: Some(BoltTlsConfig {
+                certificate_file,
+                ca_file: None,
+            }),
+            limits: crate::BoltLimits::default(),
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(BoltError::InvalidConfiguration(message)) if message.contains("private key")
+        ));
+    }
+
     #[tokio::test]
     async fn binds_port_zero_negotiates_and_shuts_down() {
         let directory = tempfile::tempdir().unwrap();
@@ -275,6 +519,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            tls: None,
             limits: crate::BoltLimits::default(),
         };
         let server = BoltServer::bind(config).await.unwrap();
@@ -298,6 +543,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:0".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            tls: None,
             limits: crate::BoltLimits::default(),
         };
         let server = BoltServer::bind(config).await.unwrap();
@@ -361,6 +607,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            tls: None,
             limits: crate::BoltLimits {
                 outbound_chunk_bytes: 3,
                 ..crate::BoltLimits::default()
@@ -454,6 +701,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            tls: None,
             limits: crate::BoltLimits {
                 max_connections: 1,
                 ..crate::BoltLimits::default()
@@ -564,6 +812,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            tls: None,
             limits: crate::BoltLimits::default(),
         };
         let server = BoltServer::bind(config).await.unwrap();
@@ -720,6 +969,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             advertised_addr: "127.0.0.1:7687".parse().unwrap(),
             database_path: directory.path().to_path_buf(),
+            tls: None,
             limits: crate::BoltLimits::default(),
         };
         let server = BoltServer::bind(config).await.unwrap();

@@ -102,11 +102,34 @@ no-auth authentication token. The server implements Bolt 5.4, auto-commit and
 explicit transactions, result paging, reset-after-failure, and a single-server
 routing table. The default database name is `neo4j`.
 
-TLS, password or bearer authentication, WebSocket transport, other Bolt
-versions, causal bookmarks, and clustering are not supported. Query parameters
-support null, booleans, signed integers, floats, strings, lists, and maps.
-Results additionally support nodes, relationships, and paths. Temporal,
-spatial, byte-array, and vector values are not currently supported.
+To require TLS, provide a PEM bundle containing the server certificate chain
+and its unencrypted private key:
+
+```bash
+cat server.crt server.key > server.pem
+cargo run -p littlegraph -- serve ./data/example \
+  --bolt 127.0.0.1:7687 --tls-cert server.pem
+```
+
+For a certificate issued by a private CA, add the CA certificate to the chain:
+
+```bash
+cargo run -p littlegraph -- serve ./data/example \
+  --bolt 127.0.0.1:7687 --tls-cert server.pem --tls-ca root-ca.pem
+```
+
+TLS is required whenever `--tls-cert` is present; the listener does not also
+accept plaintext. `--tls-ca` sends the private CA certificate as part of the
+server chain and does not enable client-certificate authentication. The driver
+must still be configured to trust that CA (or to accept a self-signed
+certificate). Use an encrypted Bolt driver configuration rather than disabling
+encryption.
+
+Password or bearer authentication, WebSocket transport, other Bolt versions,
+causal bookmarks, and clustering are not supported. Query parameters support
+null, booleans, signed integers, floats, strings, lists, and maps. Results
+additionally support nodes, relationships, and paths. Temporal, spatial,
+byte-array, and vector values are not currently supported.
 
 Pinned JavaScript, Java, and Python official-driver smoke suites and their
 running instructions are available in [interop/README.md](interop/README.md).

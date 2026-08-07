@@ -248,7 +248,21 @@ pub struct BoltServerConfig {
     pub listen_addr: SocketAddr,
     pub advertised_addr: SocketAddr,
     pub database_path: PathBuf,
+    /// TLS certificate chain and private key configuration. When present, TLS is required.
+    pub tls: Option<BoltTlsConfig>,
     pub limits: BoltLimits,
+}
+
+/// PEM files used by a TLS-enabled Bolt server.
+///
+/// `certificate_file` must contain the leaf certificate, any intermediate
+/// certificates, and one unencrypted PKCS#1, PKCS#8, or SEC1 private key. An
+/// optional CA file is appended to the certificate chain, which is useful for
+/// certificates issued by a private or self-managed CA.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoltTlsConfig {
+    pub certificate_file: PathBuf,
+    pub ca_file: Option<PathBuf>,
 }
 
 impl BoltServerConfig {
@@ -257,6 +271,22 @@ impl BoltServerConfig {
             return Err(BoltError::InvalidConfiguration(
                 "database_path must not be empty".into(),
             ));
+        }
+        if let Some(tls) = &self.tls {
+            if tls.certificate_file.as_os_str().is_empty() {
+                return Err(BoltError::InvalidConfiguration(
+                    "TLS certificate file must not be empty".into(),
+                ));
+            }
+            if tls
+                .ca_file
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+            {
+                return Err(BoltError::InvalidConfiguration(
+                    "TLS CA file must not be empty".into(),
+                ));
+            }
         }
         self.limits.validate()
     }
