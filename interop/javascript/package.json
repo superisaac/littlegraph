@@ -1,0 +1,11 @@
+{
+  "name": "littlegraph-bolt-javascript-interop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "neo4j-driver": "6.2.0"
+  }
+}

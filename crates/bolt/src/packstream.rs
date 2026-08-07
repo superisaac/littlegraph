@@ -10,6 +10,9 @@ const INT8: u8 = 0xC8;
 const INT16: u8 = 0xC9;
 const INT32: u8 = 0xCA;
 const INT64: u8 = 0xCB;
+const BYTES8: u8 = 0xCC;
+const BYTES16: u8 = 0xCD;
+const BYTES32: u8 = 0xCE;
 const STRING8: u8 = 0xD0;
 const STRING16: u8 = 0xD1;
 const STRING32: u8 = 0xD2;
@@ -28,6 +31,7 @@ pub(crate) enum PackValue {
     Boolean(bool),
     Integer(i64),
     Float(f64),
+    Bytes(Vec<u8>),
     String(String),
     List(Vec<PackValue>),
     Map(BTreeMap<String, PackValue>),
@@ -38,6 +42,7 @@ pub(crate) enum PackValue {
 pub(crate) struct PackstreamLimits {
     pub max_input_bytes: usize,
     pub max_string_bytes: usize,
+    pub max_byte_array_bytes: usize,
     pub max_collection_items: usize,
     pub max_nesting_depth: usize,
 }
@@ -47,6 +52,7 @@ impl Default for PackstreamLimits {
         Self {
             max_input_bytes: 8 * 1024 * 1024,
             max_string_bytes: 4 * 1024 * 1024,
+            max_byte_array_bytes: 4 * 1024 * 1024,
             max_collection_items: 1_000_000,
             max_nesting_depth: 64,
         }
@@ -111,6 +117,18 @@ impl Reader<'_> {
             INT16 => Ok(PackValue::Integer(self.read_u16()? as i16 as i64)),
             INT32 => Ok(PackValue::Integer(self.read_u32()? as i32 as i64)),
             INT64 => Ok(PackValue::Integer(self.read_u64()? as i64)),
+            BYTES8 => {
+                let length = self.read_u8()? as usize;
+                self.read_bytes(length)
+            }
+            BYTES16 => {
+                let length = self.read_u16()? as usize;
+                self.read_bytes(length)
+            }
+            BYTES32 => {
+                let length = self.length_u32()?;
+                self.read_bytes(length)
+            }
             STRING8 => {
                 let length = self.read_u8()? as usize;
                 self.read_string(length)
@@ -177,6 +195,19 @@ impl Reader<'_> {
         let value = std::str::from_utf8(bytes)
             .map_err(|_| BoltError::packstream(start, "string is not valid UTF-8"))?;
         Ok(PackValue::String(value.to_owned()))
+    }
+
+    fn read_bytes(&mut self, length: usize) -> Result<PackValue> {
+        if length > self.limits.max_byte_array_bytes {
+            return Err(BoltError::packstream(
+                self.offset,
+                format!(
+                    "byte array exceeds the limit of {} bytes",
+                    self.limits.max_byte_array_bytes
+                ),
+            ));
+        }
+        Ok(PackValue::Bytes(self.take(length)?.to_vec()))
     }
 
     fn read_list(&mut self, length: usize, depth: usize) -> Result<PackValue> {
@@ -301,6 +332,7 @@ impl Writer {
                 self.push(FLOAT64)?;
                 self.extend(&value.to_bits().to_be_bytes())?;
             }
+            PackValue::Bytes(value) => self.write_bytes(value)?,
             PackValue::String(value) => self.write_string(value)?,
             PackValue::List(values) => {
                 self.check_collection(values.len(), depth)?;
@@ -359,6 +391,34 @@ impl Writer {
         }
         self.write_header(value.len(), 0x80, STRING8, STRING16, STRING32)?;
         self.extend(value.as_bytes())
+    }
+
+    fn write_bytes(&mut self, value: &[u8]) -> Result<()> {
+        if value.len() > self.limits.max_byte_array_bytes {
+            return Err(BoltError::packstream(
+                self.bytes.len(),
+                format!(
+                    "byte array exceeds the limit of {} bytes",
+                    self.limits.max_byte_array_bytes
+                ),
+            ));
+        }
+        if let Ok(length) = u8::try_from(value.len()) {
+            self.push(BYTES8)?;
+            self.push(length)?;
+        } else if let Ok(length) = u16::try_from(value.len()) {
+            self.push(BYTES16)?;
+            self.extend(&length.to_be_bytes())?;
+        } else if let Ok(length) = u32::try_from(value.len()) {
+            self.push(BYTES32)?;
+            self.extend(&length.to_be_bytes())?;
+        } else {
+            return Err(BoltError::packstream(
+                self.bytes.len(),
+                "byte array is too large for a PackStream length",
+            ));
+        }
+        self.extend(value)
     }
 
     fn write_header(
@@ -464,6 +524,7 @@ mod tests {
         PackstreamLimits {
             max_input_bytes: 2 * 1024 * 1024,
             max_string_bytes: 100_000,
+            max_byte_array_bytes: 100_000,
             max_collection_items: 100_000,
             max_nesting_depth: 8,
         }
@@ -511,6 +572,22 @@ mod tests {
             (65_536, vec![STRING32, 0, 1, 0, 0]),
         ] {
             let value = PackValue::String("x".repeat(length));
+            let encoded = encode(&value, limits()).unwrap();
+            assert_eq!(&encoded[..prefix.len()], prefix);
+            assert_eq!(decode(&encoded, limits()).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn encodes_byte_array_marker_boundaries() {
+        for (length, prefix) in [
+            (0, vec![BYTES8, 0]),
+            (255, vec![BYTES8, 255]),
+            (256, vec![BYTES16, 1, 0]),
+            (65_535, vec![BYTES16, 0xFF, 0xFF]),
+            (65_536, vec![BYTES32, 0, 1, 0, 0]),
+        ] {
+            let value = PackValue::Bytes(vec![0xA5; length]);
             let encoded = encode(&value, limits()).unwrap();
             assert_eq!(&encoded[..prefix.len()], prefix);
             assert_eq!(decode(&encoded, limits()).unwrap(), value);
@@ -583,8 +660,10 @@ mod tests {
         let constrained = PackstreamLimits {
             max_collection_items: 4,
             max_string_bytes: 4,
+            max_byte_array_bytes: 4,
             ..limits()
         };
+        assert!(decode(&[BYTES16, 0, 5], constrained).is_err());
         assert!(decode(&[STRING32, 0, 0, 1, 0], constrained).is_err());
         assert!(decode(&[LIST32, 0, 0, 1, 0], constrained).is_err());
         assert!(decode(&[MAP32, 0, 0, 1, 0], constrained).is_err());

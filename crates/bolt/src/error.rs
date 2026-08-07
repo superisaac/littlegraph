@@ -6,10 +6,16 @@ pub enum BoltError {
     InvalidConfiguration(String),
     #[error("Bolt handshake timed out")]
     HandshakeTimeout,
+    #[error("Bolt authentication timeout exceeded")]
+    AuthenticationTimeout,
+    #[error("Bolt connection idle timeout exceeded")]
+    ConnectionIdleTimeout,
     #[error("invalid Bolt handshake preamble")]
     InvalidPreamble,
     #[error("Bolt protocol error: {0}")]
     Protocol(String),
+    #[error("database error: {0}")]
+    Database(String),
     #[error("PackStream error at byte {offset}: {message}")]
     Packstream { offset: usize, message: String },
     #[error(transparent)]

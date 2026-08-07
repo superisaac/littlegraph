@@ -19,6 +19,8 @@ pub enum Value {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeValue {
+    /// Numeric Neo4j node record identity, when this value represents a stored node.
+    pub record_id: Option<u64>,
     pub id: String,
     pub labels: Vec<String>,
     pub properties: Properties,
@@ -26,6 +28,12 @@ pub struct NodeValue {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelationshipValue {
+    /// Numeric Neo4j relationship record identity, when this value is stored.
+    pub record_id: Option<u64>,
+    /// Numeric Neo4j record identity of the stored start node.
+    pub start_record_id: Option<u64>,
+    /// Numeric Neo4j record identity of the stored end node.
+    pub end_record_id: Option<u64>,
     pub id: String,
     pub start: String,
     pub end: String,
@@ -42,6 +50,16 @@ pub struct PathValue {
 impl NodeValue {
     pub fn new(id: String, labels: Vec<String>, properties: Properties) -> Self {
         Self {
+            record_id: None,
+            id,
+            labels,
+            properties,
+        }
+    }
+
+    pub fn stored(record_id: u64, id: String, labels: Vec<String>, properties: Properties) -> Self {
+        Self {
+            record_id: Some(record_id),
             id,
             labels,
             properties,
@@ -58,6 +76,32 @@ impl RelationshipValue {
         properties: Properties,
     ) -> Self {
         Self {
+            record_id: None,
+            start_record_id: None,
+            end_record_id: None,
+            id,
+            start,
+            end,
+            r#type,
+            properties,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stored(
+        record_id: u64,
+        start_record_id: u64,
+        end_record_id: u64,
+        id: String,
+        start: String,
+        end: String,
+        r#type: String,
+        properties: Properties,
+    ) -> Self {
+        Self {
+            record_id: Some(record_id),
+            start_record_id: Some(start_record_id),
+            end_record_id: Some(end_record_id),
             id,
             start,
             end,

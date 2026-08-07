@@ -1,12 +1,13 @@
 //! Bolt protocol support for littlegraph.
 //!
-//! The crate currently provides the bounded Bolt 5.4 wire codecs. Server
-//! lifecycle and query execution are added in later implementation phases.
+//! The crate provides a bounded Bolt 5.4 server backed by littlegraph.
 
 #[allow(dead_code)] // Used by the public server once the database adapter is connected.
 mod chunk;
 #[allow(dead_code)] // Used by the public server once the database adapter is connected.
 mod connection;
+#[allow(dead_code)] // Used by the public server once listener lifecycle is connected.
+mod database;
 mod error;
 #[allow(dead_code)] // Used by the public server once the database adapter is connected.
 mod handshake;
@@ -14,26 +15,95 @@ mod handshake;
 mod message;
 #[allow(dead_code)] // Used by the public server once the database adapter is connected.
 mod packstream;
+mod server;
 #[allow(dead_code)] // Used by the public server once the database adapter is connected.
 mod state;
+#[allow(dead_code)] // Used by the database adapter in the next implementation step.
+mod value;
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use crate::packstream::PackstreamLimits;
+
+    const FUZZ_INPUT_BYTES: usize = 64 * 1024;
+
+    fn limits() -> PackstreamLimits {
+        PackstreamLimits {
+            max_input_bytes: FUZZ_INPUT_BYTES,
+            max_string_bytes: FUZZ_INPUT_BYTES,
+            max_byte_array_bytes: FUZZ_INPUT_BYTES,
+            max_collection_items: 4096,
+            max_nesting_depth: 16,
+        }
+    }
+
+    pub fn handshake(data: &[u8]) {
+        let mut request = [0_u8; 20];
+        let length = request.len().min(data.len());
+        request[..length].copy_from_slice(&data[..length]);
+        let _ = crate::handshake::negotiate_request(&request);
+
+        request[..4].copy_from_slice(&crate::handshake::BOLT_MAGIC_PREAMBLE.to_be_bytes());
+        let _ = crate::handshake::negotiate_request(&request);
+    }
+
+    pub async fn chunk_frames(data: &[u8]) {
+        let mut input = data;
+        while !input.is_empty() {
+            if crate::chunk::read_frame(&mut input, FUZZ_INPUT_BYTES, 4096)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    pub fn packstream(data: &[u8]) {
+        let _ = crate::packstream::decode(data, limits());
+    }
+
+    pub fn message(data: &[u8]) {
+        let _ = crate::message::decode_request(data, limits());
+    }
+}
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 pub use error::{BoltError, Result};
+pub use server::BoltServer;
+pub use tokio_util::sync::CancellationToken;
 
 /// Resource and timeout limits applied to each Bolt connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoltLimits {
     pub max_connections: usize,
     pub handshake_timeout: Duration,
+    pub authentication_timeout: Duration,
+    pub connection_idle_timeout: Duration,
+    pub max_unauthenticated_message_bytes: usize,
+    pub max_unauthenticated_collection_items: usize,
+    pub max_unauthenticated_nesting_depth: usize,
     pub max_message_bytes: usize,
     pub max_chunks_per_message: usize,
     pub outbound_chunk_bytes: usize,
     pub max_nesting_depth: usize,
     pub max_collection_items: usize,
     pub max_string_bytes: usize,
+    pub max_byte_array_bytes: usize,
+    pub database_command_capacity: usize,
+    pub transaction_timeout: Duration,
+    pub max_transaction_workspace_bytes: usize,
+    pub max_transaction_records: usize,
+    pub max_transaction_journal_bytes: u64,
+    pub max_query_memory_bytes: usize,
+    pub max_open_results_per_transaction: usize,
+    pub max_retained_rows: usize,
+    pub max_retained_bytes: usize,
+    pub shutdown_grace_period: Duration,
 }
 
 impl Default for BoltLimits {
@@ -41,12 +111,28 @@ impl Default for BoltLimits {
         Self {
             max_connections: 64,
             handshake_timeout: Duration::from_secs(5),
+            authentication_timeout: Duration::from_secs(30),
+            connection_idle_timeout: Duration::from_secs(30),
+            max_unauthenticated_message_bytes: 8 * 1024,
+            max_unauthenticated_collection_items: 64,
+            max_unauthenticated_nesting_depth: 4,
             max_message_bytes: 8 * 1024 * 1024,
             max_chunks_per_message: 4096,
             outbound_chunk_bytes: u16::MAX as usize,
             max_nesting_depth: 64,
             max_collection_items: 1_000_000,
             max_string_bytes: 4 * 1024 * 1024,
+            max_byte_array_bytes: 4 * 1024 * 1024,
+            database_command_capacity: 8,
+            transaction_timeout: Duration::from_secs(30),
+            max_transaction_workspace_bytes: 64 * 1024 * 1024,
+            max_transaction_records: 1_000_000,
+            max_transaction_journal_bytes: 256 * 1024 * 1024,
+            max_query_memory_bytes: 64 * 1024 * 1024,
+            max_open_results_per_transaction: 64,
+            max_retained_rows: 100_000,
+            max_retained_bytes: 64 * 1024 * 1024,
+            shutdown_grace_period: Duration::from_secs(5),
         }
     }
 }
@@ -58,9 +144,20 @@ impl BoltLimits {
                 "max_connections must be positive".into(),
             ));
         }
-        if self.handshake_timeout.is_zero() {
+        if self.handshake_timeout.is_zero()
+            || self.authentication_timeout.is_zero()
+            || self.connection_idle_timeout.is_zero()
+        {
             return Err(BoltError::InvalidConfiguration(
-                "handshake_timeout must be positive".into(),
+                "connection timeouts must be positive".into(),
+            ));
+        }
+        if self.max_unauthenticated_message_bytes == 0
+            || self.max_unauthenticated_collection_items == 0
+            || self.max_unauthenticated_nesting_depth == 0
+        {
+            return Err(BoltError::InvalidConfiguration(
+                "unauthenticated message limits must be positive".into(),
             ));
         }
         if self.max_message_bytes == 0 {
@@ -81,12 +178,55 @@ impl BoltLimits {
         if self.max_nesting_depth == 0
             || self.max_collection_items == 0
             || self.max_string_bytes == 0
+            || self.max_byte_array_bytes == 0
         {
             return Err(BoltError::InvalidConfiguration(
                 "PackStream limits must be positive".into(),
             ));
         }
+        if self.database_command_capacity == 0
+            || self.transaction_timeout.is_zero()
+            || self.max_transaction_workspace_bytes == 0
+            || self.max_transaction_records == 0
+            || self.max_transaction_journal_bytes == 0
+            || self.max_query_memory_bytes == 0
+            || self.max_open_results_per_transaction == 0
+            || self.max_retained_rows == 0
+            || self.max_retained_bytes == 0
+            || self.shutdown_grace_period.is_zero()
+        {
+            return Err(BoltError::InvalidConfiguration(
+                "database, query, and retained-result limits must be positive".into(),
+            ));
+        }
         Ok(())
+    }
+
+    fn inbound_message_bytes(&self, authenticated: bool) -> usize {
+        if authenticated {
+            self.max_message_bytes
+        } else {
+            self.max_message_bytes
+                .min(self.max_unauthenticated_message_bytes)
+        }
+    }
+
+    fn packstream_limits(&self, authenticated: bool) -> packstream::PackstreamLimits {
+        let mut limits: packstream::PackstreamLimits = self.into();
+        if !authenticated {
+            limits.max_input_bytes = limits
+                .max_input_bytes
+                .min(self.max_unauthenticated_message_bytes);
+            limits.max_collection_items = limits
+                .max_collection_items
+                .min(self.max_unauthenticated_collection_items);
+            limits.max_nesting_depth = limits
+                .max_nesting_depth
+                .min(self.max_unauthenticated_nesting_depth);
+            limits.max_string_bytes = limits.max_string_bytes.min(limits.max_input_bytes);
+            limits.max_byte_array_bytes = limits.max_byte_array_bytes.min(limits.max_input_bytes);
+        }
+        limits
     }
 }
 
@@ -95,6 +235,7 @@ impl From<&BoltLimits> for packstream::PackstreamLimits {
         Self {
             max_input_bytes: limits.max_message_bytes,
             max_string_bytes: limits.max_string_bytes,
+            max_byte_array_bytes: limits.max_byte_array_bytes,
             max_collection_items: limits.max_collection_items,
             max_nesting_depth: limits.max_nesting_depth,
         }
@@ -118,5 +259,94 @@ impl BoltServerConfig {
             ));
         }
         self.limits.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_authentication_limits_match_neo4j_defaults() {
+        let limits = BoltLimits::default();
+        let pre_authentication = limits.packstream_limits(false);
+        assert_eq!(limits.inbound_message_bytes(false), 8 * 1024);
+        assert_eq!(pre_authentication.max_input_bytes, 8 * 1024);
+        assert_eq!(pre_authentication.max_collection_items, 64);
+        assert_eq!(pre_authentication.max_nesting_depth, 4);
+
+        let authenticated = limits.packstream_limits(true);
+        assert_eq!(authenticated.max_input_bytes, limits.max_message_bytes);
+        assert_eq!(
+            authenticated.max_collection_items,
+            limits.max_collection_items
+        );
+        assert_eq!(authenticated.max_nesting_depth, limits.max_nesting_depth);
+    }
+
+    #[test]
+    fn pre_authentication_limits_cannot_weaken_general_limits() {
+        let limits = BoltLimits {
+            max_unauthenticated_message_bytes: 2048,
+            max_unauthenticated_collection_items: 20,
+            max_unauthenticated_nesting_depth: 10,
+            max_message_bytes: 1024,
+            max_collection_items: 10,
+            max_nesting_depth: 5,
+            ..BoltLimits::default()
+        };
+        let effective = limits.packstream_limits(false);
+        assert_eq!(limits.inbound_message_bytes(false), 1024);
+        assert_eq!(effective.max_input_bytes, 1024);
+        assert_eq!(effective.max_collection_items, 10);
+        assert_eq!(effective.max_nesting_depth, 5);
+    }
+
+    #[test]
+    fn rejects_disabled_pre_authentication_limits() {
+        for limits in [
+            BoltLimits {
+                max_unauthenticated_message_bytes: 0,
+                ..BoltLimits::default()
+            },
+            BoltLimits {
+                max_unauthenticated_collection_items: 0,
+                ..BoltLimits::default()
+            },
+            BoltLimits {
+                max_unauthenticated_nesting_depth: 0,
+                ..BoltLimits::default()
+            },
+        ] {
+            assert!(matches!(
+                limits.validate(),
+                Err(BoltError::InvalidConfiguration(message))
+                    if message.contains("unauthenticated message limits")
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_disabled_transaction_resource_limits() {
+        for limits in [
+            BoltLimits {
+                max_transaction_records: 0,
+                ..BoltLimits::default()
+            },
+            BoltLimits {
+                max_transaction_journal_bytes: 0,
+                ..BoltLimits::default()
+            },
+            BoltLimits {
+                max_open_results_per_transaction: 0,
+                ..BoltLimits::default()
+            },
+        ] {
+            assert!(matches!(
+                limits.validate(),
+                Err(BoltError::InvalidConfiguration(message))
+                    if message.contains("database, query, and retained-result limits")
+            ));
+        }
     }
 }

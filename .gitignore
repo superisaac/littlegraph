@@ -3,6 +3,13 @@ Thumbs.db
 # will have compiled files and executables
 debug/
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+/interop/java/target/
+/interop/javascript/node_modules/
+**/__pycache__/
 
 # misc
 .DS_Store

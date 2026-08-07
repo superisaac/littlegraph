@@ -6332,7 +6332,8 @@ fn return_expression_matches(left: &ReturnItem, right: &ReturnItem) -> bool {
 }
 
 fn node_value(node: &Node) -> Value {
-    Value::Node(NodeValue::new(
+    Value::Node(NodeValue::stored(
+        node.id as u64,
         node.external_id.clone(),
         node.labels.clone(),
         node.properties.clone(),
@@ -6355,7 +6356,10 @@ fn relationship_value_data(
         .clone();
     let end = storage_node(storage, relationship.end)?.external_id.clone();
 
-    Ok(RelationshipValue::new(
+    Ok(RelationshipValue::stored(
+        relationship.id as u64,
+        relationship.start as u64,
+        relationship.end as u64,
         relationship.external_id.clone(),
         start,
         end,
@@ -6404,6 +6408,27 @@ fn storage_relationship(
     storage
         .relationship(relationship_id)
         .ok_or_else(|| Error::Execution(format!("missing relationship id {relationship_id}")))
+}
+
+#[cfg(test)]
+mod entity_value_tests {
+    use super::*;
+
+    #[test]
+    fn node_projection_preserves_the_neo4j_record_identity() {
+        let node = Node {
+            id: 42,
+            external_id: "node-42".to_owned(),
+            labels: vec!["Person".to_owned()],
+            properties: BTreeMap::new(),
+        };
+
+        let Value::Node(value) = node_value(&node) else {
+            panic!("expected a node value");
+        };
+        assert_eq!(value.record_id, Some(42));
+        assert_eq!(value.id, "node-42");
+    }
 }
 
 #[cfg(test)]

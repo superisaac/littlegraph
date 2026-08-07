@@ -69,6 +69,17 @@ where
 {
     let mut request = [0_u8; HANDSHAKE_BYTES];
     stream.read_exact(&mut request).await?;
+    let encoded = negotiate_request(&request)?;
+    stream.write_all(&encoded.to_be_bytes()).await?;
+    stream.flush().await?;
+    Ok(if encoded == 0 {
+        HandshakeOutcome::Unsupported
+    } else {
+        HandshakeOutcome::Negotiated
+    })
+}
+
+pub(crate) fn negotiate_request(request: &[u8; HANDSHAKE_BYTES]) -> Result<u32> {
     let preamble = u32::from_be_bytes(request[0..4].try_into().expect("fixed preamble slice"));
     if preamble != BOLT_MAGIC_PREAMBLE {
         return Err(BoltError::InvalidPreamble);
@@ -79,14 +90,7 @@ where
         .filter_map(|bytes| ProtocolVersion::decode(u32::from_be_bytes(bytes.try_into().unwrap())))
         .find(|proposal| proposal.matches(BOLT_5_4));
 
-    let encoded = selected.map_or(0, |_| BOLT_5_4.encode());
-    stream.write_all(&encoded.to_be_bytes()).await?;
-    stream.flush().await?;
-    Ok(if selected.is_some() {
-        HandshakeOutcome::Negotiated
-    } else {
-        HandshakeOutcome::Unsupported
-    })
+    Ok(selected.map_or(0, |_| BOLT_5_4.encode()))
 }
 
 #[cfg(test)]

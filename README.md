@@ -20,6 +20,7 @@ is using it, and keep a backup before using writable mode.
   timeouts, cancellation, and workspace limits.
 - Includes an embeddable Rust library, an interactive REPL, and a Cypher script
   loader.
+- Serves direct Bolt 5.4 connections for Neo4j-compatible drivers.
 
 ## Quick Start
 
@@ -63,6 +64,7 @@ Use `:exit`, `:quit`, or EOF to leave the console.
 ```text
 littlegraph repl <neo4j-database-dir>
 littlegraph load <neo4j-database-dir> [<cypher-file|->]
+littlegraph serve <neo4j-database-dir> --bolt <host:port>
 ```
 
 `load` reads the named script. When the file is omitted or is `-`, it reads
@@ -86,6 +88,28 @@ CREATE (:Person {name: 'Bob'});
 The supported transaction commands are `:begin`, `:commit`, and `:rollback`.
 If a script reaches EOF with an active transaction, littlegraph rolls it back
 and exits with a failure status.
+
+## Bolt Server
+
+Start a plaintext Bolt listener with:
+
+```bash
+cargo run -p littlegraph -- serve ./data/example --bolt 127.0.0.1:7687
+```
+
+Connect with a direct `bolt://` URI, encryption disabled, and the driver's
+no-auth authentication token. The server implements Bolt 5.4, auto-commit and
+explicit transactions, result paging, reset-after-failure, and a single-server
+routing table. The default database name is `neo4j`.
+
+TLS, password or bearer authentication, WebSocket transport, other Bolt
+versions, causal bookmarks, and clustering are not supported. Query parameters
+support null, booleans, signed integers, floats, strings, lists, and maps.
+Results additionally support nodes, relationships, and paths. Temporal,
+spatial, byte-array, and vector values are not currently supported.
+
+Pinned JavaScript, Java, and Python official-driver smoke suites and their
+running instructions are available in [interop/README.md](interop/README.md).
 
 ## Rust API
 
@@ -185,7 +209,8 @@ See the current syntax notes and known gaps:
 
 ```text
 crates/littlegraph-core/  Query, transaction, and Neo4j storage implementation
-crates/littlegraph/       REPL and script-loading CLI
+crates/bolt/              Bolt 5.4 protocol and server implementation
+crates/littlegraph/       REPL, script loader, and server CLI
 examples/                 Runnable examples
 docs/                     Storage design, compatibility, and feature notes
 tools/                    Neo4j fixture utilities

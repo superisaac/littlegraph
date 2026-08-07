@@ -1,9 +1,11 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use littlegraph_bolt::{BoltLimits, BoltServer, BoltServerConfig, CancellationToken};
 use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
 
 use crate::shell::{parse_shell_command, ShellCommand};
@@ -11,7 +13,7 @@ use crate::shell::{parse_shell_command, ShellCommand};
 mod console;
 mod shell;
 
-const USAGE: &str = "usage:\n  littlegraph repl <neo4j-database-dir>\n  littlegraph load <neo4j-database-dir> [<cypher-file|->]";
+const USAGE: &str = "usage:\n  littlegraph repl <neo4j-database-dir>\n  littlegraph load <neo4j-database-dir> [<cypher-file|->]\n  littlegraph serve <neo4j-database-dir> --bolt <host:port>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -21,6 +23,10 @@ enum CliCommand {
     Load {
         database_path: PathBuf,
         cypher_path: Option<PathBuf>,
+    },
+    Serve {
+        database_path: PathBuf,
+        bolt_addr: SocketAddr,
     },
 }
 
@@ -46,7 +52,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode> {
+fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
     let args = env::args().collect::<Vec<_>>();
     let Some(command) = cli_args(&args) else {
         eprintln!("{USAGE}");
@@ -57,6 +63,7 @@ fn run() -> Result<ExitCode> {
         CliCommand::Repl { database_path } | CliCommand::Load { database_path, .. } => {
             database_path
         }
+        CliCommand::Serve { database_path, .. } => database_path,
     };
     if Neo4jStorage::initialize_if_empty(database_path)? {
         eprintln!(
@@ -64,13 +71,23 @@ fn run() -> Result<ExitCode> {
             database_path.display()
         );
     }
-    let mut graph = Graph::open_neo4j_writable(database_path)?;
     match command {
-        CliCommand::Repl { .. } => console::run_repl(&mut graph)?,
-        CliCommand::Load { cypher_path, .. } => {
+        CliCommand::Repl { database_path } => {
+            let mut graph = Graph::open_neo4j_writable(database_path)?;
+            console::run_repl(&mut graph)?;
+        }
+        CliCommand::Load {
+            database_path,
+            cypher_path,
+        } => {
+            let mut graph = Graph::open_neo4j_writable(database_path)?;
             let (source, input) = read_cypher(cypher_path.as_ref())?;
             execute_cypher_script(&mut graph, &source, &input)?;
         }
+        CliCommand::Serve {
+            database_path,
+            bolt_addr,
+        } => run_server(database_path, bolt_addr)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -88,7 +105,88 @@ fn cli_args(args: &[String]) -> Option<CliCommand> {
             database_path: PathBuf::from(database),
             cypher_path: Some(PathBuf::from(cypher)),
         }),
+        [_, command, database, option, address] if command == "serve" && option == "--bolt" => {
+            resolve_address(address).map(|bolt_addr| CliCommand::Serve {
+                database_path: PathBuf::from(database),
+                bolt_addr,
+            })
+        }
+        [_, command, option, address, database] if command == "serve" && option == "--bolt" => {
+            resolve_address(address).map(|bolt_addr| CliCommand::Serve {
+                database_path: PathBuf::from(database),
+                bolt_addr,
+            })
+        }
         _ => None,
+    }
+}
+
+fn resolve_address(address: &str) -> Option<SocketAddr> {
+    address.to_socket_addrs().ok()?.next()
+}
+
+fn run_server(
+    database_path: PathBuf,
+    bolt_addr: SocketAddr,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let server = BoltServer::bind(BoltServerConfig {
+            listen_addr: bolt_addr,
+            advertised_addr: bolt_addr,
+            database_path,
+            limits: BoltLimits::default(),
+        })
+        .await?;
+        let shutdown = CancellationToken::new();
+        let signal_shutdown = shutdown.clone();
+        let (signal_ready, signal_ready_receiver) = tokio::sync::oneshot::channel();
+        let signal_task = tokio::spawn(async move {
+            wait_for_shutdown_signal(signal_ready).await;
+            signal_shutdown.cancel();
+        });
+        signal_ready_receiver
+            .await
+            .map_err(|_| io::Error::other("shutdown signal handler failed to start"))?;
+        eprintln!("Bolt server listening on {}", server.local_addr()?);
+        let result = server.serve(shutdown).await;
+        signal_task.abort();
+        result
+    })?;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal(ready: tokio::sync::oneshot::Sender<()>) {
+    #[cfg(unix)]
+    {
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let _ = ready.send(());
+        tokio::select! {
+            _ = async {
+                if let Some(signal) = &mut interrupt {
+                    signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(signal) = &mut terminate {
+                    signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ready.send(());
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -376,6 +474,54 @@ mod tests {
                 cypher_path: Some(std::path::PathBuf::from("fixture.cypher")),
             })
         );
+    }
+
+    #[test]
+    fn resolves_serve_with_bolt_before_or_after_the_database() {
+        let expected = Some(super::CliCommand::Serve {
+            database_path: std::path::PathBuf::from("/data/graph"),
+            bolt_addr: "127.0.0.1:7687".parse().unwrap(),
+        });
+        assert_eq!(
+            super::cli_args(&[
+                "littlegraph".into(),
+                "serve".into(),
+                "/data/graph".into(),
+                "--bolt".into(),
+                "127.0.0.1:7687".into(),
+            ]),
+            expected
+        );
+        assert_eq!(
+            super::cli_args(&[
+                "littlegraph".into(),
+                "serve".into(),
+                "--bolt".into(),
+                "127.0.0.1:7687".into(),
+                "/data/graph".into(),
+            ]),
+            expected
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_serve_addresses_options_and_duplicates() {
+        for arguments in [
+            vec!["serve", "database", "--bolt", "not-an-address"],
+            vec!["serve", "database", "--http", "127.0.0.1:7687"],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--bolt",
+                "127.0.0.1:7688",
+            ],
+        ] {
+            let mut args = vec!["littlegraph".to_owned()];
+            args.extend(arguments.into_iter().map(str::to_owned));
+            assert!(super::cli_args(&args).is_none());
+        }
     }
 
     #[test]

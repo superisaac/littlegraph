@@ -1,0 +1,43 @@
+[package]
+name = "littlegraph-bolt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+futures = "0.3"
+libfuzzer-sys = "0.4"
+littlegraph-bolt = { path = "../crates/bolt", features = ["fuzzing"] }
+
+[workspace]
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk"
+path = "fuzz_targets/chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packstream"
+path = "fuzz_targets/packstream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false

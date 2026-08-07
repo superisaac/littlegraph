@@ -386,7 +386,7 @@ impl Graph {
         options: TransactionOptions,
     ) -> Result<Transaction<'_>> {
         let id = NEXT_TRANSACTION_ID
-            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
                 id.checked_add(1)
             })
             .map_err(|_| Error::Execution("transaction identifier space exhausted".to_owned()))?;
@@ -6465,7 +6465,8 @@ fn created_path_nodes_value(storage: &dyn StorageInterface, path: &CreatedPath) 
         let node = storage
             .node(*node_id)
             .ok_or_else(|| Error::Execution("created path node is missing".to_string()))?;
-        nodes.push(Value::Node(crate::NodeValue::new(
+        nodes.push(Value::Node(crate::NodeValue::stored(
+            *node_id as u64,
             node.external_id.clone(),
             node.labels.clone(),
             node.properties.clone(),
@@ -6504,7 +6505,8 @@ fn project_created_item(
             let node = storage
                 .node(node_id)
                 .ok_or_else(|| Error::Execution("created node is missing".to_string()))?;
-            Ok(Value::Node(crate::NodeValue::new(
+            Ok(Value::Node(crate::NodeValue::stored(
+                node_id as u64,
                 node.external_id.clone(),
                 node.labels.clone(),
                 node.properties.clone(),
@@ -6583,7 +6585,10 @@ fn project_created_relationship_item(
             let end = storage
                 .node(relationship.end)
                 .ok_or_else(|| Error::Execution("relationship end node is missing".to_string()))?;
-            Ok(Value::Relationship(crate::RelationshipValue::new(
+            Ok(Value::Relationship(crate::RelationshipValue::stored(
+                relationship_id as u64,
+                relationship.start as u64,
+                relationship.end as u64,
                 relationship.external_id.clone(),
                 start.external_id.clone(),
                 end.external_id.clone(),
@@ -6660,7 +6665,8 @@ fn project_set_item(
                 let node = storage
                     .node(node_id)
                     .ok_or_else(|| Error::Execution("updated node is missing".to_string()))?;
-                Ok(Value::Node(crate::NodeValue::new(
+                Ok(Value::Node(crate::NodeValue::stored(
+                    node_id as u64,
                     node.external_id.clone(),
                     node.labels.clone(),
                     node.properties.clone(),
@@ -6796,7 +6802,10 @@ fn relationship_value(
     let end = storage
         .node(relationship.end)
         .ok_or_else(|| Error::Execution("relationship end node is missing".to_string()))?;
-    Ok(crate::RelationshipValue::new(
+    Ok(crate::RelationshipValue::stored(
+        relationship_id as u64,
+        relationship.start as u64,
+        relationship.end as u64,
         relationship.external_id.clone(),
         start.external_id.clone(),
         end.external_id.clone(),

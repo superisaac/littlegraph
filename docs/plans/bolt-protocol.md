@@ -19,13 +19,48 @@ The first release targets ordinary Neo4j drivers using a direct `bolt://`
 connection. The protocol crate must remain independent of CLI parsing so it
 can also be embedded by another Rust application.
 
-This document is a plan only. It does not add the crate, dependencies, or CLI
-command.
+This document records both the original implementation plan and the completed
+initial-release contract. The `littlegraph-bolt` crate, CLI command, hardening
+tests, fuzz targets, and official-driver smoke suites are implemented.
 
 The server must be implemented in Rust using Tokio. Tokio provides the async
 TCP listener and streams, connection tasks, bounded channels, timeouts, signal
 handling, and coordinated shutdown. The blocking littlegraph database API is
 isolated from Tokio's async I/O workers as described below.
+
+### 1.1 Implementation status
+
+The initial Bolt 5.4 release described by this plan is complete. The
+implementation includes:
+
+- bounded handshake, chunk framing, PackStream decoding, and response writes;
+- the explicit Bolt 5.4 state machine, including all request/state pairs,
+  failure recovery, RESET, LOGOFF, GOODBYE, and result multiplexing by query ID;
+- retained auto-commit and explicit database transactions with rollback on
+  reset, disconnect, half-close, shutdown, timeout, and cancellation;
+- configurable connection, authentication, transaction, query memory,
+  workspace, journal, record, cursor, and retained-result limits;
+- real TCP coverage for fragmentation, coalescing, multiple chunks, NOOPs,
+  slow reads and writes, half-close, admission control, and graceful shutdown;
+- process-level CLI coverage for port zero, bind failure, SIGINT, SIGTERM,
+  exit status, and database lock release;
+- four cargo-fuzz targets for handshake, chunks, PackStream, and request
+  message decoding; and
+- pinned smoke suites for Neo4j JavaScript driver 6.2.0, Java driver 6.0.1,
+  and Python driver 6.2.0 over direct `bolt://` connections, including native
+  node and relationship decoding with element identities. Single-server
+  routing through `neo4j://` from an operating-system-assigned listener port
+  is also verified.
+
+The verification snapshot on 2026-08-07 passed `cargo fmt`, workspace Clippy
+with all targets and features and warnings denied, and all workspace tests.
+The workspace reported 433 passing tests and 23 intentionally ignored fixture
+or long-running tests. Four bounded fuzz runs processed 12,120,843 inputs
+without a crash. Reproducible driver instructions and version manifests live
+under `interop/`.
+
+The items in section 3.2 and the follow-up roadmap remain deliberately
+deferred; completing this plan does not imply support for them.
 
 ## 2. Neo4j Reference Sources
 
