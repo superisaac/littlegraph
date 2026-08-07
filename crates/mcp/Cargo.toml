@@ -1,0 +1,26 @@
+[package]
+name = "littlegraph-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+littlegraph-core = { path = "../littlegraph-core" }
+log = "0.4"
+rmcp = { version = "3.1.1", features = ["transport-streamable-http-server"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+schemars = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision"] }
+subtle = "2.6"
+thiserror = "1.0"
+tokio = { version = "1.39", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+rcgen = "0.13"
+tempfile = "3.10"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower = { version = "0.5", features = ["util"] }

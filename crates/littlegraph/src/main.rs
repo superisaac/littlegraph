@@ -9,6 +9,7 @@ use littlegraph_bolt::{
     BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
 };
 use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result, TransactionErrorKind};
+use littlegraph_mcp::{McpBearerToken, McpLimits, McpServer, McpServerConfig, McpTlsConfig};
 use littlegraph_query_api::{
     QueryApiLimits, QueryApiServer, QueryApiServerConfig, QueryApiTlsConfig, QueryBearerToken,
 };
@@ -43,8 +44,8 @@ enum CliCommand {
         #[arg(value_name = "CYPHER_FILE")]
         cypher_path: Option<PathBuf>,
     },
-    /// Start one or both network API servers.
-    #[command(after_help = "At least one of --bolt or --query is required.")]
+    /// Start one or more network API servers.
+    #[command(after_help = "At least one of --bolt, --query, or --mcp is required.")]
     Serve {
         #[arg(value_name = "NEO4J_DATABASE_DIR")]
         database_path: PathBuf,
@@ -53,7 +54,7 @@ enum CliCommand {
             long = "bolt",
             value_name = "HOST:PORT",
             value_parser = resolve_address,
-            required_unless_present = "query_addr"
+            required_unless_present_any = ["query_addr", "mcp_addr"]
         )]
         bolt_addr: Option<SocketAddr>,
         /// Start the Neo4j Query API on this address.
@@ -61,7 +62,7 @@ enum CliCommand {
             long = "query",
             value_name = "HOST:PORT",
             value_parser = resolve_address,
-            required_unless_present = "bolt_addr"
+            required_unless_present_any = ["bolt_addr", "mcp_addr"]
         )]
         query_addr: Option<SocketAddr>,
         /// Require this bearer token for Query API requests.
@@ -72,6 +73,22 @@ enum CliCommand {
             value_parser = parse_query_bearer_token
         )]
         query_bearer_token: Option<QueryBearerToken>,
+        /// Start the Neo4j-compatible MCP server on this address.
+        #[arg(
+            long = "mcp",
+            value_name = "HOST:PORT",
+            value_parser = resolve_address,
+            required_unless_present_any = ["bolt_addr", "query_addr"]
+        )]
+        mcp_addr: Option<SocketAddr>,
+        /// Require this bearer token for MCP requests.
+        #[arg(
+            long = "mcp-bearer-token",
+            value_name = "BEARER_TOKEN",
+            requires = "mcp_addr",
+            value_parser = parse_mcp_bearer_token
+        )]
+        mcp_bearer_token: Option<McpBearerToken>,
         /// PEM bundle containing the server certificate chain and private key.
         #[arg(long = "tls-cert", value_name = "CERTFILE")]
         tls_cert: Option<PathBuf>,
@@ -136,15 +153,21 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
             bolt_addr,
             query_addr,
             query_bearer_token,
+            mcp_addr,
+            mcp_bearer_token,
             tls_cert,
             tls_ca,
         } => run_server(
             database_path,
-            bolt_addr,
-            query_addr,
-            query_bearer_token,
-            tls_cert,
-            tls_ca,
+            ServeOptions {
+                bolt_addr,
+                query_addr,
+                query_bearer_token,
+                mcp_addr,
+                mcp_bearer_token,
+                tls_cert,
+                tls_ca,
+            },
         )?,
     }
     Ok(ExitCode::SUCCESS)
@@ -162,18 +185,37 @@ fn parse_query_bearer_token(token: &str) -> std::result::Result<QueryBearerToken
     Ok(QueryBearerToken::from_cli_argument(token))
 }
 
-fn run_server(
-    database_path: PathBuf,
+fn parse_mcp_bearer_token(token: &str) -> std::result::Result<McpBearerToken, String> {
+    Ok(McpBearerToken::from_cli_argument(token))
+}
+
+struct ServeOptions {
     bolt_addr: Option<SocketAddr>,
     query_addr: Option<SocketAddr>,
     query_bearer_token: Option<QueryBearerToken>,
+    mcp_addr: Option<SocketAddr>,
+    mcp_bearer_token: Option<McpBearerToken>,
     tls_cert: Option<PathBuf>,
     tls_ca: Option<PathBuf>,
+}
+
+fn run_server(
+    database_path: PathBuf,
+    options: ServeOptions,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    if bolt_addr.is_none() && query_addr.is_none() {
+    let ServeOptions {
+        bolt_addr,
+        query_addr,
+        query_bearer_token,
+        mcp_addr,
+        mcp_bearer_token,
+        tls_cert,
+        tls_ca,
+    } = options;
+    if bolt_addr.is_none() && query_addr.is_none() && mcp_addr.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "serve requires at least one of --bolt or --query",
+            "serve requires at least one of --bolt, --query, or --mcp",
         )
         .into());
     }
@@ -202,13 +244,29 @@ fn run_server(
             Some(listen_addr) => Some(
                 QueryApiServer::bind(QueryApiServerConfig {
                     listen_addr,
-                    database_path,
+                    database_path: database_path.clone(),
                     bearer_token: query_bearer_token,
-                    tls: tls_cert.map(|certificate_file| QueryApiTlsConfig {
+                    tls: tls_cert.clone().map(|certificate_file| QueryApiTlsConfig {
+                        certificate_file,
+                        ca_file: tls_ca.clone(),
+                    }),
+                    limits: QueryApiLimits::default(),
+                })
+                .await?,
+            ),
+            None => None,
+        };
+        let mcp_server = match mcp_addr {
+            Some(listen_addr) => Some(
+                McpServer::bind(McpServerConfig {
+                    listen_addr,
+                    database_path,
+                    bearer_token: mcp_bearer_token,
+                    tls: tls_cert.map(|certificate_file| McpTlsConfig {
                         certificate_file,
                         ca_file: tls_ca,
                     }),
-                    limits: QueryApiLimits::default(),
+                    limits: McpLimits::default(),
                 })
                 .await?,
             ),
@@ -238,42 +296,63 @@ fn run_server(
                 if tls_enabled { " with TLS" } else { "" }
             );
         }
-        let result: std::result::Result<(), Box<dyn std::error::Error>> =
-            match (bolt_server, query_server) {
-                (Some(bolt_server), Some(query_server)) => {
-                    let bolt_shutdown = shutdown.clone();
-                    let query_shutdown = shutdown.clone();
-                    let finish_shutdown = shutdown.clone();
-                    let bolt = async move {
-                        let result = bolt_server.serve(bolt_shutdown).await;
-                        finish_shutdown.cancel();
-                        result.map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
-                    };
-                    let finish_shutdown = shutdown.clone();
-                    let query = async move {
-                        let result = query_server.serve(query_shutdown).await;
-                        finish_shutdown.cancel();
-                        result.map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
-                    };
-                    let (bolt_result, query_result) = tokio::join!(bolt, query);
-                    bolt_result.and(query_result)
+        if let Some(server) = &mcp_server {
+            eprintln!(
+                "MCP server listening on {}{}",
+                server.local_addr()?,
+                if tls_enabled { " with TLS" } else { "" }
+            );
+        }
+
+        let mut servers = tokio::task::JoinSet::new();
+        if let Some(server) = bolt_server {
+            let server_shutdown = shutdown.clone();
+            servers.spawn(async move {
+                server
+                    .serve(server_shutdown)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        if let Some(server) = query_server {
+            let server_shutdown = shutdown.clone();
+            servers.spawn(async move {
+                server
+                    .serve(server_shutdown)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+        if let Some(server) = mcp_server {
+            let server_shutdown = shutdown.clone();
+            servers.spawn(async move {
+                server
+                    .serve(server_shutdown)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+        }
+
+        let first = servers
+            .join_next()
+            .await
+            .ok_or_else(|| io::Error::other("serve has no configured listener"))?;
+        shutdown.cancel();
+        let mut result = match first {
+            Ok(result) => result,
+            Err(error) => Err(format!("server task failed: {error}")),
+        };
+        while let Some(next) = servers.join_next().await {
+            match next {
+                Ok(Err(error)) if result.is_ok() => result = Err(error),
+                Err(error) if result.is_ok() => {
+                    result = Err(format!("server task failed: {error}"))
                 }
-                (Some(bolt_server), None) => bolt_server
-                    .serve(shutdown)
-                    .await
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error>),
-                (None, Some(query_server)) => query_server
-                    .serve(shutdown)
-                    .await
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error>),
-                (None, None) => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "serve requires at least one of --bolt or --query",
-                )
-                .into()),
-            };
+                _ => {}
+            }
+        }
         signal_task.abort();
-        result
+        result.map_err(|error| Box::new(io::Error::other(error)) as Box<dyn std::error::Error>)
     })?;
     Ok(())
 }
@@ -605,6 +684,8 @@ mod tests {
             bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
             query_addr: None,
             query_bearer_token: None,
+            mcp_addr: None,
+            mcp_bearer_token: None,
             tls_cert: None,
             tls_ca: None,
         });
@@ -637,6 +718,8 @@ mod tests {
             bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
             query_addr: None,
             query_bearer_token: None,
+            mcp_addr: None,
+            mcp_bearer_token: None,
             tls_cert: Some(std::path::PathBuf::from("server.pem")),
             tls_ca: Some(std::path::PathBuf::from("ca.pem")),
         });
@@ -686,6 +769,37 @@ mod tests {
     }
 
     #[test]
+    fn resolves_mcp_address_and_redacted_bearer_token() {
+        let command = cli_args(&[
+            "littlegraph",
+            "serve",
+            "/data/graph",
+            "--mcp",
+            "127.0.0.1:3000",
+            "--mcp-bearer-token",
+            "secret-token",
+        ])
+        .unwrap();
+        let super::CliCommand::Serve {
+            bolt_addr,
+            query_addr,
+            mcp_addr,
+            mcp_bearer_token,
+            ..
+        } = command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(bolt_addr, None);
+        assert_eq!(query_addr, None);
+        assert_eq!(mcp_addr, Some("127.0.0.1:3000".parse().unwrap()));
+        assert_eq!(
+            format!("{mcp_bearer_token:?}"),
+            "Some(McpBearerToken([REDACTED]))"
+        );
+    }
+
+    #[test]
     fn accepts_query_only_and_rejects_serve_without_a_listener() {
         let command = cli_args(&[
             "littlegraph",
@@ -727,6 +841,14 @@ mod tests {
                 "--bolt",
                 "127.0.0.1:7687",
                 "--query-bearer-token",
+                "secret-token",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--bolt",
+                "127.0.0.1:7687",
+                "--mcp-bearer-token",
                 "secret-token",
             ],
             vec!["serve", "database", "--http", "127.0.0.1:7687"],

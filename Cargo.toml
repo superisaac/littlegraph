@@ -3,6 +3,7 @@ members = [
     "crates/bolt",
     "crates/littlegraph-core",
     "crates/littlegraph",
+    "crates/mcp",
     "crates/query-api",
 ]
 resolver = "2"

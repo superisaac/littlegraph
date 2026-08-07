@@ -172,6 +172,7 @@ fn serve_without_a_listener_exits_nonzero() {
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostics.contains("--bolt <HOST:PORT>"));
     assert!(diagnostics.contains("--query <HOST:PORT>"));
+    assert!(diagnostics.contains("--mcp <HOST:PORT>"));
 }
 
 #[test]
