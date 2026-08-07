@@ -385,4 +385,33 @@ mod tests {
             Some("LIST".into())
         );
     }
+
+    #[tokio::test]
+    async fn unencodable_write_results_roll_back_before_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("neo4j");
+        littlegraph_core::Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let limits = McpLimits {
+            max_result_bytes: 2,
+            ..McpLimits::default()
+        };
+
+        let error = execute_cypher(
+            database.clone(),
+            "CREATE (:ShouldRollback) RETURN 1 AS value".into(),
+            Params::new(),
+            false,
+            limits,
+            CoreCancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("byte limit"), "unexpected error: {error}");
+
+        let mut graph = Graph::open_neo4j_writable(database).unwrap();
+        let result = graph
+            .query("MATCH (n:ShouldRollback) RETURN n", Params::new())
+            .unwrap();
+        assert!(result.rows.is_empty());
+    }
 }

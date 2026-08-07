@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::database::{execute_cypher, get_schema};
-use crate::McpLimits;
+use crate::{CancellationToken, McpLimits};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CypherInput {
@@ -26,7 +26,7 @@ struct CypherInput {
 pub(crate) struct McpHandler {
     database_path: PathBuf,
     limits: McpLimits,
-    cancellation: CoreCancellationToken,
+    shutdown: CancellationToken,
     tool_router: ToolRouter<Self>,
 }
 
@@ -34,17 +34,22 @@ impl McpHandler {
     pub(crate) fn new(
         database_path: PathBuf,
         limits: McpLimits,
-        cancellation: CoreCancellationToken,
+        shutdown: CancellationToken,
     ) -> Self {
         Self {
             database_path,
             limits,
-            cancellation,
+            shutdown,
             tool_router: Self::tool_router(),
         }
     }
 
-    async fn cypher(&self, input: CypherInput, read_only: bool) -> CallToolResult {
+    async fn cypher(
+        &self,
+        input: CypherInput,
+        read_only: bool,
+        request_cancellation: CancellationToken,
+    ) -> CallToolResult {
         if input.query.is_empty() {
             return tool_error("Query parameter is required and cannot be empty");
         }
@@ -56,19 +61,38 @@ impl McpHandler {
             Ok(params) => params,
             Err(error) => return tool_error(error),
         };
-        match execute_cypher(
+        let (cancellation, cancellation_bridge) = self.bridge_cancellation(request_cancellation);
+        let result = execute_cypher(
             self.database_path.clone(),
             input.query,
             params,
             read_only,
             self.limits.clone(),
-            self.cancellation.clone(),
+            cancellation,
         )
-        .await
-        {
+        .await;
+        cancellation_bridge.abort();
+        match result {
             Ok(result) => tool_success(result),
             Err(error) => tool_error(error),
         }
+    }
+
+    fn bridge_cancellation(
+        &self,
+        request_cancellation: CancellationToken,
+    ) -> (CoreCancellationToken, tokio::task::JoinHandle<()>) {
+        let core_cancellation = CoreCancellationToken::new();
+        let cancel_core = core_cancellation.clone();
+        let shutdown = self.shutdown.clone();
+        let bridge = tokio::spawn(async move {
+            tokio::select! {
+                _ = request_cancellation.cancelled() => {}
+                _ = shutdown.cancelled() => {}
+            }
+            cancel_core.cancel();
+        });
+        (core_cancellation, bridge)
     }
 }
 
@@ -87,14 +111,16 @@ impl McpHandler {
             open_world_hint = true
         )
     )]
-    async fn get_schema(&self) -> CallToolResult {
-        match get_schema(
+    async fn get_schema(&self, request_cancellation: CancellationToken) -> CallToolResult {
+        let (cancellation, cancellation_bridge) = self.bridge_cancellation(request_cancellation);
+        let result = get_schema(
             self.database_path.clone(),
             self.limits.clone(),
-            self.cancellation.clone(),
+            cancellation,
         )
-        .await
-        {
+        .await;
+        cancellation_bridge.abort();
+        match result {
             Ok(result) => tool_success(result),
             Err(error) => tool_error(error),
         }
@@ -112,8 +138,12 @@ impl McpHandler {
             open_world_hint = true
         )
     )]
-    async fn read_cypher(&self, Parameters(input): Parameters<CypherInput>) -> CallToolResult {
-        self.cypher(input, true).await
+    async fn read_cypher(
+        &self,
+        Parameters(input): Parameters<CypherInput>,
+        request_cancellation: CancellationToken,
+    ) -> CallToolResult {
+        self.cypher(input, true, request_cancellation).await
     }
 
     /// write-cypher executes any arbitrary Cypher query, with write access,
@@ -128,8 +158,12 @@ impl McpHandler {
             open_world_hint = true
         )
     )]
-    async fn write_cypher(&self, Parameters(input): Parameters<CypherInput>) -> CallToolResult {
-        self.cypher(input, false).await
+    async fn write_cypher(
+        &self,
+        Parameters(input): Parameters<CypherInput>,
+        request_cancellation: CancellationToken,
+    ) -> CallToolResult {
+        self.cypher(input, false, request_cancellation).await
     }
 }
 
@@ -211,5 +245,26 @@ mod tests {
         assert!(convert_params(items, 4, 3)
             .unwrap_err()
             .contains("item limit"));
+    }
+
+    #[tokio::test]
+    async fn request_and_shutdown_cancellation_reach_core_queries() {
+        for cancel_shutdown in [false, true] {
+            let shutdown = CancellationToken::new();
+            let handler = McpHandler::new(
+                PathBuf::from("unused"),
+                McpLimits::default(),
+                shutdown.clone(),
+            );
+            let request = CancellationToken::new();
+            let (core, bridge) = handler.bridge_cancellation(request.clone());
+            if cancel_shutdown {
+                shutdown.cancel();
+            } else {
+                request.cancel();
+            }
+            bridge.await.unwrap();
+            assert!(core.is_cancelled());
+        }
     }
 }

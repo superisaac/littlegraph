@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
-use littlegraph_core::{CancellationToken as CoreCancellationToken, Graph};
+use littlegraph_core::Graph;
 use rmcp::transport::{
     streamable_http_server::session::never::NeverSessionManager, StreamableHttpServerConfig,
     StreamableHttpService,
@@ -101,13 +101,12 @@ impl McpServer {
     /// Serve MCP requests until cancellation.
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
         let local_addr = self.listener.local_addr()?;
-        let core_cancellation = CoreCancellationToken::new();
+        let protocol_shutdown = CancellationToken::new();
         let handler = McpHandler::new(
             self.config.database_path.clone(),
             self.config.limits.clone(),
-            core_cancellation.clone(),
+            protocol_shutdown.clone(),
         );
-        let protocol_shutdown = CancellationToken::new();
         let allowed_hosts = allowed_hosts(local_addr, &self.config.allowed_hosts);
         let service = StreamableHttpService::new(
             move || Ok(handler.clone()),
@@ -137,7 +136,6 @@ impl McpServer {
         let grace = self.config.limits.shutdown_grace_period;
         let shutdown_task = tokio::spawn(async move {
             shutdown_signal.cancelled().await;
-            core_cancellation.cancel();
             protocol_shutdown.cancel();
             shutdown_handle.graceful_shutdown(Some(grace));
         });
