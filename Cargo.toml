@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/bolt",
-    "crates/littlegraph-core",
+    "crates/core",
     "crates/littlegraph",
     "crates/mcp",
     "crates/query-api",

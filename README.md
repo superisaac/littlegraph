@@ -285,7 +285,7 @@ See the current syntax notes and known gaps:
 ## Repository Layout
 
 ```text
-crates/littlegraph-core/  Query, transaction, and Neo4j storage implementation
+crates/core/              Query, transaction, and Neo4j storage implementation
 crates/bolt/              Bolt 5.4 protocol and server implementation
 crates/littlegraph/       REPL, script loader, and server CLI
 examples/                 Runnable examples
@@ -301,7 +301,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-Neo4j interoperability tests live in `crates/littlegraph-core/tests/`. Some
+Neo4j interoperability tests live in `crates/core/tests/`. Some
 tests require external Neo4j fixtures or tools; see
 [tools/neo4j-fixture-generator/README.md](tools/neo4j-fixture-generator/README.md)
 for setup details.

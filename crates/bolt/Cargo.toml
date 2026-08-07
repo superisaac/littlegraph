@@ -7,7 +7,7 @@ edition = "2021"
 fuzzing = []
 
 [dependencies]
-littlegraph-core = { path = "../littlegraph-core" }
+littlegraph-core = { path = "../core" }
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"
