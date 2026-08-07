@@ -351,8 +351,10 @@ fn run_server(
             .join_next()
             .await
             .ok_or_else(|| io::Error::other("serve has no configured listener"))?;
+        let shutdown_requested = shutdown.is_cancelled();
         shutdown.cancel();
         let mut result = match first {
+            Ok(Ok(())) if !shutdown_requested => Err("server stopped unexpectedly".into()),
             Ok(result) => result,
             Err(error) => Err(format!("server task failed: {error}")),
         };

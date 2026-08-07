@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -192,36 +192,61 @@ async fn protect_mcp(State(state): State<AppState>, request: Request, next: Next
             .insert(header::ALLOW, HeaderValue::from_static("POST, OPTIONS"));
         return response;
     }
-    if let Some(expected) = &state.bearer_token {
-        let values = request.headers().get_all(header::AUTHORIZATION);
-        let mut values = values.iter();
-        let Some(value) = values.next() else {
-            return unauthorized();
+    if let Err(error) = authenticate_bearer(&state.bearer_token, request.headers()) {
+        return match error {
+            BearerAuthError::Malformed => {
+                (StatusCode::BAD_REQUEST, "Malformed Authorization header").into_response()
+            }
+            BearerAuthError::Unauthorized => unauthorized(),
         };
-        if values.next().is_some() {
-            return (StatusCode::BAD_REQUEST, "Malformed Authorization header").into_response();
-        }
-        let Ok(value) = value.to_str() else {
-            return (StatusCode::BAD_REQUEST, "Malformed Authorization header").into_response();
-        };
-        let Some(token) = value.strip_prefix("Bearer ") else {
-            return (StatusCode::BAD_REQUEST, "Bearer authentication is required").into_response();
-        };
-        if token.is_empty()
-            || token.len() != expected.expose().len()
-            || token
-                .as_bytes()
-                .ct_eq(expected.expose().as_bytes())
-                .unwrap_u8()
-                != 1
-        {
-            return unauthorized();
-        }
     }
     let Ok(_permit) = state.requests.clone().try_acquire_owned() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "MCP server is busy").into_response();
     };
     next.run(request).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BearerAuthError {
+    Malformed,
+    Unauthorized,
+}
+
+fn authenticate_bearer(
+    expected: &Option<McpBearerToken>,
+    headers: &HeaderMap,
+) -> std::result::Result<(), BearerAuthError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Err(BearerAuthError::Unauthorized);
+    };
+    if values.next().is_some() {
+        return Err(BearerAuthError::Malformed);
+    }
+    let value = value.to_str().map_err(|_| BearerAuthError::Malformed)?;
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return Err(BearerAuthError::Malformed);
+    };
+    if !scheme.eq_ignore_ascii_case("Bearer")
+        || token.is_empty()
+        || token.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return Err(BearerAuthError::Malformed);
+    }
+    if token.len() == expected.expose().len()
+        && token
+            .as_bytes()
+            .ct_eq(expected.expose().as_bytes())
+            .unwrap_u8()
+            == 1
+    {
+        Ok(())
+    } else {
+        Err(BearerAuthError::Unauthorized)
+    }
 }
 
 fn unauthorized() -> Response {
@@ -331,5 +356,36 @@ mod tests {
         assert!(hosts.contains(&"graph.example:3000".to_owned()));
         assert!(hosts.contains(&"localhost:3000".to_owned()));
         assert!(hosts.contains(&"127.0.0.1:3000".to_owned()));
+    }
+
+    #[test]
+    fn bearer_auth_distinguishes_malformed_and_incorrect_credentials() {
+        let expected = Some(McpBearerToken::new("secret-token").unwrap());
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            authenticate_bearer(&expected, &headers),
+            Err(BearerAuthError::Unauthorized)
+        );
+
+        headers.insert(
+            header::AUTHORIZATION,
+            "bearer secret-token".parse().unwrap(),
+        );
+        assert_eq!(authenticate_bearer(&expected, &headers), Ok(()));
+
+        headers.insert(header::AUTHORIZATION, "Bearer wrong-token".parse().unwrap());
+        assert_eq!(
+            authenticate_bearer(&expected, &headers),
+            Err(BearerAuthError::Unauthorized)
+        );
+
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer secret-token extra".parse().unwrap(),
+        );
+        assert_eq!(
+            authenticate_bearer(&expected, &headers),
+            Err(BearerAuthError::Malformed)
+        );
     }
 }
