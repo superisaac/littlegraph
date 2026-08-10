@@ -10,9 +10,9 @@ existing command:
 littlegraph serve <neo4j-database-dir> \
   [--bolt <host:port>] \
   [--query <host:port>] \
-  [--query-bearer-token <bearer-token>] \
+  [--query-auth-file <path>] \
   [--mcp <host:port>] \
-  [--mcp-bearer-token <bearer-token>] \
+  [--mcp-auth-file <path>] \
   [--tls-cert <certfile>] \
   [--tls-ca <cafile>]
 ```
@@ -23,9 +23,9 @@ enabled listener operates on the same Neo4j record-store directory and shares
 one coordinated process lifecycle.
 
 When `--mcp` is set, expose a stateless Streamable HTTP MCP endpoint at
-`/mcp`. `--mcp-bearer-token` applies only to MCP requests and requires
-`--mcp`. The existing `--tls-cert` and optional `--tls-ca` settings apply to
-all enabled listeners, including MCP.
+`/mcp`. `--mcp-auth-file` applies only to MCP requests and requires `--mcp`.
+The existing `--tls-cert` and optional `--tls-ca` settings apply to all
+enabled listeners, including MCP.
 
 All implementation and documentation must be independently written in Rust
 and English. The GPL-licensed source under `vendors/mcp` is a behavioral
@@ -256,27 +256,29 @@ handler convention.
 Never expose bearer credentials, local filesystem paths, journal details, or
 panic text. Log internal context server-side and return stable public text.
 
-## 6. Bearer Authentication
+## 6. Authentication
 
-`--mcp-bearer-token` configures one static credential for the MCP listener:
+`--mcp-auth-file` loads `<rw|ro>:<user>:<password>` credentials for the MCP
+listener:
 
-- with no configured token, `/mcp` accepts requests without authorization;
-- with a configured token, require exactly one
-  `Authorization: Bearer <token>` header;
-- reject an empty token or a CLI token containing ASCII whitespace during
-  configuration validation;
+- with no configured file, `/mcp` accepts requests without authorization;
+- with a configured file, accept HTTP Basic username/password credentials and
+  HTTP Bearer tokens; Bearer matches the password for username `""`;
+- require non-empty passwords and unique usernames while allowing an empty
+  username and additional colons in passwords;
 - compare presented and configured credentials in constant time;
+- enforce read-only database execution for `ro` credentials, including calls
+  through `write-cypher`;
 - authenticate before body parsing, MCP dispatch, or concurrency admission;
-- return `401 Unauthorized` and `WWW-Authenticate: Bearer` for missing or
-  incorrect credentials;
-- return `400 Bad Request` for malformed or non-Bearer authorization syntax;
+- return `401 Unauthorized` and advertise Basic and Bearer authentication for
+  missing or incorrect credentials;
+- return `400 Bad Request` for malformed or unsupported authorization syntax;
 - keep `/healthz` and preflight `OPTIONS` unauthenticated;
-- never forward this token into database execution.
+- never forward credentials into database execution.
 
-Wrap the credential in an `McpBearerToken` whose `Debug` representation is
-always redacted. Follow the already-tested Query API secret-handling pattern,
-but keep the type local to `littlegraph-mcp` so the two credentials cannot be
-mixed accidentally.
+Wrap credentials in an `McpAuth` whose `Debug` representation is always
+redacted. Keep the type local to `littlegraph-mcp` so protocol configurations
+cannot be mixed accidentally.
 
 ## 7. Crate Design
 
@@ -288,14 +290,14 @@ layout:
 crates/mcp/
   Cargo.toml
   src/
-    lib.rs       public configuration, limits, bearer token, TLS, and exports
+    lib.rs       public configuration, limits, authentication, TLS, and exports
     server.rs    listener, Axum routes, rmcp service, admission, shutdown
     handler.rs   MCP server identity, tool registration, and dispatch
     tools.rs     tool argument models and Cypher/schema handlers
     database.rs  spawn_blocking core adapter and error mapping
     value.rs     Neo4j MCP-compatible result JSON encoding
     schema.rs    normalized schema construction
-    auth.rs      bearer parsing and constant-time comparison
+    auth.rs      Basic/Bearer parsing and constant-time comparison
     error.rs     public configuration/server errors
 ```
 
@@ -310,7 +312,7 @@ Representative public API:
 pub struct McpServerConfig {
     pub listen_addr: SocketAddr,
     pub database_path: PathBuf,
-    pub bearer_token: Option<McpBearerToken>,
+    pub auth: Option<McpAuth>,
     pub tls: Option<McpTlsConfig>,
     pub limits: McpLimits,
 }
@@ -358,14 +360,14 @@ Extend `CliCommand::Serve` with:
 
 ```rust,ignore
 mcp_addr: Option<SocketAddr>,
-mcp_bearer_token: Option<McpBearerToken>,
+mcp_auth_file: Option<Box<PathBuf>>,
 ```
 
 Use `resolve_address` for `--mcp`. Configure Clap so each listener option is
 `required_unless_present_any` of the other two. Update help text and the
 runtime fallback error to say that at least one of `--bolt`, `--query`, or
-`--mcp` is required. `--mcp-bearer-token` requires `--mcp` and must be parsed
-into the redacted secret type before diagnostics can format it.
+`--mcp` is required. `--mcp-auth-file` requires `--mcp`; load and validate the
+file before binding listeners.
 
 Refactor `run_server` away from a two-server tuple match:
 
@@ -435,7 +437,7 @@ Add `crates/littlegraph/tests/mcp_cli.rs` covering:
   shutdown, and database lock release;
 - all valid listener combinations and TLS readiness suffixes;
 - rejection of no listener, invalid/duplicate MCP addresses,
-  `--mcp-bearer-token` without `--mcp`, empty/whitespace tokens, `--tls-ca`
+  `--mcp-auth-file` without `--mcp`, invalid auth files, `--tls-ca`
   without `--tls-cert`, bind conflicts, and malformed TLS material;
 - no secret leakage in `Debug`, CLI diagnostics, logs, or child output;
 - one listener failing after startup cancels the other listeners and produces
@@ -486,4 +488,3 @@ The implementation is complete when:
   cancels the others, and signal shutdown releases all resources;
 - compatibility, security, resource-limit, TLS, mixed-protocol, and process
   tests pass without modifying `vendors/mcp`.
-

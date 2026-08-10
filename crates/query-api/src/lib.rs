@@ -13,10 +13,16 @@ mod server;
 mod transaction;
 mod value;
 
+use std::collections::HashSet;
 use std::fmt;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
 
 pub use error::{QueryApiError, Result};
 pub use server::QueryApiServer;
@@ -94,42 +100,147 @@ pub struct QueryApiTlsConfig {
     pub ca_file: Option<PathBuf>,
 }
 
-/// A bearer credential whose debug representation never exposes the secret.
+/// Fixed Query API credentials loaded from an authentication file.
 #[derive(Clone, PartialEq, Eq)]
-pub struct QueryBearerToken(String);
+pub struct QueryApiAuth(Arc<QueryApiAuthData>);
 
-impl QueryBearerToken {
-    pub fn new(token: impl Into<String>) -> Result<Self> {
-        let token = Self(token.into());
-        token.validate()?;
-        Ok(token)
-    }
+#[derive(PartialEq, Eq)]
+struct QueryApiAuthData {
+    credentials: Vec<QueryApiCredential>,
+}
 
-    /// Construct a redacted token before server configuration validation.
-    ///
-    /// This is intended for command-line parsers which must not echo an
-    /// invalid secret in their own diagnostics.
-    pub fn from_cli_argument(token: impl Into<String>) -> Self {
-        Self(token.into())
-    }
+#[derive(PartialEq, Eq)]
+struct QueryApiCredential {
+    read_only: bool,
+    username_digest: [u8; 32],
+    password_digest: [u8; 32],
+}
 
-    pub(crate) fn expose(&self) -> &str {
-        &self.0
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthContext {
+    pub(crate) principal: [u8; 32],
+    pub(crate) read_only: bool,
+}
 
-    fn validate(&self) -> Result<()> {
-        if self.0.is_empty() || self.0.bytes().any(|byte| byte.is_ascii_whitespace()) {
-            return Err(QueryApiError::InvalidConfiguration(
-                "Query API bearer token must be non-empty and contain no whitespace".into(),
-            ));
+impl AuthContext {
+    pub(crate) fn anonymous() -> Self {
+        Self {
+            principal: Sha256::digest([]).into(),
+            read_only: false,
         }
-        Ok(())
     }
 }
 
-impl fmt::Debug for QueryBearerToken {
+impl QueryApiAuth {
+    /// Load newline-delimited `<rw|ro>:<user>:<password>` credentials from a UTF-8 file.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let contents = fs::read_to_string(path).map_err(|error| {
+            QueryApiError::InvalidConfiguration(format!(
+                "failed to read Query API auth file {}: {error}",
+                path.display()
+            ))
+        })?;
+        Self::from_lines(
+            contents
+                .lines()
+                .enumerate()
+                .map(|(index, line)| (index + 1, line)),
+        )
+    }
+
+    fn from_lines<'a>(lines: impl IntoIterator<Item = (usize, &'a str)>) -> Result<Self> {
+        let mut credentials = Vec::new();
+        let mut usernames = HashSet::new();
+        for (line_number, line) in lines {
+            let mut fields = line.splitn(3, ':');
+            let access = fields.next().expect("split returns at least one field");
+            let Some(username) = fields.next() else {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "must use the format <rw|ro>:<user>:<password>",
+                ));
+            };
+            let Some(password) = fields.next() else {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "must use the format <rw|ro>:<user>:<password>",
+                ));
+            };
+            let read_only = match access {
+                "rw" => false,
+                "ro" => true,
+                _ => {
+                    return Err(invalid_auth_file_line(
+                        line_number,
+                        "access must be `rw` or `ro`",
+                    ));
+                }
+            };
+            if password.is_empty() {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "password must not be empty",
+                ));
+            }
+            let username_digest: [u8; 32] = Sha256::digest(username.as_bytes()).into();
+            if !usernames.insert(username_digest) {
+                return Err(invalid_auth_file_line(
+                    line_number,
+                    "username is duplicated",
+                ));
+            }
+            credentials.push(QueryApiCredential {
+                read_only,
+                username_digest,
+                password_digest: Sha256::digest(password.as_bytes()).into(),
+            });
+        }
+        if credentials.is_empty() {
+            return Err(QueryApiError::InvalidConfiguration(
+                "Query API auth file must contain at least one credential".into(),
+            ));
+        }
+        Ok(Self(Arc::new(QueryApiAuthData { credentials })))
+    }
+
+    pub(crate) fn authenticate(&self, username: &str, password: &str) -> Option<AuthContext> {
+        let username_digest: [u8; 32] = Sha256::digest(username.as_bytes()).into();
+        let password_digest: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        let mut read_only_match = Choice::from(0);
+        let mut read_write_match = Choice::from(0);
+        for credential in &self.0.credentials {
+            let matched = credential.username_digest.ct_eq(&username_digest)
+                & credential.password_digest.ct_eq(&password_digest);
+            if credential.read_only {
+                read_only_match |= matched;
+            } else {
+                read_write_match |= matched;
+            }
+        }
+        if bool::from(read_only_match) {
+            Some(AuthContext {
+                principal: username_digest,
+                read_only: true,
+            })
+        } else if bool::from(read_write_match) {
+            Some(AuthContext {
+                principal: username_digest,
+                read_only: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn invalid_auth_file_line(line_number: usize, reason: &str) -> QueryApiError {
+    QueryApiError::InvalidConfiguration(format!("Query API auth file line {line_number} {reason}"))
+}
+
+impl fmt::Debug for QueryApiAuth {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("QueryBearerToken([REDACTED])")
+        formatter.write_str("QueryApiAuth([REDACTED])")
     }
 }
 
@@ -138,7 +249,7 @@ impl fmt::Debug for QueryBearerToken {
 pub struct QueryApiServerConfig {
     pub listen_addr: SocketAddr,
     pub database_path: PathBuf,
-    pub bearer_token: Option<QueryBearerToken>,
+    pub auth: Option<QueryApiAuth>,
     pub tls: Option<QueryApiTlsConfig>,
     pub limits: QueryApiLimits,
 }
@@ -166,9 +277,6 @@ impl QueryApiServerConfig {
                 ));
             }
         }
-        if let Some(token) = &self.bearer_token {
-            token.validate()?;
-        }
         self.limits.validate()
     }
 }
@@ -176,6 +284,45 @@ impl QueryApiServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_api_auth_file_loads_access_modes_and_empty_username() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.txt");
+        fs::write(&path, "rw:writer:secret:with:colons\nro::reader-token\n").unwrap();
+        let auth = QueryApiAuth::from_file(&path).unwrap();
+
+        assert_eq!(
+            auth.authenticate("writer", "secret:with:colons")
+                .map(|context| context.read_only),
+            Some(false)
+        );
+        assert_eq!(
+            auth.authenticate("", "reader-token")
+                .map(|context| context.read_only),
+            Some(true)
+        );
+        assert_eq!(auth.authenticate("writer", "wrong"), None);
+        assert_eq!(format!("{auth:?}"), "QueryApiAuth([REDACTED])");
+
+        for (contents, expected) in [
+            ("", "at least one credential"),
+            ("missing-separator\n", "line 1 must use the format"),
+            ("writer:password\n", "line 1 must use the format"),
+            ("write:writer:password\n", "line 1 access must be"),
+            ("rw:writer:\n", "line 1 password must not be empty"),
+            (
+                "rw:writer:one\nro:writer:two\n",
+                "line 2 username is duplicated",
+            ),
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert!(matches!(
+                QueryApiAuth::from_file(&path),
+                Err(QueryApiError::InvalidConfiguration(message)) if message.contains(expected)
+            ));
+        }
+    }
 
     #[test]
     fn rejects_zero_tls_handshake_timeout() {

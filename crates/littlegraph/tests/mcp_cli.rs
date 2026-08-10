@@ -18,6 +18,12 @@ impl Drop for ChildGuard {
 }
 
 fn spawn_server(database: &Path) -> ChildGuard {
+    let auth_file = database.parent().unwrap().join("mcp-auth.txt");
+    std::fs::write(
+        &auth_file,
+        "rw::process-test-token\nrw:writer:write-secret\nro:reader:read-secret\n",
+    )
+    .unwrap();
     ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_littlegraph"))
             .args([
@@ -25,8 +31,8 @@ fn spawn_server(database: &Path) -> ChildGuard {
                 database.to_str().unwrap(),
                 "--mcp",
                 "127.0.0.1:0",
-                "--mcp-bearer-token",
-                "process-test-token",
+                "--mcp-auth-file",
+                auth_file.to_str().unwrap(),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -72,6 +78,39 @@ fn request(
         write!(stream, "Authorization: Bearer {token}\r\n").unwrap();
     }
     write!(stream, "\r\n{body}").unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let separator = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    let head = std::str::from_utf8(&response[..separator]).unwrap();
+    let status = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, response[separator + 4..].to_vec())
+}
+
+fn basic_request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    credentials: &str,
+    body: &str,
+) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {credentials}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-03-26\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
     let separator = response
@@ -145,6 +184,15 @@ fn serves_authenticated_mcp_and_releases_the_database() {
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["result"]["serverInfo"]["name"], "neo4j-mcp");
 
+    let (status, _) = basic_request(
+        address,
+        "POST",
+        "/mcp",
+        "d3JpdGVyOndyaXRlLXNlY3JldA==",
+        initialize,
+    );
+    assert_eq!(status, 200);
+
     let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
     let (status, body) = request(address, "POST", "/mcp", Some("process-test-token"), list);
     assert_eq!(status, 200);
@@ -200,6 +248,20 @@ fn serves_authenticated_mcp_and_releases_the_database() {
         .unwrap()
         .contains("read-cypher can only run read-only Cypher statements"));
 
+    let (_, body) = basic_request(
+        address,
+        "POST",
+        "/mcp",
+        "cmVhZGVyOnJlYWQtc2VjcmV0",
+        write_call,
+    );
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["result"]["isError"], true);
+    assert!(body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("read-only"));
+
     let schema_call = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get-schema","arguments":{}}}"#;
     let (_, body) = request(
         address,
@@ -225,7 +287,7 @@ fn serves_authenticated_mcp_and_releases_the_database() {
 }
 
 #[test]
-fn rejects_mcp_token_without_listener_and_redacts_invalid_token() {
+fn rejects_mcp_auth_file_without_listener_and_old_bearer_option() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("neo4j");
     let without_listener = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
@@ -234,27 +296,43 @@ fn rejects_mcp_token_without_listener_and_redacts_invalid_token() {
             database.to_str().unwrap(),
             "--bolt",
             "127.0.0.1:0",
-            "--mcp-bearer-token",
-            "secret-token",
+            "--mcp-auth-file",
+            "auth.txt",
         ])
         .output()
         .unwrap();
     assert!(!without_listener.status.success());
 
-    let secret = "invalid secret value";
-    let invalid = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
+    let old_option = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
         .args([
             "serve",
             database.to_str().unwrap(),
             "--mcp",
             "127.0.0.1:0",
             "--mcp-bearer-token",
-            secret,
+            "secret-token",
+        ])
+        .output()
+        .unwrap();
+    assert!(!old_option.status.success());
+    assert!(String::from_utf8_lossy(&old_option.stderr).contains("unexpected argument"));
+
+    let invalid_auth = directory.path().join("invalid-mcp-auth.txt");
+    let secret = "secret-that-must-not-be-logged";
+    std::fs::write(&invalid_auth, format!("invalid:alice:{secret}\n")).unwrap();
+    let invalid = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
+        .args([
+            "serve",
+            database.to_str().unwrap(),
+            "--mcp",
+            "127.0.0.1:0",
+            "--mcp-auth-file",
+            invalid_auth.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(!invalid.status.success());
     let diagnostics = String::from_utf8_lossy(&invalid.stderr);
-    assert!(diagnostics.contains("bearer token must be non-empty"));
+    assert!(diagnostics.contains("access must be `rw` or `ro`"));
     assert!(!diagnostics.contains(secret));
 }

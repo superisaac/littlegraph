@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
 littlegraph-core = { path = "../core" }
 log = "0.4"
 rmcp = { version = "3.1.1", features = ["transport-streamable-http-server"] }

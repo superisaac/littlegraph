@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 axum = "0.7"
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 littlegraph-core = { path = "../core" }
 log = "0.4"

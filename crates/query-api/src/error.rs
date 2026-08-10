@@ -107,7 +107,9 @@ impl HttpError {
         if self.authenticate {
             response.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static("Bearer"),
+                axum::http::HeaderValue::from_static(
+                    "Basic realm=\"Neo4j\", Bearer realm=\"Neo4j\"",
+                ),
             );
         }
         response

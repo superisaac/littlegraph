@@ -10,9 +10,9 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::{extract::Request, Router};
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use littlegraph_core::{CancellationToken as CoreCancellationToken, Graph};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::database::auto_commit;
@@ -20,7 +20,7 @@ use crate::error::{HttpError, QueryApiError, Result};
 use crate::request::QueryRequest;
 use crate::response::{QueryResponse, ResponseFormat};
 use crate::transaction::TransactionManager;
-use crate::{CancellationToken, QueryApiServerConfig, QueryBearerToken};
+use crate::{AuthContext, CancellationToken, QueryApiAuth, QueryApiServerConfig};
 
 const ROOT: &str = "/db/self/query/v2";
 
@@ -200,10 +200,11 @@ async fn handle_execute(
     body: &[u8],
 ) -> std::result::Result<Response, HttpError> {
     let _permit = admit(&state).await?;
-    let (request, format) = parse_request(&state, headers, body)?;
+    let (request, format, auth) = parse_request(&state, headers, body)?;
     let statement = request.statement_required()?.to_owned();
     let params = request.params()?;
-    let options = request.options(&state.config.limits);
+    let mut options = request.options(&state.config.limits);
+    options.read_only |= auth.read_only;
     let result = auto_commit(
         state.config.database_path.clone(),
         statement,
@@ -213,7 +214,8 @@ async fn handle_execute(
         state.config.limits.max_result_rows,
         state.config.limits.max_result_bytes,
     )
-    .await?;
+    .await
+    .map_err(|error| map_authorization_error(error, auth))?;
     format.render(
         QueryResponse {
             result: Some(result),
@@ -241,18 +243,22 @@ async fn handle_begin(
     body: &[u8],
 ) -> std::result::Result<Response, HttpError> {
     let _permit = admit(&state).await?;
-    let (request, format) = parse_request(&state, headers, body)?;
+    let (request, format, auth) = parse_request(&state, headers, body)?;
+    let mut options = request.options(&state.config.limits);
+    options.read_only |= auth.read_only;
     let info = state
         .transactions
-        .begin(request.options(&state.config.limits))
-        .await?;
+        .begin(options, auth.principal)
+        .await
+        .map_err(|error| map_authorization_error(error, auth))?;
     let (result, transaction) = match request.statement.as_deref() {
         Some(statement) if !statement.is_empty() => {
             let params = request.params()?;
             let (result, info) = state
                 .transactions
-                .run(&info.id, statement.to_owned(), params)
-                .await?;
+                .run(&info.id, auth.principal, statement.to_owned(), params)
+                .await
+                .map_err(|error| map_authorization_error(error, auth))?;
             (Some(result), Some(info))
         }
         _ => (None, Some(info)),
@@ -268,7 +274,7 @@ async fn handle_begin(
     );
     if response.is_err() {
         if let Some(id) = rollback_id {
-            let _ = state.transactions.rollback(&id).await;
+            let _ = state.transactions.rollback(&id, auth.principal).await;
         }
     }
     response
@@ -293,14 +299,26 @@ async fn handle_continue(
     body: &[u8],
 ) -> std::result::Result<Response, HttpError> {
     let _permit = admit(&state).await?;
-    let (request, format) = parse_request(&state, headers, body)?;
+    let (request, format, auth) = parse_request(&state, headers, body)?;
     let params = request.params()?;
     let (result, transaction) = match request.statement {
         Some(statement) => {
-            let (result, info) = state.transactions.run(&tx_id, statement, params).await?;
+            let (result, info) = state
+                .transactions
+                .run(&tx_id, auth.principal, statement, params)
+                .await
+                .map_err(|error| map_authorization_error(error, auth))?;
             (Some(result), Some(info))
         }
-        None => (None, Some(state.transactions.keep_alive(&tx_id).await?)),
+        None => (
+            None,
+            Some(
+                state
+                    .transactions
+                    .keep_alive(&tx_id, auth.principal)
+                    .await?,
+            ),
+        ),
     };
     let rollback_id = transaction.as_ref().map(|info| info.id.clone());
     let response = format.render(
@@ -313,7 +331,7 @@ async fn handle_continue(
     );
     if response.is_err() {
         if let Some(id) = rollback_id {
-            let _ = state.transactions.rollback(&id).await;
+            let _ = state.transactions.rollback(&id, auth.principal).await;
         }
     }
     response
@@ -338,10 +356,14 @@ async fn handle_commit(
     body: &[u8],
 ) -> std::result::Result<Response, HttpError> {
     let _permit = admit(&state).await?;
-    let (request, format) = parse_request(&state, headers, body)?;
+    let (request, format, auth) = parse_request(&state, headers, body)?;
     let params = request.params()?;
     let query = request.statement.map(|statement| (statement, params));
-    let result = state.transactions.commit(&tx_id, query).await?;
+    let result = state
+        .transactions
+        .commit(&tx_id, auth.principal, query)
+        .await
+        .map_err(|error| map_authorization_error(error, auth))?;
     format.render(
         QueryResponse {
             result,
@@ -360,9 +382,9 @@ async fn rollback_transaction(
     let error_format = ResponseFormat::for_error(&headers);
     async {
         let _permit = admit(&state).await?;
-        authenticate(&state.config.bearer_token, &headers)?;
+        let auth = authenticate(&state.config.auth, &headers)?;
         let format = ResponseFormat::negotiate(&headers)?;
-        state.transactions.rollback(&tx_id).await?;
+        state.transactions.rollback(&tx_id, auth.principal).await?;
         format.render(
             QueryResponse {
                 result: None,
@@ -380,8 +402,8 @@ fn parse_request(
     state: &AppState,
     headers: &HeaderMap,
     body: &[u8],
-) -> std::result::Result<(QueryRequest, ResponseFormat), HttpError> {
-    authenticate(&state.config.bearer_token, headers)?;
+) -> std::result::Result<(QueryRequest, ResponseFormat, AuthContext), HttpError> {
+    let auth = authenticate(&state.config.auth, headers)?;
     let typed_parameters = ResponseFormat::validate_content_type(headers)?;
     let format = ResponseFormat::negotiate(headers)?;
     let mut request = if body.is_empty() {
@@ -398,7 +420,7 @@ fn parse_request(
     request.typed_parameters = typed_parameters;
     request.validate_extensions()?;
     let _ = request.params()?;
-    Ok((request, format))
+    Ok((request, format, auth))
 }
 
 async fn authenticate_request(
@@ -407,8 +429,8 @@ async fn authenticate_request(
     next: Next,
 ) -> Response {
     let error_format = ResponseFormat::for_error(request.headers());
-    match authenticate(&state.config.bearer_token, request.headers()) {
-        Ok(()) => {
+    match authenticate(&state.config.auth, request.headers()) {
+        Ok(_) => {
             let response = next.run(request).await;
             if response.status() == StatusCode::PAYLOAD_TOO_LARGE
                 && response
@@ -450,11 +472,11 @@ async fn route_not_found(headers: HeaderMap) -> Response {
 }
 
 fn authenticate(
-    expected: &Option<QueryBearerToken>,
+    expected: &Option<QueryApiAuth>,
     headers: &HeaderMap,
-) -> std::result::Result<(), HttpError> {
+) -> std::result::Result<AuthContext, HttpError> {
     let Some(expected) = expected else {
-        return Ok(());
+        return Ok(AuthContext::anonymous());
     };
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let Some(value) = values.next() else {
@@ -476,27 +498,64 @@ fn authenticate(
             "Invalid authentication header.",
         )
     })?;
-    let Some((scheme, token)) = value.trim().split_once(' ') else {
+    let Some((scheme, credential)) = value.trim().split_once(' ') else {
         return Err(HttpError::new(
             StatusCode::BAD_REQUEST,
             "Neo.ClientError.Request.InvalidFormat",
             "Invalid authentication header.",
         ));
     };
-    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() || token.contains(' ') {
+    if credential.is_empty() || credential.contains(' ') {
         return Err(HttpError::new(
             StatusCode::BAD_REQUEST,
             "Neo.ClientError.Request.InvalidFormat",
             "Invalid authentication header.",
         ));
     }
-    let supplied_digest = Sha256::digest(token.as_bytes());
-    let expected_digest = Sha256::digest(expected.expose().as_bytes());
-    let matches = bool::from(supplied_digest.ct_eq(&expected_digest));
-    if matches {
-        Ok(())
+    let authenticated = if scheme.eq_ignore_ascii_case("Bearer") {
+        expected.authenticate("", credential)
+    } else if scheme.eq_ignore_ascii_case("Basic") {
+        let decoded = BASE64_STANDARD.decode(credential).map_err(|_| {
+            HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "Neo.ClientError.Request.InvalidFormat",
+                "Invalid authentication header.",
+            )
+        })?;
+        let decoded = std::str::from_utf8(&decoded).map_err(|_| {
+            HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "Neo.ClientError.Request.InvalidFormat",
+                "Invalid authentication header.",
+            )
+        })?;
+        let (username, password) = decoded.split_once(':').ok_or_else(|| {
+            HttpError::new(
+                StatusCode::BAD_REQUEST,
+                "Neo.ClientError.Request.InvalidFormat",
+                "Invalid authentication header.",
+            )
+        })?;
+        expected.authenticate(username, password)
     } else {
-        Err(HttpError::unauthorized("Invalid credential."))
+        return Err(HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "Neo.ClientError.Request.InvalidFormat",
+            "Invalid authentication header.",
+        ));
+    };
+    authenticated.ok_or_else(|| HttpError::unauthorized("Invalid credential."))
+}
+
+fn map_authorization_error(error: HttpError, auth: AuthContext) -> HttpError {
+    if auth.read_only && error.code == "Neo.ClientError.Statement.AccessMode" {
+        HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Neo.ClientError.Security.Forbidden",
+            "Permission denied.",
+        )
+    } else {
+        error
     }
 }
 
@@ -529,7 +588,7 @@ mod tests {
 
     async fn start_server(
         database: &Path,
-        token: Option<QueryBearerToken>,
+        auth: Option<QueryApiAuth>,
     ) -> (
         SocketAddr,
         CancellationToken,
@@ -539,7 +598,7 @@ mod tests {
         let server = QueryApiServer::bind(QueryApiServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             database_path: database.to_owned(),
-            bearer_token: token,
+            auth,
             tls: None,
             limits: QueryApiLimits::default(),
         })
@@ -550,6 +609,12 @@ mod tests {
         let serve_shutdown = shutdown.clone();
         let task = tokio::spawn(server.serve(serve_shutdown));
         (address, shutdown, task)
+    }
+
+    fn auth(contents: &str) -> QueryApiAuth {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        QueryApiAuth::from_file(file.path()).unwrap()
     }
 
     async fn request(
@@ -763,12 +828,15 @@ mod tests {
     async fn enforces_bearer_authentication_before_query_handling() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("neo4j");
-        let token = QueryBearerToken::new("test-secret").unwrap();
-        let (address, shutdown, task) = start_server(&database, Some(token)).await;
+        let auth = auth("rw::test-secret\nro:reader:reader-secret\nrw:writer:writer-secret\n");
+        let (address, shutdown, task) = start_server(&database, Some(auth)).await;
 
         let (status, headers, body) = request(address, "POST", ROOT, "not-json", None).await;
         assert_eq!(status, 401);
-        assert_eq!(headers[header::WWW_AUTHENTICATE], "Bearer");
+        assert_eq!(
+            headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"Neo4j\", Bearer realm=\"Neo4j\""
+        );
         assert_eq!(
             body["errors"][0]["code"],
             "Neo.ClientError.Security.Unauthorized"
@@ -805,6 +873,78 @@ mod tests {
         .await;
         assert_eq!(status, 202);
         assert_eq!(body["data"]["values"], json!([[2]]));
+
+        let reader = format!("Basic {}", BASE64_STANDARD.encode("reader:reader-secret"));
+        let writer = format!("Basic {}", BASE64_STANDARD.encode("writer:writer-secret"));
+        let (status, _, body) = request(
+            address,
+            "POST",
+            ROOT,
+            r#"{"statement":"RETURN 3"}"#,
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, 202);
+        assert_eq!(body["data"]["values"], json!([[3]]));
+
+        let (status, _, body) = request(
+            address,
+            "POST",
+            ROOT,
+            r#"{"statement":"CREATE (:DeniedReader)"}"#,
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["errors"][0]["code"],
+            "Neo.ClientError.Security.Forbidden"
+        );
+
+        let (status, _, body) = request(
+            address,
+            "POST",
+            &format!("{ROOT}/tx"),
+            r#"{"statement":"RETURN 4"}"#,
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, 202, "unexpected response: {body}");
+        let tx_id = body["transaction"]["id"].as_str().unwrap();
+
+        let (status, _, _) = request(
+            address,
+            "POST",
+            &format!("{ROOT}/tx/{tx_id}"),
+            r#"{"statement":"RETURN 5"}"#,
+            Some(&writer),
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        let (status, _, body) = request(
+            address,
+            "POST",
+            &format!("{ROOT}/tx/{tx_id}"),
+            r#"{"statement":"CREATE (:DeniedExplicitReader)"}"#,
+            Some(&reader),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["errors"][0]["code"],
+            "Neo.ClientError.Security.Forbidden"
+        );
+
+        let (status, _, body) = request(
+            address,
+            "POST",
+            ROOT,
+            r#"{"statement":"CREATE (:AllowedWriter)"}"#,
+            Some(&writer),
+        )
+        .await;
+        assert_eq!(status, 202, "unexpected response: {body}");
 
         shutdown.cancel();
         task.await.unwrap().unwrap();
@@ -1020,8 +1160,8 @@ mod tests {
     async fn renders_authentication_errors_as_json_lines() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("neo4j");
-        let token = QueryBearerToken::new("test-secret").unwrap();
-        let (address, shutdown, task) = start_server(&database, Some(token)).await;
+        let auth = auth("rw::test-secret\n");
+        let (address, shutdown, task) = start_server(&database, Some(auth)).await;
 
         for authorization in [None, Some("Bearer wrong")] {
             let (status, headers, body) = request_with_media_types(
@@ -1039,7 +1179,10 @@ mod tests {
                 headers[header::CONTENT_TYPE],
                 "application/vnd.neo4j.query.v1.1+jsonl"
             );
-            assert_eq!(headers[header::WWW_AUTHENTICATE], "Bearer");
+            assert_eq!(
+                headers[header::WWW_AUTHENTICATE],
+                "Basic realm=\"Neo4j\", Bearer realm=\"Neo4j\""
+            );
             assert_eq!(body["$event"], "Error");
             assert_eq!(
                 body["_body"]["errors"][0]["code"],
@@ -1072,7 +1215,7 @@ mod tests {
         let server = QueryApiServer::bind(QueryApiServerConfig {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             database_path: database,
-            bearer_token: None,
+            auth: None,
             tls: Some(QueryApiTlsConfig {
                 certificate_file: pem_path,
                 ca_file: None,

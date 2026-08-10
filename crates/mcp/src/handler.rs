@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use littlegraph_core::{CancellationToken as CoreCancellationToken, Params, Value};
 use rmcp::{
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    handler::server::{router::tool::ToolRouter, tool::Extension, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo},
     tool, tool_handler, tool_router, ServerHandler,
 };
@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::database::{execute_cypher, get_schema};
-use crate::{CancellationToken, McpLimits};
+use crate::{AuthContext, CancellationToken, McpLimits};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CypherInput {
@@ -165,9 +165,14 @@ impl McpHandler {
     async fn write_cypher(
         &self,
         Parameters(input): Parameters<CypherInput>,
+        Extension(parts): Extension<axum::http::request::Parts>,
         request_cancellation: CancellationToken,
     ) -> CallToolResult {
-        self.cypher(input, false, request_cancellation).await
+        let read_only = parts
+            .extensions
+            .get::<AuthContext>()
+            .is_some_and(|auth| auth.read_only);
+        self.cypher(input, read_only, request_cancellation).await
     }
 }
 

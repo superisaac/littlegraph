@@ -9,7 +9,7 @@ Query API v2 for littlegraph. Expose it through the existing server command:
 littlegraph serve <neo4j-database-dir> \
   [--bolt <host:port>] \
   [--query <host:port>] \
-  [--query-bearer-token <bearer-token>] \
+  [--query-auth-file <path>] \
   [--tls-cert <certfile>] \
   [--tls-ca <cafile>]
 ```
@@ -182,26 +182,30 @@ GQL status objects, or Neo4j features that the core engine cannot provide.
 Record these omissions as compatibility limitations in crate documentation
 and tests.
 
-## 4. Bearer Authentication
+## 4. Authentication
 
-`--query-bearer-token` configures Query API authentication only and requires
-`--query`. It does not change Bolt authentication.
+`--query-auth-file` configures Query API authentication only and requires
+`--query`. It does not change Bolt authentication. Each line uses
+`<rw|ro>:<user>:<password>`; usernames may be empty and passwords may contain
+colons.
 
-- With no configured token, Query API authentication is disabled and requests
+- With no configured file, Query API authentication is disabled and requests
   may omit `Authorization`.
-- With a configured token, require exactly one syntactically valid
-  `Authorization: Bearer <token>` credential.
+- With a configured file, accept HTTP Basic credentials or a Bearer credential.
+  Bearer treats its token as the password for the empty username.
+- Enforce the matched entry's read-only or read-write permission for
+  auto-commit and explicit transactions.
 - Compare credentials in constant time. Never log, format through `Debug`, or
-  include the configured token in errors.
+  include configured credentials in errors.
 - A missing or incorrect credential returns `401 Unauthorized`, a
-  `WWW-Authenticate: Bearer` header, and a Neo4j-shaped
+  `WWW-Authenticate: Basic realm="Neo4j", Bearer realm="Neo4j"` header, and a Neo4j-shaped
   `Neo.ClientError.Security.Unauthorized` body.
-- A malformed or non-Bearer authorization header returns `400 Bad Request`
+- A malformed or unsupported authorization header returns `400 Bad Request`
   with `Neo.ClientError.Request.InvalidFormat`.
 - Authenticate before JSON parsing and transaction lookup so unauthorized
   callers cannot probe transaction IDs or consume query parsing resources.
 
-Wrap the token in a redacted secret type inside the query-api crate. CLI tests
+Wrap the credentials in a redacted type inside the query-api crate. CLI tests
 must use synthetic values and diagnostics must never echo them.
 
 ## 5. Crate and Public API
@@ -234,7 +238,7 @@ public API is:
 pub struct QueryApiServerConfig {
     pub listen_addr: SocketAddr,
     pub database_path: PathBuf,
-    pub bearer_token: Option<QueryBearerToken>,
+    pub auth: Option<QueryApiAuth>,
     pub tls: Option<QueryApiTlsConfig>,
     pub limits: QueryApiLimits,
 }
@@ -308,14 +312,14 @@ Extend `CliCommand::Serve` with:
 ```rust,ignore
 bolt_addr: Option<SocketAddr>,
 query_addr: Option<SocketAddr>,
-query_bearer_token: Option<QueryBearerToken>,
+query_auth_file: Option<Box<PathBuf>>,
 ```
 
 Use the existing `resolve_address` parser for `--query`. Clap must reject an
 invalid address, a duplicate option, no listener option, and
-`--query-bearer-token` without `--query`. Help text uses the exact names
+`--query-auth-file` without `--query`. Help text uses the exact names
 `--bolt <HOST:PORT>`, `--query <HOST:PORT>`, and
-`--query-bearer-token <BEARER_TOKEN>`.
+`--query-auth-file <PATH>`.
 
 Refactor `run_server` into coordinated multi-listener startup:
 
@@ -348,7 +352,7 @@ for existing callers and tests.
    response types so representations cannot drift.
 5. Implement the explicit transaction worker, registry, leases, expiry,
    commit/rollback paths, cancellation, and shutdown cleanup.
-6. Add `--query` and `--query-bearer-token`, reuse the TLS CLI settings, and
+6. Add `--query` and `--query-auth-file`, reuse the TLS CLI settings, and
    coordinate atomic bind, readiness, failure propagation, and shutdown with
    Bolt.
 7. Add Neo4j-derived compatibility fixtures, real HTTP/TLS tests, mixed

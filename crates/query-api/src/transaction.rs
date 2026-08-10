@@ -39,6 +39,7 @@ enum Command {
 
 struct Entry {
     commands: mpsc::Sender<Command>,
+    principal: [u8; 32],
     leased: AtomicBool,
     expires: Mutex<Instant>,
     cancellation: CoreCancellationToken,
@@ -73,6 +74,7 @@ impl TransactionManager {
     pub(crate) async fn begin(
         &self,
         mut options: TransactionOptions,
+        principal: [u8; 32],
     ) -> Result<TransactionInfo, HttpError> {
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
             HttpError::new(
@@ -111,6 +113,7 @@ impl TransactionManager {
 
         let entry = Arc::new(Entry {
             commands,
+            principal,
             leased: AtomicBool::new(false),
             expires: Mutex::new(Instant::now() + self.limits.transaction_idle_timeout),
             cancellation,
@@ -133,10 +136,11 @@ impl TransactionManager {
     pub(crate) async fn run(
         &self,
         id: &str,
+        principal: [u8; 32],
         statement: String,
         params: Params,
     ) -> Result<(QueryResult, TransactionInfo), HttpError> {
-        let mut lease = self.lease(id).await?;
+        let mut lease = self.lease(id, principal).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         if lease
             .entry
@@ -171,17 +175,22 @@ impl TransactionManager {
         }
     }
 
-    pub(crate) async fn keep_alive(&self, id: &str) -> Result<TransactionInfo, HttpError> {
-        let _lease = self.lease(id).await?;
+    pub(crate) async fn keep_alive(
+        &self,
+        id: &str,
+        principal: [u8; 32],
+    ) -> Result<TransactionInfo, HttpError> {
+        let _lease = self.lease(id, principal).await?;
         Ok(self.info(id.to_owned()))
     }
 
     pub(crate) async fn commit(
         &self,
         id: &str,
+        principal: [u8; 32],
         query: Option<(String, Params)>,
     ) -> Result<Option<QueryResult>, HttpError> {
-        let mut lease = self.lease(id).await?;
+        let mut lease = self.lease(id, principal).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         if lease
             .entry
@@ -207,8 +216,8 @@ impl TransactionManager {
         result
     }
 
-    pub(crate) async fn rollback(&self, id: &str) -> Result<(), HttpError> {
-        let mut lease = self.lease(id).await?;
+    pub(crate) async fn rollback(&self, id: &str, principal: [u8; 32]) -> Result<(), HttpError> {
+        let mut lease = self.lease(id, principal).await?;
         let (reply_tx, reply_rx) = oneshot::channel();
         if lease
             .entry
@@ -282,7 +291,7 @@ impl TransactionManager {
         }
     }
 
-    async fn lease(&self, id: &str) -> Result<Lease, HttpError> {
+    async fn lease(&self, id: &str, principal: [u8; 32]) -> Result<Lease, HttpError> {
         let entry = self
             .entries
             .lock()
@@ -290,6 +299,9 @@ impl TransactionManager {
             .get(id)
             .cloned()
             .ok_or_else(|| HttpError::not_found(id))?;
+        if entry.principal != principal {
+            return Err(HttpError::not_found(id));
+        }
         let expired = entry
             .expires
             .lock()
@@ -438,6 +450,7 @@ mod tests {
         let (commands, _receiver) = mpsc::channel(1);
         let entry = Arc::new(Entry {
             commands,
+            principal: [0; 32],
             leased: AtomicBool::new(false),
             expires: Mutex::new(Instant::now() + limits.transaction_idle_timeout),
             cancellation: CoreCancellationToken::new(),
@@ -445,8 +458,8 @@ mod tests {
         });
         manager.entries.lock().await.insert("abcdef".into(), entry);
 
-        let _lease = manager.lease("abcdef").await.unwrap();
-        let error = match manager.lease("abcdef").await {
+        let _lease = manager.lease("abcdef", [0; 32]).await.unwrap();
+        let error = match manager.lease("abcdef", [0; 32]).await {
             Ok(_) => panic!("a concurrent transaction lease unexpectedly succeeded"),
             Err(error) => error,
         };
@@ -460,6 +473,23 @@ mod tests {
             error.message,
             "Another request is currently accessing this transaction."
         );
+    }
+
+    #[tokio::test]
+    async fn transaction_leases_are_bound_to_the_authenticated_principal() {
+        let limits = QueryApiLimits::default();
+        let manager = TransactionManager::new(PathBuf::from("unused"), limits.clone());
+        let entry = test_entry(&manager, &limits);
+        manager.entries.lock().await.insert("abcdef".into(), entry);
+
+        let error = match manager.lease("abcdef", [1; 32]).await {
+            Ok(_) => panic!("a different principal unexpectedly leased the transaction"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.code, "Neo.ClientError.Request.Invalid");
+
+        manager.lease("abcdef", [0; 32]).await.unwrap();
     }
 
     #[tokio::test]
@@ -491,6 +521,7 @@ mod tests {
         let (commands, _receiver) = mpsc::channel(1);
         Arc::new(Entry {
             commands,
+            principal: [0; 32],
             leased: AtomicBool::new(false),
             expires: Mutex::new(Instant::now() + limits.transaction_idle_timeout),
             cancellation: CoreCancellationToken::new(),

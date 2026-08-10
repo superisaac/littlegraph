@@ -8,21 +8,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use littlegraph_core::Graph;
 use rmcp::transport::{
     streamable_http_server::session::never::NeverSessionManager, StreamableHttpServerConfig,
     StreamableHttpService,
 };
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 use crate::handler::McpHandler;
-use crate::{CancellationToken, McpBearerToken, McpServerConfig, McpServerError, Result};
+use crate::{AuthContext, CancellationToken, McpAuth, McpServerConfig, McpServerError, Result};
 
 #[derive(Clone)]
 struct AppState {
-    bearer_token: Option<McpBearerToken>,
+    auth: Option<McpAuth>,
     requests: Arc<Semaphore>,
 }
 
@@ -122,7 +122,7 @@ impl McpServer {
         );
 
         let state = AppState {
-            bearer_token: self.config.bearer_token.clone(),
+            auth: self.config.auth.clone(),
             requests: Arc::new(Semaphore::new(self.config.limits.max_concurrent_requests)),
         };
         let mcp = Router::new()
@@ -169,7 +169,7 @@ async fn healthz() -> Response {
         .into_response()
 }
 
-async fn protect_mcp(State(state): State<AppState>, request: Request, next: Next) -> Response {
+async fn protect_mcp(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     if request.method() == Method::OPTIONS {
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().insert(
@@ -191,13 +191,18 @@ async fn protect_mcp(State(state): State<AppState>, request: Request, next: Next
             .insert(header::ALLOW, HeaderValue::from_static("POST, OPTIONS"));
         return response;
     }
-    if let Err(error) = authenticate_bearer(&state.bearer_token, request.headers()) {
-        return match error {
-            BearerAuthError::Malformed => {
-                (StatusCode::BAD_REQUEST, "Malformed Authorization header").into_response()
-            }
-            BearerAuthError::Unauthorized => unauthorized(),
-        };
+    match authenticate(&state.auth, request.headers()) {
+        Ok(auth) => {
+            request.extensions_mut().insert(auth);
+        }
+        Err(error) => {
+            return match error {
+                AuthError::Malformed => {
+                    (StatusCode::BAD_REQUEST, "Malformed Authorization header").into_response()
+                }
+                AuthError::Unauthorized => unauthorized(),
+            };
+        }
     }
     let Ok(_permit) = state.requests.clone().try_acquire_owned() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "MCP server is busy").into_response();
@@ -206,49 +211,53 @@ async fn protect_mcp(State(state): State<AppState>, request: Request, next: Next
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BearerAuthError {
+enum AuthError {
     Malformed,
     Unauthorized,
 }
 
-fn authenticate_bearer(
-    expected: &Option<McpBearerToken>,
+fn authenticate(
+    expected: &Option<McpAuth>,
     headers: &HeaderMap,
-) -> std::result::Result<(), BearerAuthError> {
+) -> std::result::Result<AuthContext, AuthError> {
     let Some(expected) = expected else {
-        return Ok(());
+        return Ok(AuthContext { read_only: false });
     };
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let Some(value) = values.next() else {
-        return Err(BearerAuthError::Unauthorized);
+        return Err(AuthError::Unauthorized);
     };
     if values.next().is_some() {
-        return Err(BearerAuthError::Malformed);
+        return Err(AuthError::Malformed);
     }
-    let value = value.to_str().map_err(|_| BearerAuthError::Malformed)?;
-    let Some((scheme, token)) = value.trim().split_once(' ') else {
-        return Err(BearerAuthError::Malformed);
+    let value = value.to_str().map_err(|_| AuthError::Malformed)?;
+    let Some((scheme, credential)) = value.trim().split_once(' ') else {
+        return Err(AuthError::Malformed);
     };
-    if !scheme.eq_ignore_ascii_case("Bearer")
-        || token.is_empty()
-        || token.bytes().any(|byte| byte.is_ascii_whitespace())
-    {
-        return Err(BearerAuthError::Malformed);
+    if credential.is_empty() || credential.contains(' ') {
+        return Err(AuthError::Malformed);
     }
-    let supplied_digest = Sha256::digest(token.as_bytes());
-    let expected_digest = Sha256::digest(expected.expose().as_bytes());
-    if supplied_digest.ct_eq(&expected_digest).unwrap_u8() == 1 {
-        Ok(())
+    let authenticated = if scheme.eq_ignore_ascii_case("Bearer") {
+        expected.authenticate("", credential)
+    } else if scheme.eq_ignore_ascii_case("Basic") {
+        let decoded = BASE64_STANDARD
+            .decode(credential)
+            .map_err(|_| AuthError::Malformed)?;
+        let decoded = std::str::from_utf8(&decoded).map_err(|_| AuthError::Malformed)?;
+        let (username, password) = decoded.split_once(':').ok_or(AuthError::Malformed)?;
+        expected.authenticate(username, password)
     } else {
-        Err(BearerAuthError::Unauthorized)
-    }
+        return Err(AuthError::Malformed);
+    };
+    authenticated.ok_or(AuthError::Unauthorized)
 }
 
 fn unauthorized() -> Response {
     let mut response = (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"littlegraph\", Bearer"),
+    );
     response
 }
 
@@ -301,7 +310,7 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             allowed_hosts: Vec::new(),
             database_path: database,
-            bearer_token: None,
+            auth: None,
             tls: Some(McpTlsConfig {
                 certificate_file: pem_path,
                 ca_file: None,
@@ -354,33 +363,43 @@ mod tests {
     }
 
     #[test]
-    fn bearer_auth_distinguishes_malformed_and_incorrect_credentials() {
-        let expected = Some(McpBearerToken::new("secret-token").unwrap());
+    fn basic_and_bearer_auth_distinguish_malformed_and_incorrect_credentials() {
+        let expected =
+            Some(McpAuth::from_lines([(1, "rw:alice:secret"), (2, "ro::token")]).unwrap());
         let mut headers = HeaderMap::new();
         assert_eq!(
-            authenticate_bearer(&expected, &headers),
-            Err(BearerAuthError::Unauthorized)
+            authenticate(&expected, &headers),
+            Err(AuthError::Unauthorized)
+        );
+
+        headers.insert(header::AUTHORIZATION, "bearer token".parse().unwrap());
+        assert_eq!(
+            authenticate(&expected, &headers),
+            Ok(AuthContext { read_only: true })
         );
 
         headers.insert(
             header::AUTHORIZATION,
-            "bearer secret-token".parse().unwrap(),
+            "Basic YWxpY2U6c2VjcmV0".parse().unwrap(),
         );
-        assert_eq!(authenticate_bearer(&expected, &headers), Ok(()));
+        assert_eq!(
+            authenticate(&expected, &headers),
+            Ok(AuthContext { read_only: false })
+        );
 
         headers.insert(header::AUTHORIZATION, "Bearer wrong-token".parse().unwrap());
         assert_eq!(
-            authenticate_bearer(&expected, &headers),
-            Err(BearerAuthError::Unauthorized)
+            authenticate(&expected, &headers),
+            Err(AuthError::Unauthorized)
         );
 
-        headers.insert(
-            header::AUTHORIZATION,
-            "Bearer secret-token extra".parse().unwrap(),
-        );
+        headers.insert(header::AUTHORIZATION, "Bearer token extra".parse().unwrap());
+        assert_eq!(authenticate(&expected, &headers), Err(AuthError::Malformed));
+
+        let response = unauthorized();
         assert_eq!(
-            authenticate_bearer(&expected, &headers),
-            Err(BearerAuthError::Malformed)
+            response.headers()[header::WWW_AUTHENTICATE],
+            "Basic realm=\"littlegraph\", Bearer"
         );
     }
 }

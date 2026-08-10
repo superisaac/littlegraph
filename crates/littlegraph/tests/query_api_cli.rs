@@ -20,6 +20,8 @@ impl Drop for ChildGuard {
 }
 
 fn spawn_server(database: &Path) -> ChildGuard {
+    let auth_file = database.parent().unwrap().join("query-auth.txt");
+    std::fs::write(&auth_file, "rw::process-test-token\n").unwrap();
     ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_littlegraph"))
             .args([
@@ -29,8 +31,8 @@ fn spawn_server(database: &Path) -> ChildGuard {
                 "127.0.0.1:0",
                 "--query",
                 "127.0.0.1:0",
-                "--query-bearer-token",
-                "process-test-token",
+                "--query-auth-file",
+                auth_file.to_str().unwrap(),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -40,6 +42,8 @@ fn spawn_server(database: &Path) -> ChildGuard {
 }
 
 fn spawn_query_only_server(database: &Path) -> ChildGuard {
+    let auth_file = database.parent().unwrap().join("query-auth.txt");
+    std::fs::write(&auth_file, "rw::process-test-token\n").unwrap();
     ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_littlegraph"))
             .args([
@@ -47,8 +51,8 @@ fn spawn_query_only_server(database: &Path) -> ChildGuard {
                 database.to_str().unwrap(),
                 "--query",
                 "127.0.0.1:0",
-                "--query-bearer-token",
-                "process-test-token",
+                "--query-auth-file",
+                auth_file.to_str().unwrap(),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -203,10 +207,12 @@ fn query_bind_failure_exits_nonzero() {
 }
 
 #[test]
-fn invalid_bearer_token_is_not_echoed() {
+fn invalid_query_auth_file_is_not_echoed() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("neo4j");
+    let auth_file = directory.path().join("query-auth.txt");
     let secret = "invalid secret value";
+    std::fs::write(&auth_file, secret).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_littlegraph"))
         .args([
             "serve",
@@ -215,13 +221,13 @@ fn invalid_bearer_token_is_not_echoed() {
             "127.0.0.1:0",
             "--query",
             "127.0.0.1:0",
-            "--query-bearer-token",
-            secret,
+            "--query-auth-file",
+            auth_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(!output.status.success());
     let diagnostics = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostics.contains("bearer token must be non-empty"));
+    assert!(diagnostics.contains("line 1 must use the format"));
     assert!(!diagnostics.contains(secret));
 }

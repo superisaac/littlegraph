@@ -9,9 +9,9 @@ use littlegraph_bolt::{
     BoltAuth, BoltLimits, BoltServer, BoltServerConfig, BoltTlsConfig, CancellationToken,
 };
 use littlegraph_core::{Error, Graph, Neo4jStorage, Params, Result};
-use littlegraph_mcp::{McpBearerToken, McpLimits, McpServer, McpServerConfig, McpTlsConfig};
+use littlegraph_mcp::{McpAuth, McpLimits, McpServer, McpServerConfig, McpTlsConfig};
 use littlegraph_query_api::{
-    QueryApiLimits, QueryApiServer, QueryApiServerConfig, QueryApiTlsConfig, QueryBearerToken,
+    QueryApiAuth, QueryApiLimits, QueryApiServer, QueryApiServerConfig, QueryApiTlsConfig,
 };
 
 use crate::shell::{parse_shell_command, ShellCommand};
@@ -73,14 +73,14 @@ enum CliCommand {
             required_unless_present_any = ["bolt_addr", "mcp_addr"]
         )]
         query_addr: Option<SocketAddr>,
-        /// Require this bearer token for Query API requests.
+        /// Load allowed Query API users and access modes from this file.
         #[arg(
-            long = "query-bearer-token",
-            value_name = "BEARER_TOKEN",
+            long = "query-auth-file",
+            value_name = "PATH",
             requires = "query_addr",
-            value_parser = parse_query_bearer_token
+            value_parser = parse_query_auth_file
         )]
-        query_bearer_token: Option<QueryBearerToken>,
+        query_auth_file: Option<Box<PathBuf>>,
         /// Start the Neo4j-compatible MCP server on this address.
         #[arg(
             long = "mcp",
@@ -89,14 +89,14 @@ enum CliCommand {
             required_unless_present_any = ["bolt_addr", "query_addr"]
         )]
         mcp_addr: Option<McpListenAddress>,
-        /// Require this bearer token for MCP requests.
+        /// Load allowed MCP users and access modes from this file.
         #[arg(
-            long = "mcp-bearer-token",
-            value_name = "BEARER_TOKEN",
+            long = "mcp-auth-file",
+            value_name = "PATH",
             requires = "mcp_addr",
-            value_parser = parse_mcp_bearer_token
+            value_parser = parse_mcp_auth_file
         )]
-        mcp_bearer_token: Option<McpBearerToken>,
+        mcp_auth_file: Option<Box<PathBuf>>,
         /// PEM bundle containing the server certificate chain and private key.
         #[arg(long = "tls-cert", value_name = "CERTFILE")]
         tls_cert: Option<PathBuf>,
@@ -161,9 +161,9 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
             bolt_addr,
             bolt_auth_file,
             query_addr,
-            query_bearer_token,
+            query_auth_file,
             mcp_addr,
-            mcp_bearer_token,
+            mcp_auth_file,
             tls_cert,
             tls_ca,
         } => run_server(
@@ -172,9 +172,9 @@ fn run() -> std::result::Result<ExitCode, Box<dyn std::error::Error>> {
                 bolt_addr,
                 bolt_auth_file,
                 query_addr,
-                query_bearer_token,
+                query_auth_file,
                 mcp_addr,
-                mcp_bearer_token,
+                mcp_auth_file,
                 tls_cert,
                 tls_ca,
             },
@@ -204,25 +204,25 @@ fn resolve_mcp_address(address: &str) -> std::result::Result<McpListenAddress, S
     })
 }
 
-fn parse_query_bearer_token(token: &str) -> std::result::Result<QueryBearerToken, String> {
-    Ok(QueryBearerToken::from_cli_argument(token))
-}
-
 fn parse_bolt_auth_file(path: &str) -> std::result::Result<Box<PathBuf>, String> {
     Ok(Box::new(PathBuf::from(path)))
 }
 
-fn parse_mcp_bearer_token(token: &str) -> std::result::Result<McpBearerToken, String> {
-    Ok(McpBearerToken::from_cli_argument(token))
+fn parse_query_auth_file(path: &str) -> std::result::Result<Box<PathBuf>, String> {
+    Ok(Box::new(PathBuf::from(path)))
+}
+
+fn parse_mcp_auth_file(path: &str) -> std::result::Result<Box<PathBuf>, String> {
+    Ok(Box::new(PathBuf::from(path)))
 }
 
 struct ServeOptions {
     bolt_addr: Option<SocketAddr>,
     bolt_auth_file: Option<Box<PathBuf>>,
     query_addr: Option<SocketAddr>,
-    query_bearer_token: Option<QueryBearerToken>,
+    query_auth_file: Option<Box<PathBuf>>,
     mcp_addr: Option<McpListenAddress>,
-    mcp_bearer_token: Option<McpBearerToken>,
+    mcp_auth_file: Option<Box<PathBuf>>,
     tls_cert: Option<PathBuf>,
     tls_ca: Option<PathBuf>,
 }
@@ -235,9 +235,9 @@ fn run_server(
         bolt_addr,
         bolt_auth_file,
         query_addr,
-        query_bearer_token,
+        query_auth_file,
         mcp_addr,
-        mcp_bearer_token,
+        mcp_auth_file,
         tls_cert,
         tls_ca,
     } = options;
@@ -250,6 +250,12 @@ fn run_server(
     }
     let bolt_auth = bolt_auth_file
         .map(|path| BoltAuth::from_file(path.as_ref()))
+        .transpose()?;
+    let query_auth = query_auth_file
+        .map(|path| QueryApiAuth::from_file(path.as_ref()))
+        .transpose()?;
+    let mcp_auth = mcp_auth_file
+        .map(|path| McpAuth::from_file(path.as_ref()))
         .transpose()?;
     let tls_enabled = tls_cert.is_some();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -278,7 +284,7 @@ fn run_server(
                 QueryApiServer::bind(QueryApiServerConfig {
                     listen_addr,
                     database_path: database_path.clone(),
-                    bearer_token: query_bearer_token,
+                    auth: query_auth,
                     tls: tls_cert.clone().map(|certificate_file| QueryApiTlsConfig {
                         certificate_file,
                         ca_file: tls_ca.clone(),
@@ -295,7 +301,7 @@ fn run_server(
                     listen_addr: address.socket_addr,
                     allowed_hosts: vec![address.allowed_host],
                     database_path,
-                    bearer_token: mcp_bearer_token,
+                    auth: mcp_auth,
                     tls: tls_cert.map(|certificate_file| McpTlsConfig {
                         certificate_file,
                         ca_file: tls_ca,
@@ -655,9 +661,9 @@ mod tests {
             bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
             bolt_auth_file: None,
             query_addr: None,
-            query_bearer_token: None,
+            query_auth_file: None,
             mcp_addr: None,
-            mcp_bearer_token: None,
+            mcp_auth_file: None,
             tls_cert: None,
             tls_ca: None,
         });
@@ -711,9 +717,9 @@ mod tests {
             bolt_addr: Some("127.0.0.1:7687".parse().unwrap()),
             bolt_auth_file: None,
             query_addr: None,
-            query_bearer_token: None,
+            query_auth_file: None,
             mcp_addr: None,
-            mcp_bearer_token: None,
+            mcp_auth_file: None,
             tls_cert: Some(std::path::PathBuf::from("server.pem")),
             tls_ca: Some(std::path::PathBuf::from("ca.pem")),
         });
@@ -734,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_query_api_address_and_redacted_bearer_token() {
+    fn resolves_query_api_auth_file_path() {
         let command = cli_args(&[
             "littlegraph",
             "serve",
@@ -743,13 +749,13 @@ mod tests {
             "127.0.0.1:7687",
             "--query",
             "127.0.0.1:7474",
-            "--query-bearer-token",
-            "secret-token",
+            "--query-auth-file",
+            "query-auth.txt",
         ])
         .unwrap();
         let super::CliCommand::Serve {
             query_addr,
-            query_bearer_token,
+            query_auth_file,
             ..
         } = command
         else {
@@ -757,28 +763,28 @@ mod tests {
         };
         assert_eq!(query_addr, Some("127.0.0.1:7474".parse().unwrap()));
         assert_eq!(
-            format!("{query_bearer_token:?}"),
-            "Some(QueryBearerToken([REDACTED]))"
+            query_auth_file,
+            Some(Box::new(std::path::PathBuf::from("query-auth.txt")))
         );
     }
 
     #[test]
-    fn resolves_mcp_address_and_redacted_bearer_token() {
+    fn resolves_mcp_address_and_auth_file_path() {
         let command = cli_args(&[
             "littlegraph",
             "serve",
             "/data/graph",
             "--mcp",
             "127.0.0.1:3000",
-            "--mcp-bearer-token",
-            "secret-token",
+            "--mcp-auth-file",
+            "mcp-auth.txt",
         ])
         .unwrap();
         let super::CliCommand::Serve {
             bolt_addr,
             query_addr,
             mcp_addr,
-            mcp_bearer_token,
+            mcp_auth_file,
             ..
         } = command
         else {
@@ -794,8 +800,8 @@ mod tests {
             })
         );
         assert_eq!(
-            format!("{mcp_bearer_token:?}"),
-            "Some(McpBearerToken([REDACTED]))"
+            mcp_auth_file,
+            Some(Box::new(std::path::PathBuf::from("mcp-auth.txt")))
         );
     }
 
@@ -856,6 +862,14 @@ mod tests {
                 "database",
                 "--bolt",
                 "127.0.0.1:7687",
+                "--query-auth-file",
+                "query-auth.txt",
+            ],
+            vec![
+                "serve",
+                "database",
+                "--query",
+                "127.0.0.1:7474",
                 "--query-bearer-token",
                 "secret-token",
             ],
@@ -864,8 +878,8 @@ mod tests {
                 "database",
                 "--bolt",
                 "127.0.0.1:7687",
-                "--mcp-bearer-token",
-                "secret-token",
+                "--mcp-auth-file",
+                "mcp-auth.txt",
             ],
             vec!["serve", "database", "--http", "127.0.0.1:7687"],
             vec![

@@ -66,10 +66,11 @@ littlegraph repl <neo4j-database-dir>
 littlegraph load <neo4j-database-dir> [<cypher-file|->]
 littlegraph serve <neo4j-database-dir> [--bolt <host:port>] \
   [--bolt-auth-file <path>] \
-  [--query <host:port>] [--query-bearer-token <token>]
+  [--query <host:port>] [--query-auth-file <path>] \
+  [--mcp <host:port>] [--mcp-auth-file <path>]
 ```
 
-`serve` requires at least one of `--bolt` or `--query`.
+`serve` requires at least one of `--bolt`, `--query`, or `--mcp`.
 
 `load` reads the named script. When the file is omitted or is `-`, it reads
 standard input:
@@ -139,13 +140,37 @@ The `/tx`, `/tx/{id}`, and `/tx/{id}/commit` endpoints support explicit
 transactions. Plain JSON, typed Query API JSON v1.0/v1.1, and their JSON Lines
 response formats are available for the value types supported by littlegraph.
 
-Configure an HTTP bearer credential with `--query-bearer-token`. It requires
-`--query` and does not change Bolt authentication:
+Configure Query API credentials with `--query-auth-file`. It uses the same
+`<rw|ro>:<user>:<password>` format as the Bolt authentication file, requires
+`--query`, and does not change Bolt authentication. HTTP Basic authentication
+matches both the username and password. HTTP Bearer authentication treats the
+token as the password and matches the entry whose username is empty:
 
 ```bash
+printf '%s\n' 'rw:api-user:local-secret' 'ro::reader-token' > query-auth.txt
 cargo run -p littlegraph -- serve ./data/example \
   --bolt 127.0.0.1:7687 --query 127.0.0.1:7474 \
-  --query-bearer-token local-secret
+  --query-auth-file query-auth.txt
+```
+
+## MCP Server
+
+Use `--mcp` to expose the stateless Streamable HTTP MCP endpoint at `/mcp`:
+
+```bash
+cargo run -p littlegraph -- serve ./data/example --mcp 127.0.0.1:3000
+```
+
+Configure MCP credentials with `--mcp-auth-file`. The file uses the same
+`<rw|ro>:<user>:<password>` format as Bolt and Query API authentication. HTTP
+Basic matches the username and password. HTTP Bearer treats its token as the
+password for the entry whose username is empty. A `ro` credential can use all
+tools, but database execution remains read-only even through `write-cypher`:
+
+```bash
+printf '%s\n' 'rw:mcp-user:local-secret' 'ro::reader-token' > mcp-auth.txt
+cargo run -p littlegraph -- serve ./data/example \
+  --mcp 127.0.0.1:3000 --mcp-auth-file mcp-auth.txt
 ```
 
 To require TLS, provide a PEM bundle containing the server certificate chain
@@ -164,8 +189,8 @@ cargo run -p littlegraph -- serve ./data/example \
   --bolt 127.0.0.1:7687 --tls-cert server.pem --tls-ca root-ca.pem
 ```
 
-TLS is required whenever `--tls-cert` is present; every configured Bolt and
-Query API listener uses the same certificate and does not also accept
+TLS is required whenever `--tls-cert` is present; every configured Bolt,
+Query API, and MCP listener uses the same certificate and does not also accept
 plaintext. `--tls-ca` sends the private CA certificate as part of the server
 chain and does not enable client-certificate authentication. Clients must
 still trust that CA (or accept a self-signed certificate).
