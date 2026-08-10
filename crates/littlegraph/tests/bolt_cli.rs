@@ -133,9 +133,13 @@ fn invalid_bolt_auth_file_has_nonzero_exit_code_without_echoing_contents() {
     for (contents, expected) in [
         ("", "at least one credential"),
         ("missing-separator\n", "line 1 must use the format"),
-        (":password\n", "line 1 username must not be empty"),
-        ("alice:\n", "line 1 password must not be empty"),
-        ("alice:one\nalice:two\n", "line 2 username is duplicated"),
+        ("alice:password\n", "line 1 must use the format"),
+        ("write:alice:password\n", "line 1 access must be"),
+        ("rw:alice:\n", "line 1 password must not be empty"),
+        (
+            "rw:alice:one\nro:alice:two\n",
+            "line 2 username is duplicated",
+        ),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("neo4j");

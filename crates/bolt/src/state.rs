@@ -34,6 +34,8 @@ impl EngineFailure {
 pub(crate) trait QueryEngine {
     fn cancel(&self) {}
 
+    fn set_read_only(&mut self, read_only: bool);
+
     async fn begin(&mut self, metadata: &Metadata) -> std::result::Result<(), EngineFailure>;
 
     async fn run(
@@ -195,14 +197,17 @@ impl<E: QueryEngine> Session<E> {
                 ]))]
             }
             (SessionState::Authentication, RequestMessage::Logon(auth)) => {
-                if let Err(message) = self.authenticate(&auth) {
-                    return self.fail_authentication(message).await;
-                }
+                let read_only = match self.authenticate(&auth) {
+                    Ok(read_only) => read_only,
+                    Err(message) => return self.fail_authentication(message).await,
+                };
+                self.engine.set_read_only(read_only);
                 self.state = SessionState::Ready;
                 self.reset_state = SessionState::Ready;
                 vec![ResponseMessage::Success(BTreeMap::new())]
             }
             (SessionState::Ready, RequestMessage::Logoff) => {
+                self.engine.set_read_only(false);
                 self.state = SessionState::Authentication;
                 self.reset_state = SessionState::Authentication;
                 vec![ResponseMessage::Success(BTreeMap::new())]
@@ -632,11 +637,11 @@ impl<E: QueryEngine> Session<E> {
         metadata
     }
 
-    fn authenticate(&self, token: &Metadata) -> std::result::Result<(), String> {
+    fn authenticate(&self, token: &Metadata) -> std::result::Result<bool, String> {
         let scheme = auth_string(token, "scheme")?;
         let Some(expected) = &self.auth else {
             return if scheme == "none" {
-                Ok(())
+                Ok(false)
             } else {
                 Err("only the `none` authentication scheme is supported".into())
             };
@@ -648,11 +653,9 @@ impl<E: QueryEngine> Session<E> {
         }
         let username = auth_string(token, "principal")?;
         let password = auth_string(token, "credentials")?;
-        if expected.matches(username, password) {
-            Ok(())
-        } else {
-            Err("The client is unauthorized due to authentication failure.".into())
-        }
+        expected
+            .authenticate(username, password)
+            .ok_or_else(|| "The client is unauthorized due to authentication failure.".into())
     }
 
     async fn fail(&mut self, code: &str, message: impl Into<String>) -> Vec<ResponseMessage> {
@@ -719,9 +722,14 @@ mod tests {
         in_transaction: bool,
         auto_commit_open: bool,
         resets: usize,
+        read_only: bool,
     }
 
     impl QueryEngine for FakeEngine {
+        fn set_read_only(&mut self, read_only: bool) {
+            self.read_only = read_only;
+        }
+
         async fn begin(&mut self, _metadata: &Metadata) -> std::result::Result<(), EngineFailure> {
             self.in_transaction = true;
             Ok(())
@@ -1055,6 +1063,46 @@ mod tests {
             [ResponseMessage::Success(_)]
         ));
         assert_eq!(session.state(), SessionState::Ready);
+    }
+
+    #[tokio::test]
+    async fn configured_authentication_applies_and_clears_account_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.txt");
+        std::fs::write(&path, "ro::reader-secret\nrw:writer:writer-secret\n").unwrap();
+        let mut session = session().with_authentication(Some(BoltAuth::from_file(path).unwrap()));
+        session.handle(hello()).await;
+
+        let read_only_logon = RequestMessage::Logon(BTreeMap::from([
+            ("scheme".into(), PackValue::String("basic".into())),
+            ("principal".into(), PackValue::String(String::new())),
+            (
+                "credentials".into(),
+                PackValue::String("reader-secret".into()),
+            ),
+        ]));
+        assert!(matches!(
+            session.handle(read_only_logon).await.as_slice(),
+            [ResponseMessage::Success(_)]
+        ));
+        assert!(session.engine.read_only);
+
+        session.handle(RequestMessage::Logoff).await;
+        assert!(!session.engine.read_only);
+
+        let read_write_logon = RequestMessage::Logon(BTreeMap::from([
+            ("scheme".into(), PackValue::String("basic".into())),
+            ("principal".into(), PackValue::String("writer".into())),
+            (
+                "credentials".into(),
+                PackValue::String("writer-secret".into()),
+            ),
+        ]));
+        assert!(matches!(
+            session.handle(read_write_logon).await.as_slice(),
+            [ResponseMessage::Success(_)]
+        ));
+        assert!(!session.engine.read_only);
     }
 
     #[tokio::test]

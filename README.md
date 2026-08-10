@@ -98,13 +98,14 @@ explicit transactions, result paging, reset-after-failure, and a single-server
 routing table. The default database name is `neo4j`.
 
 Configure fixed Bolt usernames and passwords with `--bolt-auth-file`. It
-requires `--bolt`. The UTF-8 text file contains one `user:password` entry per
-line. Usernames and passwords must be non-empty, usernames must be unique, and
-blank lines are rejected. The first colon separates each username from its
-password, so passwords may contain additional colons:
+requires `--bolt`. The UTF-8 text file contains one
+`<rw|ro>:<user>:<password>` entry per line. `rw` grants read-write access and
+`ro` grants read-only access. Usernames may be empty, passwords must be
+non-empty, usernames must be unique, and blank lines are rejected. The first
+two colons separate the fields, so passwords may contain additional colons:
 
 ```bash
-printf '%s\n' 'app-user:local-secret' 'reader:another-secret' > auth.txt
+printf '%s\n' 'rw:app-user:local-secret' 'ro:reader:another-secret' > auth.txt
 chmod 600 auth.txt
 cargo run -p littlegraph -- serve ./data/example \
   --bolt 127.0.0.1:7687 --bolt-auth-file auth.txt
@@ -112,9 +113,9 @@ cargo run -p littlegraph -- serve ./data/example \
 
 Clients must use the driver's Basic authentication token when this option is
 set. The credentials are loaded at startup and are not persisted in the
-database. User management, roles, authorization, and credential rotation are
-not provided. Restrict access to the authentication file and use TLS when
-clients connect over an untrusted network.
+database. User management, roles beyond fixed read-only/read-write access, and
+credential rotation are not provided. Restrict access to the authentication
+file and use TLS when clients connect over an untrusted network.
 
 ## Query API Server
 

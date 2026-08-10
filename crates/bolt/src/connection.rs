@@ -201,6 +201,8 @@ mod tests {
     struct FakeEngine;
 
     impl QueryEngine for FakeEngine {
+        fn set_read_only(&mut self, _read_only: bool) {}
+
         async fn begin(&mut self, _metadata: &Metadata) -> std::result::Result<(), EngineFailure> {
             Ok(())
         }

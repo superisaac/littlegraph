@@ -41,8 +41,8 @@ run_matrix() {
         export LITTLEGRAPH_BOLT_PASSWORD="interop-password"
         local auth_file="$WORK_DIRECTORY/bolt-auth.txt"
         printf '%s\n' \
-            "unused-user:unused-password" \
-            "$LITTLEGRAPH_BOLT_USER:$LITTLEGRAPH_BOLT_PASSWORD" >"$auth_file"
+            "rw:unused-user:unused-password" \
+            "rw:$LITTLEGRAPH_BOLT_USER:$LITTLEGRAPH_BOLT_PASSWORD" >"$auth_file"
         chmod 600 "$auth_file"
         auth_args=(--bolt-auth-file "$auth_file")
     else

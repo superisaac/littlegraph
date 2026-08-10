@@ -276,6 +276,7 @@ struct BoltAuthData {
 
 #[derive(PartialEq, Eq)]
 struct BoltCredential {
+    read_only: bool,
     username_digest: [u8; 32],
     password_digest: [u8; 32],
 }
@@ -284,11 +285,6 @@ impl BoltAuth {
     pub fn new(username: impl AsRef<str>, password: impl AsRef<str>) -> Result<Self> {
         let username = username.as_ref();
         let password = password.as_ref();
-        if username.is_empty() {
-            return Err(BoltError::InvalidConfiguration(
-                "Bolt authentication username must not be empty".into(),
-            ));
-        }
         if username
             .chars()
             .any(|character| matches!(character, ':' | '\r' | '\n'))
@@ -312,13 +308,14 @@ impl BoltAuth {
         }
         Ok(Self(Arc::new(BoltAuthData {
             credentials: vec![BoltCredential {
+                read_only: false,
                 username_digest: Sha256::digest(username.as_bytes()).into(),
                 password_digest: Sha256::digest(password.as_bytes()).into(),
             }],
         })))
     }
 
-    /// Load newline-delimited `user:password` credentials from a UTF-8 file.
+    /// Load newline-delimited `<rw|ro>:<user>:<password>` credentials from a UTF-8 file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let contents = fs::read_to_string(path).map_err(|error| {
@@ -339,18 +336,30 @@ impl BoltAuth {
         let mut credentials = Vec::new();
         let mut usernames = HashSet::new();
         for (line_number, line) in lines {
-            let Some((username, password)) = line.split_once(':') else {
+            let mut fields = line.splitn(3, ':');
+            let access = fields.next().expect("split returns at least one field");
+            let Some(username) = fields.next() else {
                 return Err(invalid_auth_file_line(
                     line_number,
-                    "must use the format user:password",
+                    "must use the format <rw|ro>:<user>:<password>",
                 ));
             };
-            if username.is_empty() {
+            let Some(password) = fields.next() else {
                 return Err(invalid_auth_file_line(
                     line_number,
-                    "username must not be empty",
+                    "must use the format <rw|ro>:<user>:<password>",
                 ));
-            }
+            };
+            let read_only = match access {
+                "rw" => false,
+                "ro" => true,
+                _ => {
+                    return Err(invalid_auth_file_line(
+                        line_number,
+                        "access must be `rw` or `ro`",
+                    ));
+                }
+            };
             if password.is_empty() {
                 return Err(invalid_auth_file_line(
                     line_number,
@@ -365,6 +374,7 @@ impl BoltAuth {
                 ));
             }
             credentials.push(BoltCredential {
+                read_only,
                 username_digest,
                 password_digest: Sha256::digest(password.as_bytes()).into(),
             });
@@ -377,15 +387,27 @@ impl BoltAuth {
         Ok(Self(Arc::new(BoltAuthData { credentials })))
     }
 
-    pub(crate) fn matches(&self, username: &str, password: &str) -> bool {
+    pub(crate) fn authenticate(&self, username: &str, password: &str) -> Option<bool> {
         let username_digest: [u8; 32] = Sha256::digest(username.as_bytes()).into();
         let password_digest: [u8; 32] = Sha256::digest(password.as_bytes()).into();
-        let mut matched = Choice::from(0);
+        let mut read_only_match = Choice::from(0);
+        let mut read_write_match = Choice::from(0);
         for credential in &self.0.credentials {
-            matched |= credential.username_digest.ct_eq(&username_digest)
+            let matched = credential.username_digest.ct_eq(&username_digest)
                 & credential.password_digest.ct_eq(&password_digest);
+            if credential.read_only {
+                read_only_match |= matched;
+            } else {
+                read_write_match |= matched;
+            }
         }
-        bool::from(matched)
+        if bool::from(read_only_match) {
+            Some(true)
+        } else if bool::from(read_write_match) {
+            Some(false)
+        } else {
+            None
+        }
     }
 }
 
@@ -445,9 +467,14 @@ mod tests {
     #[test]
     fn bolt_auth_validates_hashes_and_redacts_credentials() {
         let auth = BoltAuth::new("alice", "secret:with:colons").unwrap();
-        assert!(auth.matches("alice", "secret:with:colons"));
-        assert!(!auth.matches("alice", "wrong"));
-        assert!(!auth.matches("bob", "secret:with:colons"));
+        assert_eq!(
+            auth.authenticate("alice", "secret:with:colons"),
+            Some(false)
+        );
+        assert_eq!(auth.authenticate("alice", "wrong"), None);
+        assert_eq!(auth.authenticate("bob", "secret:with:colons"), None);
+        let empty_username = BoltAuth::new("", "secret").unwrap();
+        assert_eq!(empty_username.authenticate("", "secret"), Some(false));
         assert_eq!(format!("{auth:?}"), "BoltAuth([REDACTED])");
     }
 
@@ -455,20 +482,27 @@ mod tests {
     fn bolt_auth_file_loads_multiple_credentials_and_rejects_invalid_lines() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("auth.txt");
-        fs::write(&path, "alice:secret:with:colons\r\nbob:password\n").unwrap();
+        fs::write(&path, "rw:alice:secret:with:colons\r\nro::password\n").unwrap();
         let auth = BoltAuth::from_file(&path).unwrap();
-        assert!(auth.matches("alice", "secret:with:colons"));
-        assert!(auth.matches("bob", "password"));
-        assert!(!auth.matches("bob", "wrong"));
+        assert_eq!(
+            auth.authenticate("alice", "secret:with:colons"),
+            Some(false)
+        );
+        assert_eq!(auth.authenticate("", "password"), Some(true));
+        assert_eq!(auth.authenticate("", "wrong"), None);
         assert_eq!(format!("{auth:?}"), "BoltAuth([REDACTED])");
 
         for (contents, expected) in [
             ("", "at least one credential"),
             ("missing-separator\n", "line 1 must use the format"),
-            (":password\n", "line 1 username must not be empty"),
-            ("alice:\n", "line 1 password must not be empty"),
-            ("alice:one\n\nalice:two\n", "line 2 must use the format"),
-            ("alice:one\nalice:two\n", "line 2 username is duplicated"),
+            ("alice:password\n", "line 1 must use the format"),
+            ("write:alice:password\n", "line 1 access must be"),
+            ("rw:alice:\n", "line 1 password must not be empty"),
+            ("rw:alice:one\n\nro:bob:two\n", "line 2 must use the format"),
+            (
+                "rw:alice:one\nro:alice:two\n",
+                "line 2 username is duplicated",
+            ),
         ] {
             fs::write(&path, contents).unwrap();
             assert!(matches!(

@@ -17,6 +17,7 @@ const DATABASE_UNAVAILABLE: &str = "Neo.TransientError.General.DatabaseUnavailab
 const INTERNAL_ERROR: &str = "Neo.DatabaseError.General.UnknownError";
 const INVALID_ARGUMENT: &str = "Neo.ClientError.Statement.ArgumentError";
 const RESOURCE_LIMIT: &str = "Neo.TransientError.General.MemoryPoolOutOfMemoryError";
+const SECURITY_FORBIDDEN: &str = "Neo.ClientError.Security.Forbidden";
 
 type UnitReply = oneshot::Sender<Result<(), EngineFailure>>;
 type QueryReply = oneshot::Sender<Result<QueryResult, EngineFailure>>;
@@ -46,6 +47,7 @@ pub(crate) struct DatabaseEngine {
     max_transaction_journal_bytes: u64,
     max_query_memory_bytes: usize,
     cancellation: CoreCancellationToken,
+    read_only: bool,
 }
 
 impl DatabaseEngine {
@@ -78,6 +80,7 @@ impl DatabaseEngine {
             max_transaction_journal_bytes: limits.max_transaction_journal_bytes,
             max_query_memory_bytes: limits.max_query_memory_bytes,
             cancellation: CoreCancellationToken::new(),
+            read_only: false,
         })
     }
 
@@ -92,6 +95,7 @@ impl DatabaseEngine {
             .unwrap_or(self.default_transaction_timeout)
             .min(self.default_transaction_timeout);
         TransactionOptions {
+            read_only: self.read_only,
             timeout: Some(timeout),
             max_workspace_bytes: Some(self.max_transaction_workspace_bytes),
             max_records: Some(self.max_transaction_records),
@@ -118,6 +122,10 @@ impl DatabaseEngine {
 impl QueryEngine for DatabaseEngine {
     fn cancel(&self) {
         self.cancellation.cancel();
+    }
+
+    fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     async fn begin(&mut self, metadata: &Metadata) -> Result<(), EngineFailure> {
@@ -399,12 +407,15 @@ fn map_core_error(error: CoreError) -> EngineFailure {
         CoreError::Transaction(TransactionErrorKind::RollbackOnly) => {
             "Neo.ClientError.Transaction.TransactionMarkedAsFailed"
         }
+        CoreError::AccessMode => SECURITY_FORBIDDEN,
         CoreError::Transaction(_) => "Neo.ClientError.Transaction.InvalidState",
         CoreError::Neo4jStore(_) | CoreError::Io(_) => DATABASE_UNAVAILABLE,
         CoreError::Execution(_) | CoreError::Console(_) | CoreError::Json(_) => INTERNAL_ERROR,
         _ => INTERNAL_ERROR,
     };
-    let message = if matches!(error, CoreError::Neo4jStore(_) | CoreError::Io(_)) {
+    let message = if matches!(error, CoreError::AccessMode) {
+        "Permission denied.".to_owned()
+    } else if matches!(error, CoreError::Neo4jStore(_) | CoreError::Io(_)) {
         "database storage is unavailable".to_owned()
     } else {
         error.to_string()
@@ -480,6 +491,56 @@ mod tests {
             .await
             .unwrap();
         assert!(result.rows.is_empty());
+        engine.finish_auto_commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_engine_allows_reads_and_rejects_writes() {
+        let (_directory, mut engine) = engine().await;
+        engine.set_read_only(true);
+
+        let result = engine
+            .run(
+                "RETURN 1 AS value",
+                &Metadata::new(),
+                &Metadata::new(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rows, [vec![PackValue::Integer(1)]]);
+        engine.finish_auto_commit().await.unwrap();
+
+        let failure = engine
+            .run(
+                "CREATE (:Person)",
+                &Metadata::new(),
+                &Metadata::new(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, SECURITY_FORBIDDEN);
+        assert_eq!(failure.message, "Permission denied.");
+
+        engine.begin(&Metadata::new()).await.unwrap();
+        let failure = engine
+            .run("CREATE (:Person)", &Metadata::new(), &Metadata::new(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, SECURITY_FORBIDDEN);
+        engine.rollback().await.unwrap();
+
+        engine.set_read_only(false);
+        engine
+            .run(
+                "CREATE (:Person)",
+                &Metadata::new(),
+                &Metadata::new(),
+                false,
+            )
+            .await
+            .unwrap();
         engine.finish_auto_commit().await.unwrap();
     }
 
