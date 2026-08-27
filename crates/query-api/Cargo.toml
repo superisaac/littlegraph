@@ -1,14 +1,22 @@
 [package]
 name = "littlegraph-query-api"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Neo4j-compatible HTTP Query API for the littlegraph database"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/littlegraph-query-api"
+keywords = ["graph", "database", "neo4j", "cypher", "http"]
+categories = ["database", "web-programming::http-server"]
 
 [dependencies]
 axum = "0.7"
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-littlegraph-core = { path = "../core" }
+littlegraph-core = { version = "0.2.1", path = "../core" }
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }

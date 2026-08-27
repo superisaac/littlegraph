@@ -1,13 +1,21 @@
 [package]
 name = "littlegraph-bolt"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Bolt 5.4 server support for the littlegraph embedded graph database"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/littlegraph-bolt"
+keywords = ["graph", "database", "bolt", "neo4j", "cypher"]
+categories = ["database", "network-programming"]
 
 [features]
 fuzzing = []
 
 [dependencies]
-littlegraph-core = { path = "../core" }
+littlegraph-core = { version = "0.2.1", path = "../core" }
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"

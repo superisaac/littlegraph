@@ -1,7 +1,7 @@
 # Unsupported openCypher Scenarios
 
 littlegraph implements a deliberately restricted openCypher surface. Parsing
-is provided by the `cypher-rs` version pinned in `Cargo.toml`, followed by a
+is provided by the `cypher-rs-zk` version pinned in `Cargo.toml`, followed by a
 littlegraph-specific AST adapter. Parser acceptance alone does not imply that
 a feature is executable.
 

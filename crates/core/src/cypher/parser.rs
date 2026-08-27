@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cypher_rs::{
+use cypher_rs_zk::{
     BinOp as CypherBinOp, CallClause as CypherCallClause, Clause,
     CreateClause as CypherCreateClause, DeleteClause as CypherDeleteClause,
     Direction as CypherDirection, Expr, FunctionArguments, Literal,
@@ -27,13 +27,13 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
         return parse_remove_statement(input).map(Statement::Remove);
     }
 
-    let query = cypher_rs::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
+    let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
     build_statement(query.clauses)
 }
 
 #[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
-    let query = cypher_rs::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
+    let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
     QueryBuilder::default().build(query.clauses)
 }
 
@@ -304,7 +304,7 @@ fn parse_remove_statement(input: &str) -> Result<RemoveStatement> {
         return Err(Error::Parse("REMOVE clause has no items".to_string()));
     }
 
-    let query = cypher_rs::parse(prefix).map_err(|error| Error::Parse(error.to_string()))?;
+    let query = cypher_rs_zk::parse(prefix).map_err(|error| Error::Parse(error.to_string()))?;
     let matches = convert_write_prefix(query.clauses)?;
     if matches.is_empty() {
         return Err(Error::UnsupportedWriteQuery(
@@ -317,8 +317,8 @@ fn parse_remove_statement(input: &str) -> Result<RemoveStatement> {
         .collect::<Result<Vec<_>>>()?;
     let returns = match return_text {
         Some(return_text) => {
-            let query =
-                cypher_rs::parse(return_text).map_err(|error| Error::Parse(error.to_string()))?;
+            let query = cypher_rs_zk::parse(return_text)
+                .map_err(|error| Error::Parse(error.to_string()))?;
             convert_write_return(query.clauses)?
         }
         None => ReturnProjection::Items(Vec::new()),
@@ -832,7 +832,7 @@ impl QueryBuilder {
         Ok(())
     }
 
-    fn push_order_by(&mut self, items: Vec<cypher_rs::OrderItem>) -> Result<()> {
+    fn push_order_by(&mut self, items: Vec<cypher_rs_zk::OrderItem>) -> Result<()> {
         let items = items
             .into_iter()
             .map(|item| {

@@ -1,13 +1,21 @@
 [package]
 name = "littlegraph-mcp"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "MCP server for querying the littlegraph embedded graph database"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/littlegraph-mcp"
+keywords = ["graph", "database", "mcp", "cypher", "neo4j"]
+categories = ["database", "web-programming::http-server"]
 
 [dependencies]
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
-littlegraph-core = { path = "../core" }
+littlegraph-core = { version = "0.2.1", path = "../core" }
 log = "0.4"
 rmcp = { version = "3.1.1", features = ["transport-streamable-http-server"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

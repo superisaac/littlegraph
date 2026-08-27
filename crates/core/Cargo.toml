@@ -1,11 +1,19 @@
 [package]
 name = "littlegraph-core"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Embedded openCypher graph database backed by Neo4j record storage"
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/littlegraph-core"
+keywords = ["graph", "database", "cypher", "neo4j", "embedded"]
+categories = ["database"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-cypher-rs = { git = "https://github.com/superisaac/cypher-rs.git", tag = "1.0.0" }
+cypher-rs-zk = "1.1.0"
 regex = "1.10"
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 sha2 = "0.10"

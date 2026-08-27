@@ -1,7 +1,14 @@
 [package]
 name = "littlegraph-python"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Python extension module for the littlegraph embedded graph database"
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/littlegraph-python"
+keywords = ["graph", "database", "python", "cypher", "neo4j"]
+categories = ["database", "api-bindings"]
 
 [lib]
 name = "_littlegraph"
@@ -12,7 +19,7 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-littlegraph-core = { path = "../core" }
+littlegraph-core = { version = "0.2.1", path = "../core" }
 pyo3 = { version = "=0.24.2", features = ["abi3-py310"] }
 
 [dev-dependencies]

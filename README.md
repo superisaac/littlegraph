@@ -24,10 +24,15 @@ is using it, and keep a backup before using writable mode.
 
 ## Quick Start
 
-littlegraph requires a Rust 2021-compatible toolchain and Cargo. The first build
-must fetch the `cypher-rs` Git dependency.
+littlegraph requires a Rust 2021-compatible toolchain and Cargo. Install the
+command-line application from crates.io:
 
-Build the workspace from the repository root:
+```bash
+cargo install littlegraph
+```
+
+To build the complete workspace from source, clone the repository and run from
+its root:
 
 ```bash
 cargo build --workspace
@@ -238,7 +243,7 @@ fn add_people(mut graph: Graph) -> littlegraph_core::Result<()> {
     let mut tx = graph.transaction()?;
     tx.query("CREATE (:Person {name: 'Alice'})", Params::new())?;
     tx.query("CREATE (:Person {name: 'Bob'})", Params::new())?;
-tx.commit()
+    tx.commit()
 }
 ```
 
@@ -305,6 +310,9 @@ See the current syntax notes and known gaps:
 crates/core/              Query, transaction, and Neo4j storage implementation
 crates/bolt/              Bolt 5.4 protocol and server implementation
 crates/littlegraph/       REPL, script loader, and server CLI
+crates/mcp/               Model Context Protocol server implementation
+crates/python/            In-process Python binding
+crates/query-api/         Neo4j Query API v2 server implementation
 examples/                 Runnable examples
 docs/                     Storage design, compatibility, and feature notes
 tools/                    Neo4j fixture utilities
@@ -322,3 +330,7 @@ Neo4j interoperability tests live in `crates/core/tests/`. Some
 tests require external Neo4j fixtures or tools; see
 [tools/neo4j-fixture-generator/README.md](tools/neo4j-fixture-generator/README.md)
 for setup details.
+
+## License
+
+littlegraph is licensed under the [MIT License](LICENSE).

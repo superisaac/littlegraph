@@ -1,6 +1,6 @@
 # Cypher Syntax Support
 
-littlegraph parses Cypher with `cypher-rs` 1.0.0 and translates the resulting
+littlegraph parses Cypher with `cypher-rs-zk` 1.1.0 and translates the resulting
 AST into its own execution IR. A construct is part of the public query surface
 only when both steps support it. The internal IR contains additional operators
 that are not currently reachable through `Graph::query`.
@@ -51,7 +51,7 @@ the store layout cannot be updated safely. See
 
 ## Error Boundaries
 
-- Syntax rejected by `cypher-rs` returns `Error::Parse`.
+- Syntax rejected by `cypher-rs-zk` returns `Error::Parse`.
 - Parsed syntax that the adapter cannot translate returns
   `Error::UnsupportedQueryFeature` or `Error::UnsupportedWriteQuery`.
 - Invalid variable scope, types, or clause combinations return

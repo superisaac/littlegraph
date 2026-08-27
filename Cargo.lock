@@ -427,9 +427,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "cypher-rs"
-version = "1.0.0"
-source = "git+https://github.com/superisaac/cypher-rs.git?tag=1.0.0#e5ca09f261211cef187ba0b228a1bb6f5e298375"
+name = "cypher-rs-zk"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c69d9df963c9a6c53436c39b51056cc96233c82363048b44fc14d4a013332dd8"
 dependencies = [
  "pest",
  "pest_derive",
@@ -902,7 +903,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "littlegraph"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "libc",
@@ -918,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-bolt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "littlegraph-core",
  "log",
@@ -936,10 +937,10 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
- "cypher-rs",
+ "cypher-rs-zk",
  "regex",
  "serde_json",
  "sha2",
@@ -950,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum 0.8.9",
  "axum-server 0.8.0",
@@ -976,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-python"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "littlegraph-core",
  "pyo3",
@@ -985,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-query-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum 0.7.9",
  "axum-server 0.7.3",
@@ -1131,19 +1132,20 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pest"
-version = "2.8.7"
+version = "2.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47627dd7305c6a2d6c8c6bcd24c5a4c17dbbf425f4f9c5313e724b38fc9782e9"
+checksum = "8b7cafe60d6cf8e62e1b9b2ea516a089c008945bb5a275416789e7db0bc199dc"
 dependencies = [
  "memchr",
+ "thiserror 2.0.19",
  "ucd-trie",
 ]
 
 [[package]]
 name = "pest_derive"
-version = "2.8.7"
+version = "2.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b4254325ecad416ab689e27ba51da03ba01a9632bc6e108f5fe7c3c4ad29d58"
+checksum = "816518421cfc6887a0d62bf441b6ffb4536fcc926395a69e1a85852d4363f57e"
 dependencies = [
  "pest",
  "pest_generator",
@@ -1151,9 +1153,9 @@ dependencies = [
 
 [[package]]
 name = "pest_generator"
-version = "2.8.7"
+version = "2.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c4c0e91ead7a8f7acecbca6f003fc2e8282b1dbe2dd9c9d2f16aba42995e0a7"
+checksum = "7d1396fd3a870fc7838768d171b4616d5c91f6cc25e377b673d714567d99377b"
 dependencies = [
  "pest",
  "pest_meta",
@@ -1164,11 +1166,13 @@ dependencies = [
 
 [[package]]
 name = "pest_meta"
-version = "2.8.7"
+version = "2.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9744bc48116fee06334924bb5f2bad41eed5e89bd26e29b0b799f9a3f82c210"
+checksum = "e1e58089ea25d717bfd31fb534e4f3afcc2cc569c70de3e239778991ea3b7dea"
 dependencies = [
+ "once_cell",
  "pest",
+ "sha2",
 ]
 
 [[package]]
