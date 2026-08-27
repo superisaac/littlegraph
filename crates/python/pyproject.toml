@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin==1.8.3"]
+build-backend = "maturin"
+
+[project]
+name = "littlegraph"
+description = "Embedded Python bindings for the littlegraph graph database"
+dynamic = ["version"]
+readme = "README.md"
+requires-python = ">=3.10"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+
+[tool.maturin]
+features = ["extension-module"]
+module-name = "littlegraph._littlegraph"
+python-source = "python"
+exclude = ["**/__pycache__/**", "**/*.pyc"]

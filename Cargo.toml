@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/littlegraph",
     "crates/mcp",
+    "crates/python",
     "crates/query-api",
 ]
 resolver = "2"

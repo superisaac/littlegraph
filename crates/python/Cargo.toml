@@ -1,0 +1,19 @@
+[package]
+name = "littlegraph-python"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "_littlegraph"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+littlegraph-core = { path = "../core" }
+pyo3 = { version = "=0.24.2", features = ["abi3-py310"] }
+
+[dev-dependencies]
+tempfile = "3.10"
