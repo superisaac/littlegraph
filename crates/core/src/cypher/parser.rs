@@ -1621,6 +1621,14 @@ mod tests {
     }
 
     #[test]
+    fn carries_query_options_into_the_plan() {
+        let query = parse_query("CYPHER 25 EXPLAIN RETURN 1 AS value").expect("parse options");
+        let plan = crate::cypher::planner::plan(query).expect("plan options");
+        assert_eq!(plan.options.cypher_version.as_deref(), Some("25"));
+        assert!(plan.options.explain);
+    }
+
+    #[test]
     fn parses_remove_with_return_projection() {
         let Statement::Remove(remove) =
             parse_statement("MATCH (n:User) REMOVE n.active RETURN n.active")

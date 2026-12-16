@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
+    pub options: crate::cypher::ast::QueryOptions,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -375,6 +376,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     validate_row_count("LIMIT", query.limit.as_ref())?;
 
     Ok(Plan {
+        options: query.options,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,
