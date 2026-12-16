@@ -1268,6 +1268,17 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 .collect::<Result<Vec<_>>>()?;
             Ok(Expression::MapProjection { variable, items })
         }
+        Expr::PatternComprehension { pattern, predicate, projection, .. } => {
+            let predicate = predicate
+                .map(|value| convert_predicate(*value))
+                .transpose()?
+                .map(Box::new);
+            Ok(Expression::PatternComprehension {
+                pattern: convert_pattern(*pattern)?,
+                predicate,
+                projection: Box::new(convert_expression(*projection)?),
+            })
+        }
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
         Expr::ListComprehension { variable, source, predicate, projection } => {
@@ -1757,6 +1768,16 @@ mod tests {
         assert!(matches!(
             return_items(&query)[0].expression,
             ReturnExpression::Scalar(Expression::MapProjection { .. })
+        ));
+    }
+
+    #[test]
+    fn converts_pattern_comprehension_expression() {
+        let query = parse_query("MATCH (n) RETURN [(n)-->(m) | m] AS values")
+            .expect("parse pattern comprehension");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::PatternComprehension { .. })
         ));
     }
 
