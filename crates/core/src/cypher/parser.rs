@@ -1411,6 +1411,19 @@ mod tests {
     }
 
     #[test]
+    fn reports_schema_and_admin_boundaries_after_cypher25_upgrade() {
+        let schema_error = parse_query(
+            "CYPHER 25 CREATE VECTOR INDEX movie_embedding FOR (m:Movie) ON (m.embedding)",
+        )
+        .expect_err("schema execution is outside the graph query IR");
+        assert!(schema_error.to_string().contains("schema commands"));
+
+        let admin_error = parse_query("CYPHER 25 SHOW DATABASES")
+            .expect_err("administration execution is outside the graph query IR");
+        assert!(admin_error.to_string().contains("administration commands"));
+    }
+
+    #[test]
     fn parses_remove_with_return_projection() {
         let Statement::Remove(remove) =
             parse_statement("MATCH (n:User) REMOVE n.active RETURN n.active")
