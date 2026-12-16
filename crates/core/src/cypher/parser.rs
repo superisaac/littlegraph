@@ -519,6 +519,7 @@ struct QueryBuilder {
     limit: Option<RowCount>,
     predicate_target: Option<PredicateTarget>,
     graph_selection: Option<Expression>,
+    finish: bool,
 }
 
 impl QueryBuilder {
@@ -536,6 +537,7 @@ impl QueryBuilder {
             && self.procedure_calls.is_empty()
             && self.post_with_procedure_calls.is_empty()
             && self.post_second_with_procedure_calls.is_empty()
+            && !self.finish
         {
             return Err(Error::Parse(
                 "RETURN clause is missing projection".to_string(),
@@ -555,6 +557,7 @@ impl QueryBuilder {
         Ok(Query {
             options,
             graph_selection: self.graph_selection,
+            finish: self.finish,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -641,7 +644,7 @@ impl QueryBuilder {
             ),
             Clause::Use(expression) => self.push_use(expression),
             Clause::When(_) => Err(Error::UnsupportedQueryFeature("WHEN".to_string())),
-            Clause::Finish => Err(Error::UnsupportedQueryFeature("FINISH".to_string())),
+            Clause::Finish => self.push_finish(),
             Clause::QueryBlock(_) => Err(Error::UnsupportedQueryFeature("query blocks".to_string())),
             Clause::Next => Err(Error::UnsupportedQueryFeature("NEXT".to_string())),
             Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
@@ -881,6 +884,14 @@ impl QueryBuilder {
             return Err(Error::Parse("USE must be the first query clause".to_string()));
         }
         self.graph_selection = Some(convert_expression(expression)?);
+        Ok(())
+    }
+
+    fn push_finish(&mut self) -> Result<()> {
+        if self.scope == Scope::Returned || self.finish {
+            return Err(Error::Parse("FINISH must terminate a query once".to_string()));
+        }
+        self.finish = true;
         Ok(())
     }
 
@@ -1464,6 +1475,15 @@ mod tests {
         assert!(query.graph_selection.is_some());
         let error = crate::cypher::planner::plan(query).expect_err("USE needs a backend");
         assert!(error.to_string().contains("USE graph selection"));
+    }
+
+    #[test]
+    fn preserves_finish_until_planning() {
+        let query = parse_query("CYPHER 25 MATCH (n) FINISH")
+            .expect("parse FINISH");
+        assert!(query.finish);
+        let error = crate::cypher::planner::plan(query).expect_err("FINISH needs an execution boundary");
+        assert!(error.to_string().contains("FINISH execution"));
     }
 
     #[test]
