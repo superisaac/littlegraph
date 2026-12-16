@@ -1513,6 +1513,12 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 "abs" => Ok(Expression::Abs(argument)),
                 "sqrt" => Ok(Expression::Sqrt(argument)),
                 "round" => Ok(Expression::Round(argument)),
+                "sign" => Ok(Expression::Sign(argument)),
+                "log" => Ok(Expression::Log(argument)),
+                "log10" => Ok(Expression::Log10(argument)),
+                "exp" => Ok(Expression::Exp(argument)),
+                "ceil" => Ok(Expression::Rounding { mode: crate::cypher::ast::RoundingMode::Ceil, expression: argument }),
+                "floor" => Ok(Expression::Rounding { mode: crate::cypher::ast::RoundingMode::Floor, expression: argument }),
                 _ => Err(Error::UnsupportedQueryFeature(format!("function `{name}`"))),
             }
         }
@@ -2040,6 +2046,15 @@ mod tests {
             .expect("parse entity functions");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Id(_)));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::StartNode(_)));
+    }
+
+    #[test]
+    fn converts_numeric_functions() {
+        let query = parse_query("RETURN sign(-1) AS sign, floor(1.5) AS floor, log10(100) AS log")
+            .expect("parse numeric functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Sign(_))));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Rounding { .. })));
+        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Log10(_))));
     }
 
     #[test]
