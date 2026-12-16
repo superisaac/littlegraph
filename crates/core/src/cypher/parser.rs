@@ -1383,6 +1383,35 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 key: "__littlegraph_element_id".to_owned(),
             }))
         }
+        Expr::FunctionCall { name, arguments: FunctionArguments::Expressions(arguments), .. } => {
+            let name_lower = name.to_ascii_lowercase();
+            let [argument] = arguments.as_slice() else {
+                return Err(Error::UnsupportedQueryFeature(format!("function `{name}`")));
+            };
+            let argument = Box::new(convert_expression(argument.clone())?);
+            match name_lower.as_str() {
+                "tolower" => Ok(Expression::ToLower(argument)),
+                "toupper" => Ok(Expression::ToUpper(argument)),
+                "tostring" => Ok(Expression::ToString(argument)),
+                "tointeger" => Ok(Expression::ToInteger(argument)),
+                "tofloat" => Ok(Expression::ToFloat(argument)),
+                "toboolean" => Ok(Expression::ToBoolean(argument)),
+                "tostringornull" => Ok(Expression::ToStringOrNull(argument)),
+                "tointegerornull" => Ok(Expression::ToIntegerOrNull(argument)),
+                "tofloatornull" => Ok(Expression::ToFloatOrNull(argument)),
+                "tobooleanornull" => Ok(Expression::ToBooleanOrNull(argument)),
+                "isempty" => Ok(Expression::IsEmpty(argument)),
+                "head" => Ok(Expression::Head(argument)),
+                "last" => Ok(Expression::Last(argument)),
+                "tail" => Ok(Expression::Tail(argument)),
+                "size" => Ok(Expression::Size(argument)),
+                "reverse" => Ok(Expression::Reverse(argument)),
+                "abs" => Ok(Expression::Abs(argument)),
+                "sqrt" => Ok(Expression::Sqrt(argument)),
+                "round" => Ok(Expression::Round(argument)),
+                _ => Err(Error::UnsupportedQueryFeature(format!("function `{name}`"))),
+            }
+        }
         Expr::Property { base, key } => match *base {
             Expr::Variable(variable) => {
                 Ok(Expression::Operand(Operand::Property { variable, key }))
@@ -1832,6 +1861,14 @@ mod tests {
         let query = parse_query("MATCH (n) WHERE EXISTS { MATCH (n)-->(m) } RETURN n")
             .expect("parse EXISTS subquery");
         assert!(matches!(query.predicate, Some(Predicate::ExistsSubquery(_))));
+    }
+
+    #[test]
+    fn converts_scalar_function_expressions() {
+        let query = parse_query("RETURN toLower('Alice') AS name, size([1, 2]) AS count")
+            .expect("parse scalar functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::ToLower(_))));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Size(_))));
     }
 
     #[test]
