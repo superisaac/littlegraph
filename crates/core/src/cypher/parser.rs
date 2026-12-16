@@ -1216,6 +1216,45 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
         Expr::Variable(variable) => ReturnExpression::Variable(variable),
         Expr::FunctionCall {
             name,
+            distinct,
+            arguments: FunctionArguments::Wildcard,
+        } if name.eq_ignore_ascii_case("count") => {
+            if distinct { ReturnExpression::CountDistinctStar } else { ReturnExpression::CountStar }
+        }
+        Expr::FunctionCall {
+            name,
+            distinct,
+            arguments: FunctionArguments::Expressions(mut arguments),
+        } if matches!(name.to_ascii_lowercase().as_str(), "count" | "collect" | "sum" | "avg" | "min" | "max") && arguments.len() == 1 => {
+            let argument = arguments.remove(0);
+            let scalar = match argument {
+                Expr::Variable(variable) => match name.to_ascii_lowercase().as_str() {
+                    "count" => if distinct { ReturnExpression::CountDistinctVariable(variable) } else { ReturnExpression::CountVariable(variable) },
+                    "collect" => if distinct { ReturnExpression::CollectDistinctVariable(variable) } else { ReturnExpression::CollectVariable(variable) },
+                    _ => return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` on variable"))),
+                },
+                Expr::Property { base, key } => {
+                    let Expr::Variable(variable) = *base else { return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` target"))); };
+                    match name.to_ascii_lowercase().as_str() {
+                        "count" => if distinct { ReturnExpression::CountDistinctProperty { variable, key } } else { ReturnExpression::CountProperty { variable, key } },
+                        "collect" => if distinct { ReturnExpression::CollectDistinctProperty { variable, key } } else { ReturnExpression::CollectProperty { variable, key } },
+                        _ => return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` on property"))),
+                    }
+                }
+                expression => match name.to_ascii_lowercase().as_str() {
+                    "count" => if distinct { ReturnExpression::CountDistinctExpression(convert_expression(expression)?) } else { ReturnExpression::CountExpression(convert_expression(expression)?) },
+                    "collect" => if distinct { ReturnExpression::CollectDistinctExpression(convert_expression(expression)?) } else { ReturnExpression::CollectExpression(convert_expression(expression)?) },
+                    "sum" => ReturnExpression::SumExpression(convert_expression(expression)?),
+                    "avg" => ReturnExpression::AvgExpression(convert_expression(expression)?),
+                    "min" => ReturnExpression::MinExpression(convert_expression(expression)?),
+                    "max" => ReturnExpression::MaxExpression(convert_expression(expression)?),
+                    _ => unreachable!(),
+                },
+            };
+            scalar
+        }
+        Expr::FunctionCall {
+            name,
             arguments: FunctionArguments::Expressions(arguments),
             ..
         } if name.eq_ignore_ascii_case("elementId") => {
@@ -1930,6 +1969,14 @@ mod tests {
         let query = parse_query("RETURN coalesce(null, 'value') AS value")
             .expect("parse coalesce");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Coalesce(_))));
+    }
+
+    #[test]
+    fn converts_aggregate_projections() {
+        let query = parse_query("MATCH (n) RETURN count(n) AS total, collect(n) AS nodes")
+            .expect("parse aggregates");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::CountVariable(_)));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::CollectVariable(_)));
     }
 
     #[test]
