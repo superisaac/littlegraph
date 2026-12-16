@@ -1489,6 +1489,28 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                         .collect::<Result<Vec<_>>>()?,
                 ));
             }
+            if matches!(name_lower.as_str(), "radians" | "degrees" | "sin" | "cos" | "tan" | "cot" | "acos" | "asin" | "atan" | "haversin") && arguments.len() == 1 {
+                let argument = Box::new(convert_expression(arguments[0].clone())?);
+                return Ok(match name_lower.as_str() {
+                    "radians" => Expression::AngleConversion { mode: crate::cypher::ast::AngleConversionMode::Radians, expression: argument },
+                    "degrees" => Expression::AngleConversion { mode: crate::cypher::ast::AngleConversionMode::Degrees, expression: argument },
+                    "sin" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Sin, expression: argument },
+                    "cos" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Cos, expression: argument },
+                    "tan" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Tan, expression: argument },
+                    "cot" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Cot, expression: argument },
+                    "acos" => Expression::InverseTrigonometric { mode: crate::cypher::ast::InverseTrigonometricMode::Acos, expression: argument },
+                    "asin" => Expression::InverseTrigonometric { mode: crate::cypher::ast::InverseTrigonometricMode::Asin, expression: argument },
+                    "atan" => Expression::InverseTrigonometric { mode: crate::cypher::ast::InverseTrigonometricMode::Atan, expression: argument },
+                    "haversin" => Expression::Haversin(argument),
+                    _ => unreachable!(),
+                });
+            }
+            if name_lower == "atan2" && arguments.len() == 2 {
+                return Ok(Expression::Atan2 {
+                    y: Box::new(convert_expression(arguments[0].clone())?),
+                    x: Box::new(convert_expression(arguments[1].clone())?),
+                });
+            }
             let [argument] = arguments.as_slice() else {
                 return Err(Error::UnsupportedQueryFeature(format!("function `{name}`")));
             };
@@ -2055,6 +2077,15 @@ mod tests {
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Sign(_))));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Rounding { .. })));
         assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Log10(_))));
+    }
+
+    #[test]
+    fn converts_trigonometric_functions() {
+        let query = parse_query("RETURN sin(0) AS sine, radians(180) AS angle, atan2(1, 2) AS ratio")
+            .expect("parse trigonometric functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Trigonometric { .. })));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::AngleConversion { .. })));
+        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Atan2 { .. })));
     }
 
     #[test]
