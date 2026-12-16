@@ -47,7 +47,7 @@ active transaction with a queue of statements to replay at commit time.
 
 ### 2.2 Neo4j behavioral reference
 
-Use Neo4j `2026.06.0` in `vendors/neo4j` as a behavioral reference, especially:
+Use Neo4j `2026.11.0` in `vendors/neo4j` as a behavioral reference, especially:
 
 - `community/graphdb-api/src/main/java/org/neo4j/graphdb/GraphDatabaseService.java`
   for embedded database and transaction entry points;

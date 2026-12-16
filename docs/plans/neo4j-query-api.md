@@ -48,7 +48,7 @@ fabricate response metadata.
 
 ## 2. Neo4j Reference Sources
 
-Use Neo4j `2026.06.0` in `vendors/neo4j` as the compatibility reference:
+Use Neo4j `2026.11.0` in `vendors/neo4j` as the compatibility reference:
 
 - `community/server/src/main/java/org/neo4j/server/queryapi/QueryResource.java`
   for paths, methods, request validation, status codes, and content types;

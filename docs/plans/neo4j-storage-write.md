@@ -79,7 +79,7 @@ ID 分配、counts 更新到 journal 提交的主要纵向链路。阶段状态�
   多层 ID range tree 写入和 schema/index 维护。
 
 最新常规本地回归结果为 124 个 library tests 通过、7 个 ignored，CLI 2 个、API 19 个和
-openCypher compatibility 测试通过。2026-07-28 使用 Neo4j 2026.06.0 重新生成无 active
+openCypher compatibility 测试通过。2026-07-28 使用 Neo4j 2026.11.0 重新生成无 active
 schema record 的 aligned fixture 后，真实 store library tests 和 sparse relationship public API
 interop test 通过；relationship head/middle/tail、自环、批量删除、带 inline/dynamic 属性和
 dynamic labels 的 node DELETE 及 `DETACH DELETE` 通过 littlegraph 重开，并通过 Neo4j 完整

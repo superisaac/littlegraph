@@ -23,7 +23,7 @@ The current baseline has these properties.
   not imply that a query can be planned or executed.
 - The public documentation describes the current restrictions in
   `docs/unimplemented-syntax-features.md` and `docs/opencypher-unsupported.md`.
-- `vendors/neo4j` currently points to Neo4j `2026.06.0`. Its Cypher source has
+- `vendors/neo4j` currently points to Neo4j `2026.11.0`. Its Cypher source has
   separate Cypher 25 parser and AST-factory modules, version-aware semantic
   checks, and Cypher 25 tests. Those sources and tests are the compatibility
   oracle and must remain unmodified.
@@ -37,7 +37,7 @@ The initial source map is `vendors/neo4j/community/cypher/front-end/parser/v25`
 for the Cypher 25 grammar and AST factory,
 `vendors/neo4j/community/cypher/front-end/frontend` for version-aware semantic
 phases, and the corresponding `src/test` trees for boundary behavior. The
-current Neo4j root `pom.xml` identifies the checked-out vendor as `2026.06.0`.
+current Neo4j root `pom.xml` identifies the checked-out vendor as `2026.11.0`.
 These references are implementation inputs for the later work, not new runtime
 dependencies.
 
@@ -297,7 +297,7 @@ and any deliberate compatibility differences.
   concatenation.
 - The selected Neo4j revision and the exact executable feature set need review
   before implementation starts. The current repository only establishes
-  `2026.06.0` as the existing reference.
+  `2026.11.0` as the existing reference.
 
 ## Completion criteria
 

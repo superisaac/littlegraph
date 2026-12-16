@@ -22,7 +22,7 @@ openCypher 查询路径读取节点、标签、属性、关系及路径。
 
 实现以仓库中的 `vendors/neo4j` 为格式定义依据：
 
-- Neo4j 版本：`2026.06.0`
+- Neo4j 版本：`2026.11.0`
 - Git commit：`eccd584a64d468af3daeab421478fe78567c518f`
 - Record Storage Engine：
   `community/record-storage-engine`
@@ -232,7 +232,7 @@ Neo4j ID 与 littlegraph ID 的双向映射，保证 `external_id` 稳定。
 
 ### 6.3 Neo4j 互操作 fixture
 
-使用 vendored Neo4j `2026.06.0` 分别创建 `standard` 和 `aligned` 数据库 fixture。fixture
+使用 vendored Neo4j `2026.11.0` 分别创建 `standard` 和 `aligned` 数据库 fixture。fixture
 应包含：
 
 - 空数据库和有 ID 空洞的数据库。
