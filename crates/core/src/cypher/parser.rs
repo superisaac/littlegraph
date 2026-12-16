@@ -1502,6 +1502,23 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 "property access on a non-variable expression".to_string(),
             )),
         },
+        Expr::Subscript { base, index } => {
+            let Expr::Variable(variable) = *base else {
+                return Ok(Expression::ListIndex {
+                    value: Box::new(convert_expression(*base)?),
+                    index: Box::new(convert_expression(*index)?),
+                });
+            };
+            Ok(Expression::Operand(Operand::DynamicProperty {
+                variable,
+                key: Box::new(convert_expression(*index)?),
+            }))
+        }
+        Expr::Slice { base, start, end } => Ok(Expression::ListSlice {
+            value: Box::new(convert_expression(*base)?),
+            start: start.map(|value| convert_expression(*value)).transpose()?.map(Box::new),
+            end: end.map(|value| convert_expression(*value)).transpose()?.map(Box::new),
+        }),
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => Ok(Expression::Predicate(
             Box::new(convert_binary_predicate(op, *lhs, *rhs)?),
         )),
@@ -1977,6 +1994,14 @@ mod tests {
             .expect("parse aggregates");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::CountVariable(_)));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::CollectVariable(_)));
+    }
+
+    #[test]
+    fn converts_dynamic_property_and_list_access() {
+        let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
+            .expect("parse dynamic access");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Operand(Operand::DynamicProperty { .. }))));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::ListIndex { .. })));
     }
 
     #[test]
