@@ -1251,6 +1251,23 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             .map(|(key, value)| Ok((key, convert_expression(value)?)))
             .collect::<Result<BTreeMap<_, _>>>()
             .map(Expression::Map),
+        Expr::MapProjection { base, items } => {
+            let Expr::Variable(variable) = *base else {
+                return Err(Error::UnsupportedQueryFeature(
+                    "map projection on a non-variable expression".to_string(),
+                ));
+            };
+            let items = items
+                .into_iter()
+                .map(|item| match item {
+                    cypher_rs_zk::MapProjectionItem::AllProperties => Ok(crate::cypher::ast::MapProjectionItem::AllProperties),
+                    cypher_rs_zk::MapProjectionItem::Property(key) => Ok(crate::cypher::ast::MapProjectionItem::Property(key)),
+                    cypher_rs_zk::MapProjectionItem::Variable(name) => Ok(crate::cypher::ast::MapProjectionItem::Variable(name)),
+                    cypher_rs_zk::MapProjectionItem::Literal { key, value } => Ok(crate::cypher::ast::MapProjectionItem::Expression { key, expression: convert_expression(value)? }),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Expression::MapProjection { variable, items })
+        }
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
         Expr::ListComprehension { variable, source, predicate, projection } => {
@@ -1730,6 +1747,16 @@ mod tests {
         assert!(matches!(
             return_items(&query)[0].expression,
             ReturnExpression::Scalar(Expression::Case { .. })
+        ));
+    }
+
+    #[test]
+    fn converts_map_projection_expression() {
+        let query = parse_query("MATCH (n) RETURN n { .name, score: 1 } AS value")
+            .expect("parse map projection");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::MapProjection { .. })
         ));
     }
 
