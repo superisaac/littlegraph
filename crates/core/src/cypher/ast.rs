@@ -135,6 +135,7 @@ pub struct Query {
     pub finish: bool,
     pub next: bool,
     pub when: bool,
+    pub transaction_subqueries: Vec<TransactionSubquery>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -183,6 +184,18 @@ pub struct Query {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransactionSubquery {
+    pub concurrent: bool,
+    pub batch_size: Option<u64>,
+    pub batch_size_parameter: Option<String>,
+    pub concurrency: Option<u64>,
+    pub concurrency_parameter: Option<String>,
+    pub on_error: Option<String>,
+    pub status_variable: Option<String>,
+    pub disjoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

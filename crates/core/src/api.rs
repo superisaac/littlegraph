@@ -6902,6 +6902,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         finish: false,
         next: false,
         when: false,
+        transaction_subqueries: Vec::new(),
         has_initial_match: true,
         optional_match: first_match.optional_match,
         pattern: first_match.pattern.clone(),

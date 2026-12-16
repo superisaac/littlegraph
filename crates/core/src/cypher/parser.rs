@@ -15,7 +15,7 @@ use crate::cypher::ast::{
     ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
     CallSubquery, Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
     OrderDirection, OrderItem, Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield,
-    PropertyPredicate, Query, QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
+    PropertyPredicate, Query, QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, TransactionSubquery,
     ReturnItem, ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
     UnwindClause, WithProjection,
 };
@@ -551,6 +551,7 @@ struct QueryBuilder {
     finish: bool,
     next: bool,
     when: bool,
+    transaction_subqueries: Vec<TransactionSubquery>,
 }
 
 impl QueryBuilder {
@@ -570,6 +571,7 @@ impl QueryBuilder {
             && self.post_second_with_procedure_calls.is_empty()
             && !self.finish
             && !self.when
+            && self.transaction_subqueries.is_empty()
         {
             return Err(Error::Parse(
                 "RETURN clause is missing projection".to_string(),
@@ -592,6 +594,7 @@ impl QueryBuilder {
             finish: self.finish,
             next: self.next,
             when: self.when,
+            transaction_subqueries: self.transaction_subqueries,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -673,9 +676,20 @@ impl QueryBuilder {
             Clause::Call(clause) => self.push_procedure_call(clause),
             Clause::Subquery(clauses) => self.push_subquery(clauses, false),
             Clause::OptionalSubquery(clauses) => self.push_subquery(clauses, true),
-            Clause::SubqueryScope(_) | Clause::SubqueryInTransactions { .. } => Err(
-                Error::UnsupportedQueryFeature("transaction subqueries".to_string()),
-            ),
+            Clause::SubqueryScope(_) => Err(Error::UnsupportedQueryFeature("subquery scope".to_string())),
+            Clause::SubqueryInTransactions { concurrent, batch_size, batch_size_parameter, concurrency, concurrency_parameter, on_error, status_variable, disjoint, .. } => {
+                self.transaction_subqueries.push(TransactionSubquery {
+                    concurrent,
+                    batch_size,
+                    batch_size_parameter,
+                    concurrency,
+                    concurrency_parameter,
+                    on_error: on_error.map(|value| format!("{value:?}")),
+                    status_variable,
+                    disjoint: disjoint.map(|value| format!("{value:?}")),
+                });
+                Ok(())
+            }
             Clause::Use(expression) => self.push_use(expression),
             Clause::When(when) => self.push_when(when),
             Clause::Finish => self.push_finish(),
@@ -1568,6 +1582,18 @@ mod tests {
         let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value")
             .expect("parse WHEN");
         assert!(query.when);
+        assert!(crate::cypher::planner::plan(query).is_err());
+    }
+
+    #[test]
+    fn retains_transaction_subquery_options() {
+        let query = parse_query(
+            "CYPHER 25 UNWIND [1, 2] AS value CALL () { RETURN value } IN TRANSACTIONS OF 1 ROW",
+        )
+        .expect("parse transaction subquery");
+        assert_eq!(query.transaction_subqueries.len(), 1);
+        assert_eq!(query.transaction_subqueries[0].batch_size, Some(1));
+        assert!(!query.transaction_subqueries[0].concurrent);
         assert!(crate::cypher::planner::plan(query).is_err());
     }
 
