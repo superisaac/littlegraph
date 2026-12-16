@@ -13,7 +13,7 @@ use cypher_rs_zk::{
 
 use crate::cypher::ast::{
     ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
-    Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
+    CallSubquery, Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
     OrderDirection, OrderItem, Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield,
     PropertyPredicate, Query, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
     ReturnItem, ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
@@ -496,6 +496,8 @@ struct QueryBuilder {
     post_second_with_procedure_calls: Vec<ProcedureCall>,
     post_second_with_procedure_unwinds: Vec<UnwindClause>,
     post_second_with_procedure_matches: Vec<MatchClause>,
+    calls: Vec<CallSubquery>,
+    post_with_with_calls: Vec<CallSubquery>,
     with: Option<WithProjection>,
     with_predicate: Option<Predicate>,
     with_order_by: Vec<OrderItem>,
@@ -573,8 +575,8 @@ impl QueryBuilder {
             post_with_with_procedure_calls: self.post_second_with_procedure_calls,
             post_with_with_procedure_unwinds: self.post_second_with_procedure_unwinds,
             post_with_with_procedure_matches: self.post_second_with_procedure_matches,
-            post_with_with_calls: Vec::new(),
-            calls: Vec::new(),
+            post_with_with_calls: self.post_with_with_calls,
+            calls: self.calls,
             post_call_unwinds: Vec::new(),
             post_call_matches: Vec::new(),
             post_call_with: None,
@@ -621,9 +623,8 @@ impl QueryBuilder {
             Clause::Start(_) => Err(Error::UnsupportedQueryFeature("START".to_string())),
             Clause::LoadCsv(_) => Err(Error::UnsupportedQueryFeature("LOAD CSV".to_string())),
             Clause::Call(clause) => self.push_procedure_call(clause),
-            Clause::Subquery(_) | Clause::OptionalSubquery(_) => Err(
-                Error::UnsupportedQueryFeature("subqueries".to_string()),
-            ),
+            Clause::Subquery(clauses) => self.push_subquery(clauses, false),
+            Clause::OptionalSubquery(clauses) => self.push_subquery(clauses, true),
             Clause::SubqueryScope(_) | Clause::SubqueryInTransactions { .. } => Err(
                 Error::UnsupportedQueryFeature("transaction subqueries".to_string()),
             ),
@@ -864,6 +865,22 @@ impl QueryBuilder {
         Ok(())
     }
 
+    fn push_subquery(&mut self, clauses: Vec<Clause>, _optional: bool) -> Result<()> {
+        let (imports, body) = match clauses.split_first() {
+            Some((Clause::SubqueryScope(scope), body)) => (scope, body),
+            _ => (&cypher_rs_zk::SubqueryImports::All, clauses.as_slice()),
+        };
+        let nested = QueryBuilder::default().build(body.to_vec())?;
+        let call = query_to_call_subquery(nested, imports)?;
+        match self.scope {
+            Scope::Initial => self.calls.push(call),
+            Scope::AfterWith => self.post_with_with_calls.push(call),
+            Scope::AfterSecondWith => self.post_with_with_calls.push(call),
+            Scope::Returned => return Err(Error::Parse("subquery cannot appear after RETURN".to_string())),
+        }
+        Ok(())
+    }
+
     fn push_return(&mut self, clause: ReturnClause) -> Result<()> {
         if self.returns.is_some() {
             return Err(Error::Parse(
@@ -924,6 +941,46 @@ impl QueryBuilder {
         self.predicate_target = None;
         Ok(())
     }
+}
+
+fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports) -> Result<CallSubquery> {
+    let imports = match imports {
+        cypher_rs_zk::SubqueryImports::All => Vec::new(),
+        cypher_rs_zk::SubqueryImports::Named(names) => names.clone(),
+    };
+    Ok(CallSubquery {
+        imports,
+        predicate: query.predicate,
+        unwinds: query.unwinds,
+        matches: std::iter::once(MatchClause {
+            optional_match: query.optional_match,
+            pattern: query.pattern,
+            patterns: query.patterns,
+            predicate: None,
+        })
+        .filter(|clause| query.has_initial_match)
+        .chain(query.extra_matches)
+        .collect(),
+        post_match_unwinds: Vec::new(),
+        with: query.with,
+        with_predicate: query.with_predicate,
+        with_order_by: query.with_order_by,
+        with_skip: query.with_skip,
+        with_limit: query.with_limit,
+        post_with_unwinds: query.post_with_unwinds,
+        post_with_matches: query.post_with_matches,
+        post_with_with: query.post_with_with,
+        post_with_with_predicate: query.post_with_with_predicate,
+        post_with_with_order_by: query.post_with_with_order_by,
+        post_with_with_skip: query.post_with_with_skip,
+        post_with_with_limit: query.post_with_with_limit,
+        post_with_with_unwinds: query.post_with_with_unwinds,
+        post_with_with_matches: query.post_with_with_matches,
+        returns: query.returns,
+        order_by: query.order_by,
+        skip: query.skip,
+        limit: query.limit,
+    })
 }
 
 fn convert_match(clause: CypherMatchClause) -> Result<MatchClause> {
@@ -1335,6 +1392,20 @@ mod tests {
         assert!(matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star)));
         assert!(matches!(items.get(1).map(|item| &item.expression), Some(ReturnExpression::Scalar(Expression::Literal(_)))));
         assert_eq!(items.get(1).and_then(|item| item.alias.as_deref()), Some("seed"));
+    }
+
+    #[test]
+    fn parses_cypher25_subquery_into_existing_call_ir() {
+        let query = parse_query("CYPHER 25 CALL () { RETURN 1 AS value } RETURN value")
+            .expect("parse Cypher 25 subquery");
+        assert_eq!(query.calls.len(), 1);
+        assert!(query.calls[0].imports.is_empty());
+        assert_eq!(query.calls[0].returns, ReturnProjection::Items(vec![
+            crate::cypher::ast::ReturnItem {
+                expression: ReturnExpression::Scalar(Expression::Literal(crate::value::Value::Integer(1))),
+                alias: Some("value".to_string()),
+            }
+        ]));
     }
 
     #[test]
