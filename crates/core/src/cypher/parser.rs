@@ -44,7 +44,7 @@ fn build_statement(clauses: Vec<Clause>) -> Result<Statement> {
         .filter_map(|(index, clause)| {
             matches!(
                 clause,
-                Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_)
+                Clause::Create(_) | Clause::Insert(_) | Clause::Replace(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_)
             )
             .then_some(index)
         })
@@ -70,6 +70,8 @@ fn build_statement(clauses: Vec<Clause>) -> Result<Statement> {
 
     match write {
         Clause::Create(create) => build_create_statement(matches, create, trailing),
+        Clause::Insert(create) => build_create_statement(matches, create, trailing),
+        Clause::Replace(create) => build_create_statement(matches, create, trailing),
         Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
         Clause::Set(set) => build_set_statement(matches, set, trailing),
         Clause::Delete(delete) => build_delete_statement(matches, delete, trailing),
@@ -950,13 +952,13 @@ fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports)
     };
     Ok(CallSubquery {
         imports,
-        predicate: query.predicate,
+        predicate: None,
         unwinds: query.unwinds,
         matches: std::iter::once(MatchClause {
             optional_match: query.optional_match,
             pattern: query.pattern,
             patterns: query.patterns,
-            predicate: None,
+            predicate: query.predicate,
         })
         .filter(|clause| query.has_initial_match)
         .chain(query.extra_matches)

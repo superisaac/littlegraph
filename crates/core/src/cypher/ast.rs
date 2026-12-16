@@ -8,6 +8,8 @@ use crate::value::Value;
 pub enum Statement {
     Single(Query),
     Create(CreateStatement),
+    Insert(CreateStatement),
+    Replace(CreateStatement),
     CreateRelationship(CreateRelationshipStatement),
     Set(SetStatement),
     Foreach(ForeachStatement),

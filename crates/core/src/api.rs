@@ -492,6 +492,10 @@ impl Graph {
                 self.execute_plan(plan, params)
             }
             Statement::Create(create) => self.execute_create(create, params),
+            Statement::Insert(create) => self.execute_create(create, params),
+            Statement::Replace(_) => Err(Error::UnsupportedWriteQuery(
+                "REPLACE backend execution is not implemented".to_owned(),
+            )),
             Statement::CreateRelationship(create) => {
                 self.execute_create_relationship(create, params)
             }
