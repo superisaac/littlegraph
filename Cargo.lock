@@ -428,9 +428,9 @@ dependencies = [
 
 [[package]]
 name = "cypher-rs-zk"
-version = "1.1.0"
+version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c69d9df963c9a6c53436c39b51056cc96233c82363048b44fc14d4a013332dd8"
+checksum = "32c99f8aa55bfd413ddad7ac9e04d26349c3342f22b411dd1f3ac22db8145e32"
 dependencies = [
  "pest",
  "pest_derive",

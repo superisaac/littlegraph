@@ -604,6 +604,8 @@ impl QueryBuilder {
             Clause::Limit(expression) => self.push_row_count(expression, true),
             Clause::Unwind(clause) => self.push_unwind(clause),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
+            Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
+            Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
             Clause::Merge(_) => Err(Error::UnsupportedWriteQuery("MERGE".to_string())),
             Clause::Set(_) => Err(Error::UnsupportedWriteQuery("SET".to_string())),
             Clause::Remove(_) => Err(Error::UnsupportedWriteQuery("REMOVE".to_string())),
@@ -612,9 +614,24 @@ impl QueryBuilder {
             Clause::SchemaCommand(_) => Err(Error::UnsupportedQueryFeature(
                 "schema commands".to_string(),
             )),
+            Clause::AdminCommand(_) => Err(Error::UnsupportedQueryFeature(
+                "administration commands".to_string(),
+            )),
             Clause::Start(_) => Err(Error::UnsupportedQueryFeature("START".to_string())),
             Clause::LoadCsv(_) => Err(Error::UnsupportedQueryFeature("LOAD CSV".to_string())),
             Clause::Call(clause) => self.push_procedure_call(clause),
+            Clause::Subquery(_) | Clause::OptionalSubquery(_) => Err(
+                Error::UnsupportedQueryFeature("subqueries".to_string()),
+            ),
+            Clause::SubqueryScope(_) | Clause::SubqueryInTransactions { .. } => Err(
+                Error::UnsupportedQueryFeature("transaction subqueries".to_string()),
+            ),
+            Clause::Let(_) => Err(Error::UnsupportedQueryFeature("LET".to_string())),
+            Clause::Use(_) => Err(Error::UnsupportedQueryFeature("USE".to_string())),
+            Clause::When(_) => Err(Error::UnsupportedQueryFeature("WHEN".to_string())),
+            Clause::Finish => Err(Error::UnsupportedQueryFeature("FINISH".to_string())),
+            Clause::QueryBlock(_) => Err(Error::UnsupportedQueryFeature("query blocks".to_string())),
+            Clause::Next => Err(Error::UnsupportedQueryFeature("NEXT".to_string())),
             Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
         }
     }
