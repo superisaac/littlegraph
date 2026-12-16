@@ -174,6 +174,11 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
+    if query.graph_selection.is_some() {
+        return Err(Error::UnsupportedQueryFeature(
+            "USE graph selection execution".to_string(),
+        ));
+    }
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
     let match_bound_variables = collect_match_bound_variables(&pre_with_match_clauses)?;
     let unwind_bound_variables = plan_unwinds(&query.unwinds, &match_bound_variables)?;

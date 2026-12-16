@@ -131,6 +131,7 @@ pub struct UnionPart {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub options: QueryOptions,
+    pub graph_selection: Option<Expression>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,

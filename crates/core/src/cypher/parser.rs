@@ -518,6 +518,7 @@ struct QueryBuilder {
     skip: Option<RowCount>,
     limit: Option<RowCount>,
     predicate_target: Option<PredicateTarget>,
+    graph_selection: Option<Expression>,
 }
 
 impl QueryBuilder {
@@ -553,6 +554,7 @@ impl QueryBuilder {
 
         Ok(Query {
             options,
+            graph_selection: self.graph_selection,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -637,7 +639,7 @@ impl QueryBuilder {
             Clause::SubqueryScope(_) | Clause::SubqueryInTransactions { .. } => Err(
                 Error::UnsupportedQueryFeature("transaction subqueries".to_string()),
             ),
-            Clause::Use(_) => Err(Error::UnsupportedQueryFeature("USE".to_string())),
+            Clause::Use(expression) => self.push_use(expression),
             Clause::When(_) => Err(Error::UnsupportedQueryFeature("WHEN".to_string())),
             Clause::Finish => Err(Error::UnsupportedQueryFeature("FINISH".to_string())),
             Clause::QueryBlock(_) => Err(Error::UnsupportedQueryFeature("query blocks".to_string())),
@@ -871,6 +873,14 @@ impl QueryBuilder {
         }
         self.saw_procedure_call = false;
         self.predicate_target = Some(PredicateTarget::With(self.scope));
+        Ok(())
+    }
+
+    fn push_use(&mut self, expression: Expr) -> Result<()> {
+        if self.scope != Scope::Initial || self.graph_selection.is_some() {
+            return Err(Error::Parse("USE must be the first query clause".to_string()));
+        }
+        self.graph_selection = Some(convert_expression(expression)?);
         Ok(())
     }
 
@@ -1445,6 +1455,15 @@ mod tests {
         let admin_error = parse_query("CYPHER 25 SHOW DATABASES")
             .expect_err("administration execution is outside the graph query IR");
         assert!(admin_error.to_string().contains("administration commands"));
+    }
+
+    #[test]
+    fn preserves_use_graph_selection_until_planning() {
+        let query = parse_query("CYPHER 25 USE 'neo4j' RETURN 1 AS value")
+            .expect("parse USE");
+        assert!(query.graph_selection.is_some());
+        let error = crate::cypher::planner::plan(query).expect_err("USE needs a backend");
+        assert!(error.to_string().contains("USE graph selection"));
     }
 
     #[test]
