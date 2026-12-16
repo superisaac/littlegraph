@@ -29,6 +29,35 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
 
     let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
+    if query.clauses.iter().any(|clause| matches!(clause, Clause::Union(_))) {
+        let mut segments: Vec<Vec<Clause>> = vec![Vec::new()];
+        let mut union_all = Vec::new();
+        for clause in query.clauses {
+            if let Clause::Union(union) = clause {
+                union_all.push(union.all);
+                segments.push(Vec::new());
+            } else {
+                segments.last_mut().expect("union segment").push(clause);
+            }
+        }
+        let mut queries = segments
+            .into_iter()
+            .map(|segment| {
+                let statement = build_statement(segment, options.clone())?;
+                match statement {
+                    Statement::Single(query) => Ok(query),
+                    _ => Err(Error::UnsupportedQueryFeature("UNION write branches".to_string())),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = queries.remove(0);
+        let parts = queries
+            .into_iter()
+            .zip(union_all)
+            .map(|(query, all)| crate::cypher::ast::UnionPart { all, query })
+            .collect();
+        return Ok(Statement::Union { first, parts });
+    }
     build_statement(query.clauses, options)
 }
 
@@ -1484,6 +1513,18 @@ mod tests {
         assert!(query.finish);
         let error = crate::cypher::planner::plan(query).expect_err("FINISH needs an execution boundary");
         assert!(error.to_string().contains("FINISH execution"));
+    }
+
+    #[test]
+    fn parses_union_branches_into_statement_union() {
+        let statement = parse_statement("RETURN 1 AS value UNION ALL RETURN 2 AS value")
+            .expect("parse UNION");
+        let Statement::Union { first, parts } = statement else {
+            panic!("expected UNION statement");
+        };
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].all);
+        assert_eq!(first.options, crate::cypher::ast::QueryOptions::default());
     }
 
     #[test]
