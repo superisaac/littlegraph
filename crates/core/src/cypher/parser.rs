@@ -549,6 +549,7 @@ struct QueryBuilder {
     predicate_target: Option<PredicateTarget>,
     graph_selection: Option<Expression>,
     finish: bool,
+    next: bool,
 }
 
 impl QueryBuilder {
@@ -587,6 +588,7 @@ impl QueryBuilder {
             options,
             graph_selection: self.graph_selection,
             finish: self.finish,
+            next: self.next,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -675,7 +677,7 @@ impl QueryBuilder {
             Clause::When(_) => Err(Error::UnsupportedQueryFeature("WHEN".to_string())),
             Clause::Finish => self.push_finish(),
             Clause::QueryBlock(_) => Err(Error::UnsupportedQueryFeature("query blocks".to_string())),
-            Clause::Next => Err(Error::UnsupportedQueryFeature("NEXT".to_string())),
+            Clause::Next => self.push_next(),
             Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
         }
     }
@@ -921,6 +923,16 @@ impl QueryBuilder {
             return Err(Error::Parse("FINISH must terminate a query once".to_string()));
         }
         self.finish = true;
+        Ok(())
+    }
+
+    fn push_next(&mut self) -> Result<()> {
+        if self.scope != Scope::Returned || self.next {
+            return Err(Error::Parse("NEXT must follow a completed query segment".to_string()));
+        }
+        self.next = true;
+        self.returns = None;
+        self.scope = Scope::Initial;
         Ok(())
     }
 
@@ -1514,6 +1526,15 @@ mod tests {
         assert!(query.finish);
         let error = crate::cypher::planner::plan(query).expect_err("FINISH needs an execution boundary");
         assert!(error.to_string().contains("FINISH execution"));
+    }
+
+    #[test]
+    fn preserves_next_segment_boundary_until_planning() {
+        let query = parse_query("CYPHER 25 RETURN 1 AS value NEXT RETURN value")
+            .expect("parse NEXT");
+        assert!(query.next);
+        let error = crate::cypher::planner::plan(query).expect_err("NEXT needs segment execution");
+        assert!(error.to_string().contains("NEXT query segments"));
     }
 
     #[test]
