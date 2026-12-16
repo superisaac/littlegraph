@@ -1265,6 +1265,22 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             };
             ReturnExpression::ElementId(variable.clone())
         }
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } if matches!(name.to_ascii_lowercase().as_str(), "labels" | "type" | "properties" | "keys") => {
+            let [Expr::Variable(variable)] = arguments.as_slice() else {
+                return Err(Error::Validation(format!("{name}() requires one variable")));
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "labels" => ReturnExpression::Labels(variable.clone()),
+                "type" => ReturnExpression::Type(variable.clone()),
+                "properties" => ReturnExpression::Properties(variable.clone()),
+                "keys" => ReturnExpression::Keys(variable.clone()),
+                _ => unreachable!(),
+            }
+        }
         Expr::Property { base, key } => match *base {
             Expr::Variable(variable) => ReturnExpression::Property { variable, key },
             base => ReturnExpression::Scalar(convert_expression(Expr::Property {
@@ -2002,6 +2018,14 @@ mod tests {
             .expect("parse dynamic access");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Operand(Operand::DynamicProperty { .. }))));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::ListIndex { .. })));
+    }
+
+    #[test]
+    fn converts_graph_metadata_functions() {
+        let query = parse_query("MATCH (n) RETURN labels(n) AS labels, properties(n) AS props")
+            .expect("parse graph metadata functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Labels(_)));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Properties(_)));
     }
 
     #[test]
