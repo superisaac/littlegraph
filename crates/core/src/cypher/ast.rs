@@ -233,6 +233,7 @@ pub struct UnwindClause {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallSubquery {
+    pub optional: bool,
     pub imports: Vec<String>,
     pub predicate: Option<Predicate>,
     pub unwinds: Vec<UnwindClause>,

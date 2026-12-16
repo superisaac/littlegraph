@@ -1024,6 +1024,7 @@ fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports)
         cypher_rs_zk::SubqueryImports::Named(names) => names.clone(),
     };
     Ok(CallSubquery {
+        optional: false,
         imports,
         predicate: None,
         unwinds: query.unwinds,
