@@ -1268,6 +1268,24 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     .unwrap_or_else(|| Box::new(Expression::Operand(Operand::Variable(variable.clone())))),
             })
         }
+        Expr::CollectionPredicate { kind, variable, source, predicate } => {
+            let mode = match kind {
+                cypher_rs_zk::CollectionPredicateKind::All => crate::cypher::ast::ListPredicateMode::All,
+                cypher_rs_zk::CollectionPredicateKind::Any => crate::cypher::ast::ListPredicateMode::Any,
+                cypher_rs_zk::CollectionPredicateKind::None => crate::cypher::ast::ListPredicateMode::None,
+                cypher_rs_zk::CollectionPredicateKind::Single => crate::cypher::ast::ListPredicateMode::Single,
+            };
+            let predicate = predicate
+                .map(|value| convert_predicate(*value))
+                .transpose()?
+                .unwrap_or(Predicate::Boolean(Expression::Literal(Value::Boolean(true))));
+            Ok(Expression::ListPredicate {
+                mode,
+                variable,
+                list: Box::new(convert_expression(*source)?),
+                predicate: Box::new(predicate),
+            })
+        }
         Expr::FunctionCall {
             name,
             arguments: FunctionArguments::Expressions(arguments),
@@ -1650,6 +1668,16 @@ mod tests {
         assert!(matches!(
             return_items(&query)[0].expression,
             ReturnExpression::Scalar(Expression::ListComprehension { .. })
+        ));
+    }
+
+    #[test]
+    fn converts_collection_predicate_expression() {
+        let query = parse_query("RETURN all(x IN [1, 2] WHERE x > 0) AS valid")
+            .expect("parse collection predicate");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::ListPredicate { .. })
         ));
     }
 
