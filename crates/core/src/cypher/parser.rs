@@ -1385,6 +1385,41 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
         }
         Expr::FunctionCall { name, arguments: FunctionArguments::Expressions(arguments), .. } => {
             let name_lower = name.to_ascii_lowercase();
+            if name_lower == "range" && (2..=3).contains(&arguments.len()) {
+                let mut values = arguments.into_iter().map(convert_expression);
+                let start = Box::new(values.next().expect("range start")?);
+                let end = Box::new(values.next().expect("range end")?);
+                let step = values.next().map(|value| value.map(Box::new)).transpose()?;
+                return Ok(Expression::Range { start, end, step });
+            }
+            if name_lower == "substring" && (2..=3).contains(&arguments.len()) {
+                let mut values = arguments.into_iter().map(convert_expression);
+                let value = Box::new(values.next().expect("substring value")?);
+                let start = Box::new(values.next().expect("substring start")?);
+                let length = values.next().map(|value| value.map(Box::new)).transpose()?;
+                return Ok(Expression::Substring { value, start, length });
+            }
+            if name_lower == "replace" && arguments.len() == 3 {
+                let mut values = arguments.into_iter().map(convert_expression);
+                return Ok(Expression::Replace {
+                    value: Box::new(values.next().expect("replace value")?),
+                    search: Box::new(values.next().expect("replace search")?),
+                    replacement: Box::new(values.next().expect("replace replacement")?),
+                });
+            }
+            if name_lower == "split" && arguments.len() == 2 {
+                let mut values = arguments.into_iter().map(convert_expression);
+                return Ok(Expression::Split {
+                    value: Box::new(values.next().expect("split value")?),
+                    delimiter: Box::new(values.next().expect("split delimiter")?),
+                });
+            }
+            if name_lower == "pi" && arguments.is_empty() {
+                return Ok(Expression::Pi);
+            }
+            if name_lower == "e" && arguments.is_empty() {
+                return Ok(Expression::E);
+            }
             let [argument] = arguments.as_slice() else {
                 return Err(Error::UnsupportedQueryFeature(format!("function `{name}`")));
             };
@@ -1869,6 +1904,17 @@ mod tests {
             .expect("parse scalar functions");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::ToLower(_))));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Size(_))));
+    }
+
+    #[test]
+    fn converts_range_string_and_constant_functions() {
+        let query = parse_query(
+            "RETURN range(1, 3) AS numbers, substring('abcd', 1, 2) AS text, pi() AS circle",
+        )
+        .expect("parse scalar functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Range { .. })));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Substring { .. })));
+        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Pi)));
     }
 
     #[test]
