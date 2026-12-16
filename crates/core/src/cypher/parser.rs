@@ -15,7 +15,7 @@ use crate::cypher::ast::{
     ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
     CallSubquery, Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
     OrderDirection, OrderItem, Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield,
-    PropertyPredicate, Query, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
+    PropertyPredicate, Query, QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
     ReturnItem, ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
     UnwindClause, WithProjection,
 };
@@ -28,16 +28,18 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
     }
 
     let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
-    build_statement(query.clauses)
+    let options = convert_query_options(&query.options)?;
+    build_statement(query.clauses, options)
 }
 
 #[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
     let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
-    QueryBuilder::default().build(query.clauses)
+    let options = convert_query_options(&query.options)?;
+    QueryBuilder::default().build_with_options(query.clauses, options)
 }
 
-fn build_statement(clauses: Vec<Clause>) -> Result<Statement> {
+fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
     let write_indexes = clauses
         .iter()
         .enumerate()
@@ -52,7 +54,7 @@ fn build_statement(clauses: Vec<Clause>) -> Result<Statement> {
 
     let Some(&write_index) = write_indexes.first() else {
         return QueryBuilder::default()
-            .build(clauses)
+            .build_with_options(clauses, options)
             .map(Statement::Single);
     };
     if write_indexes.len() != 1 {
@@ -520,6 +522,10 @@ struct QueryBuilder {
 
 impl QueryBuilder {
     fn build(mut self, clauses: Vec<Clause>) -> Result<Query> {
+        self.build_with_options(clauses, QueryOptions::default())
+    }
+
+    fn build_with_options(mut self, clauses: Vec<Clause>, options: QueryOptions) -> Result<Query> {
         for clause in clauses {
             self.push(clause)?;
         }
@@ -546,6 +552,7 @@ impl QueryBuilder {
             .unwrap_or_else(empty_match_clause);
 
         Ok(Query {
+            options,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -943,6 +950,22 @@ impl QueryBuilder {
         self.predicate_target = None;
         Ok(())
     }
+}
+
+fn convert_query_options(options: &[cypher_rs_zk::QueryOption]) -> Result<QueryOptions> {
+    let mut converted = QueryOptions::default();
+    for option in options {
+        match option {
+            cypher_rs_zk::QueryOption::Explain => converted.explain = true,
+            cypher_rs_zk::QueryOption::Profile => converted.profile = true,
+            cypher_rs_zk::QueryOption::Cypher { version, settings } => {
+                converted.cypher_version = version.clone();
+                converted.settings.extend(settings.iter().cloned());
+            }
+            cypher_rs_zk::QueryOption::UsingPeriodicCommit { .. } => {}
+        }
+    }
+    Ok(converted)
 }
 
 fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports) -> Result<CallSubquery> {
@@ -1394,6 +1417,7 @@ mod tests {
         assert!(matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star)));
         assert!(matches!(items.get(1).map(|item| &item.expression), Some(ReturnExpression::Scalar(Expression::Literal(_)))));
         assert_eq!(items.get(1).and_then(|item| item.alias.as_deref()), Some("seed"));
+        assert_eq!(query.options.cypher_version.as_deref(), Some("25"));
     }
 
     #[test]

@@ -130,6 +130,7 @@ pub struct UnionPart {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
+    pub options: QueryOptions,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -178,6 +179,14 @@ pub struct Query {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryOptions {
+    pub cypher_version: Option<String>,
+    pub explain: bool,
+    pub profile: bool,
+    pub settings: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

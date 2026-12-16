@@ -6897,6 +6897,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         .cloned()
         .ok_or_else(|| Error::Parse("write statement is missing MATCH".to_string()))?;
     Ok(Query {
+        options: crate::cypher::ast::QueryOptions::default(),
         has_initial_match: true,
         optional_match: first_match.optional_match,
         pattern: first_match.pattern.clone(),
