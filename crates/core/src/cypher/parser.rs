@@ -1286,6 +1286,48 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 predicate: Box::new(predicate),
             })
         }
+        Expr::Case { operand, alternatives, else_expr } => {
+            if let Some(operand) = operand {
+                let alternatives = alternatives
+                    .into_iter()
+                    .map(|alternative| {
+                        Ok(crate::cypher::ast::SimpleCaseAlternative {
+                            value: convert_expression(alternative.when)?,
+                            expression: convert_expression(alternative.then)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Expression::SimpleCase {
+                    operand: Box::new(convert_expression(*operand)?),
+                    alternatives,
+                    else_expression: Box::new(
+                        else_expr
+                            .map(|value| convert_expression(*value))
+                            .transpose()?
+                            .unwrap_or(Expression::Literal(Value::Null)),
+                    ),
+                })
+            } else {
+                let alternatives = alternatives
+                    .into_iter()
+                    .map(|alternative| {
+                        Ok(crate::cypher::ast::CaseAlternative {
+                            predicate: convert_predicate(alternative.when)?,
+                            expression: convert_expression(alternative.then)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Expression::Case {
+                    alternatives,
+                    else_expression: Box::new(
+                        else_expr
+                            .map(|value| convert_expression(*value))
+                            .transpose()?
+                            .unwrap_or(Expression::Literal(Value::Null)),
+                    ),
+                })
+            }
+        }
         Expr::FunctionCall {
             name,
             arguments: FunctionArguments::Expressions(arguments),
@@ -1678,6 +1720,16 @@ mod tests {
         assert!(matches!(
             return_items(&query)[0].expression,
             ReturnExpression::Scalar(Expression::ListPredicate { .. })
+        ));
+    }
+
+    #[test]
+    fn converts_case_expression() {
+        let query = parse_query("RETURN CASE WHEN true THEN 1 ELSE 0 END AS value")
+            .expect("parse CASE");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Case { .. })
         ));
     }
 
