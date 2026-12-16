@@ -1269,7 +1269,7 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             name,
             arguments: FunctionArguments::Expressions(arguments),
             ..
-        } if matches!(name.to_ascii_lowercase().as_str(), "labels" | "type" | "properties" | "keys") => {
+        } if matches!(name.to_ascii_lowercase().as_str(), "labels" | "type" | "properties" | "keys" | "id" | "startnode" | "endnode" | "nodes" | "relationships" | "length") => {
             let [Expr::Variable(variable)] = arguments.as_slice() else {
                 return Err(Error::Validation(format!("{name}() requires one variable")));
             };
@@ -1278,6 +1278,12 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
                 "type" => ReturnExpression::Type(variable.clone()),
                 "properties" => ReturnExpression::Properties(variable.clone()),
                 "keys" => ReturnExpression::Keys(variable.clone()),
+                "id" => ReturnExpression::Id(variable.clone()),
+                "startnode" => ReturnExpression::StartNode(variable.clone()),
+                "endnode" => ReturnExpression::EndNode(variable.clone()),
+                "nodes" => ReturnExpression::Nodes(variable.clone()),
+                "relationships" => ReturnExpression::Relationships(variable.clone()),
+                "length" => ReturnExpression::Length(variable.clone()),
                 _ => unreachable!(),
             }
         }
@@ -2026,6 +2032,14 @@ mod tests {
             .expect("parse graph metadata functions");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Labels(_)));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Properties(_)));
+    }
+
+    #[test]
+    fn converts_entity_access_functions() {
+        let query = parse_query("MATCH (n)-[r]->(m) RETURN id(n) AS id, startNode(r) AS start")
+            .expect("parse entity functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Id(_)));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::StartNode(_)));
     }
 
     #[test]
