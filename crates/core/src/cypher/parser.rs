@@ -552,6 +552,8 @@ struct QueryBuilder {
     next: bool,
     when: bool,
     transaction_subqueries: Vec<TransactionSubquery>,
+    schema_commands: Vec<String>,
+    admin_commands: Vec<String>,
 }
 
 impl QueryBuilder {
@@ -572,6 +574,8 @@ impl QueryBuilder {
             && !self.finish
             && !self.when
             && self.transaction_subqueries.is_empty()
+            && self.schema_commands.is_empty()
+            && self.admin_commands.is_empty()
         {
             return Err(Error::Parse(
                 "RETURN clause is missing projection".to_string(),
@@ -595,6 +599,8 @@ impl QueryBuilder {
             next: self.next,
             when: self.when,
             transaction_subqueries: self.transaction_subqueries,
+            schema_commands: self.schema_commands,
+            admin_commands: self.admin_commands,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -665,12 +671,14 @@ impl QueryBuilder {
             Clause::Remove(_) => Err(Error::UnsupportedWriteQuery("REMOVE".to_string())),
             Clause::Delete(_) => Err(Error::UnsupportedWriteQuery("DELETE".to_string())),
             Clause::Foreach(_) => Err(Error::UnsupportedWriteQuery("FOREACH".to_string())),
-            Clause::SchemaCommand(_) => Err(Error::UnsupportedQueryFeature(
-                "schema commands".to_string(),
-            )),
-            Clause::AdminCommand(_) => Err(Error::UnsupportedQueryFeature(
-                "administration commands".to_string(),
-            )),
+            Clause::SchemaCommand(command) => {
+                self.schema_commands.push(format!("{command:?}"));
+                Ok(())
+            }
+            Clause::AdminCommand(command) => {
+                self.admin_commands.push(format!("{command:?}"));
+                Ok(())
+            }
             Clause::Start(_) => Err(Error::UnsupportedQueryFeature("START".to_string())),
             Clause::LoadCsv(_) => Err(Error::UnsupportedQueryFeature("LOAD CSV".to_string())),
             Clause::Call(clause) => self.push_procedure_call(clause),
@@ -1524,15 +1532,16 @@ mod tests {
 
     #[test]
     fn reports_schema_and_admin_boundaries_after_cypher25_upgrade() {
-        let schema_error = parse_query(
+        let schema = parse_query(
             "CYPHER 25 CREATE VECTOR INDEX movie_embedding FOR (m:Movie) ON (m.embedding)",
         )
-        .expect_err("schema execution is outside the graph query IR");
-        assert!(schema_error.to_string().contains("schema commands"));
+        .expect("schema AST");
+        let schema_error = crate::cypher::planner::plan(schema).expect_err("schema execution is outside the graph query IR");
+        assert!(schema_error.to_string().contains("schema command execution"));
 
-        let admin_error = parse_query("CYPHER 25 SHOW DATABASES")
-            .expect_err("administration execution is outside the graph query IR");
-        assert!(admin_error.to_string().contains("administration commands"));
+        let admin = parse_query("CYPHER 25 SHOW DATABASES").expect("administration AST");
+        let admin_error = crate::cypher::planner::plan(admin).expect_err("administration execution is outside the graph query IR");
+        assert!(admin_error.to_string().contains("administration command execution"));
     }
 
     #[test]
@@ -1595,6 +1604,20 @@ mod tests {
         assert_eq!(query.transaction_subqueries[0].batch_size, Some(1));
         assert!(!query.transaction_subqueries[0].concurrent);
         assert!(crate::cypher::planner::plan(query).is_err());
+    }
+
+    #[test]
+    fn retains_schema_and_admin_commands_in_query_ast() {
+        let schema = parse_query(
+            "CYPHER 25 CREATE VECTOR INDEX movie_embedding FOR (m:Movie) ON (m.embedding)",
+        )
+        .expect("parse schema command");
+        assert_eq!(schema.schema_commands.len(), 1);
+        assert!(crate::cypher::planner::plan(schema).is_err());
+
+        let admin = parse_query("CYPHER 25 SHOW DATABASES").expect("parse admin command");
+        assert_eq!(admin.admin_commands.len(), 1);
+        assert!(crate::cypher::planner::plan(admin).is_err());
     }
 
     #[test]

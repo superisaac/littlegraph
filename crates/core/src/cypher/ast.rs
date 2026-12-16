@@ -136,6 +136,8 @@ pub struct Query {
     pub next: bool,
     pub when: bool,
     pub transaction_subqueries: Vec<TransactionSubquery>,
+    pub schema_commands: Vec<String>,
+    pub admin_commands: Vec<String>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,

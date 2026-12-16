@@ -200,6 +200,16 @@ pub fn plan(query: Query) -> Result<Plan> {
             "transaction subquery execution".to_string(),
         ));
     }
+    if !query.schema_commands.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "schema command execution".to_string(),
+        ));
+    }
+    if !query.admin_commands.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "administration command execution".to_string(),
+        ));
+    }
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
     let match_bound_variables = collect_match_bound_variables(&pre_with_match_clauses)?;
     let unwind_bound_variables = plan_unwinds(&query.unwinds, &match_bound_variables)?;
