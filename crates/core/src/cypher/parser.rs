@@ -1644,6 +1644,16 @@ mod tests {
     }
 
     #[test]
+    fn converts_list_comprehension_expression() {
+        let query = parse_query("RETURN [x IN [1, 2] | x + 1] AS values")
+            .expect("parse list comprehension");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::ListComprehension { .. })
+        ));
+    }
+
+    #[test]
     fn parses_remove_with_return_projection() {
         let Statement::Remove(remove) =
             parse_statement("MATCH (n:User) REMOVE n.active RETURN n.active")
