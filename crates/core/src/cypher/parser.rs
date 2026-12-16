@@ -1279,6 +1279,18 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 projection: Box::new(convert_expression(*projection)?),
             })
         }
+        Expr::Reduce { accumulator, initial, variable, source, expression } => {
+            let expression = expression.ok_or_else(|| {
+                Error::Parse("REDUCE expression is missing its body".to_string())
+            })?;
+            Ok(Expression::Reduce {
+                accumulator,
+                initial: Box::new(convert_expression(*initial)?),
+                variable,
+                list: Box::new(convert_expression(*source)?),
+                expression: Box::new(convert_expression(*expression)?),
+            })
+        }
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
         Expr::ListComprehension { variable, source, predicate, projection } => {
@@ -1779,6 +1791,22 @@ mod tests {
             return_items(&query)[0].expression,
             ReturnExpression::Scalar(Expression::PatternComprehension { .. })
         ));
+    }
+
+    #[test]
+    fn converts_reduce_expression() {
+        let query = parse_query("RETURN reduce(total = 0, x IN [1, 2] | total + x) AS total")
+            .expect("parse REDUCE");
+        let ReturnExpression::Scalar(Expression::Reduce {
+            accumulator,
+            variable,
+            ..
+        }) = &return_items(&query)[0].expression
+        else {
+            panic!("expected REDUCE expression");
+        };
+        assert_eq!(accumulator, "total");
+        assert_eq!(variable, "x");
     }
 
     #[test]
