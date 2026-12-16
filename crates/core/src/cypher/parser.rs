@@ -1424,6 +1424,24 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
 
 fn convert_predicate(expression: Expr) -> Result<Predicate> {
     match expression {
+        Expr::Subquery {
+            kind: cypher_rs_zk::SubqueryExprKind::Exists,
+            clauses,
+        } => {
+            let mut matches = Vec::new();
+            for clause in clauses {
+                match clause {
+                    Clause::Match(clause) => matches.push(convert_match(clause)?),
+                    Clause::Where(expression) => {
+                        let predicate = convert_predicate(expression)?;
+                        let target = matches.last_mut().ok_or_else(|| Error::Parse("EXISTS WHERE requires MATCH".to_string()))?;
+                        target.predicate = Some(predicate);
+                    }
+                    _ => return Err(Error::UnsupportedQueryFeature("EXISTS subquery clause".to_string())),
+                }
+            }
+            Ok(Predicate::ExistsSubquery(matches))
+        }
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => {
             convert_binary_predicate(op, *lhs, *rhs)
         }
@@ -1807,6 +1825,13 @@ mod tests {
         };
         assert_eq!(accumulator, "total");
         assert_eq!(variable, "x");
+    }
+
+    #[test]
+    fn converts_exists_subquery_predicate() {
+        let query = parse_query("MATCH (n) WHERE EXISTS { MATCH (n)-->(m) } RETURN n")
+            .expect("parse EXISTS subquery");
+        assert!(matches!(query.predicate, Some(Predicate::ExistsSubquery(_))));
     }
 
     #[test]
