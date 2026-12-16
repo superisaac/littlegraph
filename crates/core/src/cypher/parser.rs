@@ -550,6 +550,7 @@ struct QueryBuilder {
     graph_selection: Option<Expression>,
     finish: bool,
     next: bool,
+    when: bool,
 }
 
 impl QueryBuilder {
@@ -568,6 +569,7 @@ impl QueryBuilder {
             && self.post_with_procedure_calls.is_empty()
             && self.post_second_with_procedure_calls.is_empty()
             && !self.finish
+            && !self.when
         {
             return Err(Error::Parse(
                 "RETURN clause is missing projection".to_string(),
@@ -589,6 +591,7 @@ impl QueryBuilder {
             graph_selection: self.graph_selection,
             finish: self.finish,
             next: self.next,
+            when: self.when,
             has_initial_match,
             optional_match: first_match.optional_match,
             pattern: first_match.pattern,
@@ -674,7 +677,7 @@ impl QueryBuilder {
                 Error::UnsupportedQueryFeature("transaction subqueries".to_string()),
             ),
             Clause::Use(expression) => self.push_use(expression),
-            Clause::When(_) => Err(Error::UnsupportedQueryFeature("WHEN".to_string())),
+            Clause::When(when) => self.push_when(when),
             Clause::Finish => self.push_finish(),
             Clause::QueryBlock(_) => Err(Error::UnsupportedQueryFeature("query blocks".to_string())),
             Clause::Next => self.push_next(),
@@ -936,13 +939,21 @@ impl QueryBuilder {
         Ok(())
     }
 
+    fn push_when(&mut self, _when: cypher_rs_zk::WhenClause) -> Result<()> {
+        if self.when || self.scope == Scope::Returned {
+            return Err(Error::Parse("WHEN must occur once before RETURN".to_string()));
+        }
+        self.when = true;
+        Ok(())
+    }
+
     fn push_subquery(&mut self, clauses: Vec<Clause>, _optional: bool) -> Result<()> {
         let (imports, body) = match clauses.split_first() {
             Some((Clause::SubqueryScope(scope), body)) => (scope, body),
             _ => (&cypher_rs_zk::SubqueryImports::All, clauses.as_slice()),
         };
         let nested = QueryBuilder::default().build(body.to_vec())?;
-        let call = query_to_call_subquery(nested, imports)?;
+        let call = query_to_call_subquery(nested, imports, _optional)?;
         match self.scope {
             Scope::Initial => self.calls.push(call),
             Scope::AfterWith => self.post_with_with_calls.push(call),
@@ -1030,13 +1041,13 @@ fn convert_query_options(options: &[cypher_rs_zk::QueryOption]) -> Result<QueryO
     Ok(converted)
 }
 
-fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports) -> Result<CallSubquery> {
+fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports, optional: bool) -> Result<CallSubquery> {
     let imports = match imports {
         cypher_rs_zk::SubqueryImports::All => Vec::new(),
         cypher_rs_zk::SubqueryImports::Named(names) => names.clone(),
     };
     Ok(CallSubquery {
-        optional: false,
+        optional,
         imports,
         predicate: None,
         unwinds: query.unwinds,
@@ -1547,6 +1558,17 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert!(parts[0].all);
         assert_eq!(first.options, crate::cypher::ast::QueryOptions::default());
+    }
+
+    #[test]
+    fn retains_optional_call_and_when_boundaries() {
+        let query = parse_query("CYPHER 25 OPTIONAL CALL () { RETURN 1 AS value } RETURN value")
+            .expect("parse OPTIONAL CALL");
+        assert!(query.calls[0].optional);
+        let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value")
+            .expect("parse WHEN");
+        assert!(query.when);
+        assert!(crate::cypher::planner::plan(query).is_err());
     }
 
     #[test]

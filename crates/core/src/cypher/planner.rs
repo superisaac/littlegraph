@@ -156,6 +156,7 @@ pub struct PlannedWithProjection {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedCallSubquery {
+    pub optional: bool,
     pub imports: Vec<String>,
     pub predicate: Option<Predicate>,
     pub unwinds: Vec<UnwindClause>,
@@ -187,6 +188,11 @@ pub fn plan(query: Query) -> Result<Plan> {
     if query.next {
         return Err(Error::UnsupportedQueryFeature(
             "NEXT query segments".to_string(),
+        ));
+    }
+    if query.when {
+        return Err(Error::UnsupportedQueryFeature(
+            "WHEN conditional queries".to_string(),
         ));
     }
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
@@ -608,6 +614,7 @@ fn plan_call_subqueries(
         }
 
         planned_calls.push(PlannedCallSubquery {
+            optional: call.optional,
             imports: call.imports.clone(),
             predicate: call.predicate.clone(),
             unwinds: call.unwinds.clone(),

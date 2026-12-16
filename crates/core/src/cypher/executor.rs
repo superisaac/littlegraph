@@ -620,6 +620,9 @@ fn apply_call_subquery(
         apply_row_skip(storage, &mut call_rows, call.skip.as_ref(), params)?;
         apply_row_limit(storage, &mut call_rows, call.limit.as_ref(), params)?;
 
+        if call.optional && call_rows.is_empty() {
+            output_rows.push(row.clone());
+        }
         for call_row in call_rows {
             storage.check_query_control()?;
             let mut output_row = row.clone();

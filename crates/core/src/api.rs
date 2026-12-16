@@ -6901,6 +6901,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         graph_selection: None,
         finish: false,
         next: false,
+        when: false,
         has_initial_match: true,
         optional_match: first_match.optional_match,
         pattern: first_match.pattern.clone(),

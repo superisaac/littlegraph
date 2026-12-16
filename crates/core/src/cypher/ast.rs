@@ -134,6 +134,7 @@ pub struct Query {
     pub graph_selection: Option<Expression>,
     pub finish: bool,
     pub next: bool,
+    pub when: bool,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
