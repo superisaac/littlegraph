@@ -598,6 +598,7 @@ impl QueryBuilder {
             Clause::Match(clause) => self.push_match(clause),
             Clause::Where(expression) => self.push_where(expression),
             Clause::With(clause) => self.push_with(clause),
+            Clause::Let(items) => self.push_let(items),
             Clause::Return(clause) => self.push_return(clause),
             Clause::OrderBy(items) => self.push_order_by(items),
             Clause::Skip(expression) => self.push_row_count(expression, false),
@@ -626,7 +627,6 @@ impl QueryBuilder {
             Clause::SubqueryScope(_) | Clause::SubqueryInTransactions { .. } => Err(
                 Error::UnsupportedQueryFeature("transaction subqueries".to_string()),
             ),
-            Clause::Let(_) => Err(Error::UnsupportedQueryFeature("LET".to_string())),
             Clause::Use(_) => Err(Error::UnsupportedQueryFeature("USE".to_string())),
             Clause::When(_) => Err(Error::UnsupportedQueryFeature("WHEN".to_string())),
             Clause::Finish => Err(Error::UnsupportedQueryFeature("FINISH".to_string())),
@@ -836,6 +836,34 @@ impl QueryBuilder {
         Ok(())
     }
 
+    fn push_let(&mut self, items: Vec<cypher_rs_zk::ReturnItem>) -> Result<()> {
+        let projection = WithProjection {
+            distinct: false,
+            projection: convert_let_projection(items)?,
+        };
+        match self.scope {
+            Scope::Initial => {
+                self.with = Some(projection);
+                self.scope = Scope::AfterWith;
+            }
+            Scope::AfterWith => {
+                self.second_with = Some(projection);
+                self.scope = Scope::AfterSecondWith;
+            }
+            Scope::AfterSecondWith => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "more than two LET/WITH clauses".to_string(),
+                ));
+            }
+            Scope::Returned => {
+                return Err(Error::Parse("LET cannot appear after RETURN".to_string()));
+            }
+        }
+        self.saw_procedure_call = false;
+        self.predicate_target = Some(PredicateTarget::With(self.scope));
+        Ok(())
+    }
+
     fn push_return(&mut self, clause: ReturnClause) -> Result<()> {
         if self.returns.is_some() {
             return Err(Error::Parse(
@@ -974,12 +1002,35 @@ fn convert_properties(properties: Vec<(String, Expr)>) -> Result<Vec<PropertyPre
 }
 
 fn convert_projection(clause: ReturnClause) -> Result<ReturnProjection> {
-    clause
+    let mut items = Vec::new();
+    if clause.include_existing {
+        items.push(ReturnItem {
+            expression: ReturnExpression::Star,
+            alias: None,
+        });
+    }
+    items.extend(
+        clause
         .items
         .into_iter()
         .map(|item| convert_return_item(item.expr, item.alias))
-        .collect::<Result<Vec<_>>>()
-        .map(ReturnProjection::Items)
+        .collect::<Result<Vec<_>>>()?,
+    );
+    Ok(ReturnProjection::Items(items))
+}
+
+fn convert_let_projection(items: Vec<cypher_rs_zk::ReturnItem>) -> Result<ReturnProjection> {
+    let mut projection = vec![ReturnItem {
+        expression: ReturnExpression::Star,
+        alias: None,
+    }];
+    projection.extend(
+        items
+            .into_iter()
+            .map(|item| convert_return_item(item.expr, item.alias))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    Ok(ReturnProjection::Items(projection))
 }
 
 fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<ReturnItem> {
@@ -1271,6 +1322,19 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_cypher25_let_as_scope_preserving_projection() {
+        let query = parse_query("CYPHER 25 LET 1 AS seed RETURN seed")
+            .expect("parse Cypher 25 LET");
+        let with = query.with.expect("LET is represented as a projection");
+        let ReturnProjection::Items(items) = with.projection else {
+            panic!("expected LET projection items");
+        };
+        assert!(matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star)));
+        assert!(matches!(items.get(1).map(|item| &item.expression), Some(ReturnExpression::Scalar(Expression::Literal(_)))));
+        assert_eq!(items.get(1).and_then(|item| item.alias.as_deref()), Some("seed"));
     }
 
     #[test]
