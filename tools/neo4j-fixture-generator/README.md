@@ -1,6 +1,6 @@
 # Neo4j Interoperability Fixture
 
-This program uses the vendored Neo4j `2026.06.0` artifacts to create a normally
+This program uses the vendored Neo4j `2026.11.0` artifacts to create a normally
 closed record-store database for interoperability testing.
 
 Build and install `community/neo4j` from `vendors/neo4j` with Maven 3.9.11:
