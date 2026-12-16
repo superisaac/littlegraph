@@ -301,7 +301,7 @@ fn convert_set_item(item: CypherSetItem) -> Result<SetItem> {
                 ));
             };
             Ok(SetItem::Property {
-                variable,
+                variable: variable.clone(),
                 key,
                 expression: convert_expression(value)?,
             })
@@ -1253,6 +1253,21 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             .map(Expression::Map),
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
+        Expr::ListComprehension { variable, source, predicate, projection } => {
+            let predicate = predicate
+                .map(|value| convert_predicate(*value).map(Box::new))
+                .transpose()?;
+            Ok(Expression::ListComprehension {
+                variable: variable.clone(),
+                list: Box::new(convert_expression(*source)?),
+                predicate,
+                projection: projection
+                    .map(|value| convert_expression(*value))
+                    .transpose()?
+                    .map(Box::new)
+                    .unwrap_or_else(|| Box::new(Expression::Operand(Operand::Variable(variable.clone())))),
+            })
+        }
         Expr::FunctionCall {
             name,
             arguments: FunctionArguments::Expressions(arguments),
