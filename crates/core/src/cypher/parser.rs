@@ -1420,6 +1420,14 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             if name_lower == "e" && arguments.is_empty() {
                 return Ok(Expression::E);
             }
+            if name_lower == "coalesce" && !arguments.is_empty() {
+                return Ok(Expression::Coalesce(
+                    arguments
+                        .into_iter()
+                        .map(convert_expression)
+                        .collect::<Result<Vec<_>>>()?,
+                ));
+            }
             let [argument] = arguments.as_slice() else {
                 return Err(Error::UnsupportedQueryFeature(format!("function `{name}`")));
             };
@@ -1915,6 +1923,13 @@ mod tests {
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Range { .. })));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Substring { .. })));
         assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Pi)));
+    }
+
+    #[test]
+    fn converts_coalesce_function() {
+        let query = parse_query("RETURN coalesce(null, 'value') AS value")
+            .expect("parse coalesce");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Coalesce(_))));
     }
 
     #[test]
