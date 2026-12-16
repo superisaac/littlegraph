@@ -6899,6 +6899,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
     Ok(Query {
         options: crate::cypher::ast::QueryOptions::default(),
         graph_selection: None,
+        finish: false,
         has_initial_match: true,
         optional_match: first_match.optional_match,
         pattern: first_match.pattern.clone(),

@@ -132,6 +132,7 @@ pub struct UnionPart {
 pub struct Query {
     pub options: QueryOptions,
     pub graph_selection: Option<Expression>,
+    pub finish: bool,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
