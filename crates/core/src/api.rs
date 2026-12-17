@@ -1928,6 +1928,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 USE $missing RETURN 1 AS value", Params::new())
             .expect_err("missing graph parameter must be rejected");
         assert!(missing.to_string().contains("missing parameter `missing`"));
+        let dynamic = graph
+            .query("CYPHER 25 USE toString('neo4j') RETURN 1 AS value", Params::new())
+            .expect_err("dynamic graph expression is unsupported");
+        assert!(dynamic.to_string().contains("dynamic USE graph expression"));
     }
 
     #[test]
