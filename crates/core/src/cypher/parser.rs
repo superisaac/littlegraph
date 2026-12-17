@@ -1468,6 +1468,17 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     replacement: Box::new(values.next().expect("replace replacement")?),
                 });
             }
+            if matches!(name_lower.as_str(), "left" | "right") && arguments.len() == 2 {
+                return Ok(Expression::StringSlice {
+                    mode: if name_lower == "left" {
+                        crate::cypher::ast::StringSliceMode::Left
+                    } else {
+                        crate::cypher::ast::StringSliceMode::Right
+                    },
+                    value: Box::new(convert_expression(arguments[0].clone())?),
+                    length: Box::new(convert_expression(arguments[1].clone())?),
+                });
+            }
             if name_lower == "split" && arguments.len() == 2 {
                 let mut values = arguments.into_iter().map(convert_expression);
                 return Ok(Expression::Split {
@@ -2098,6 +2109,14 @@ mod tests {
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Both, .. })));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Left, .. })));
         assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Right, .. })));
+    }
+
+    #[test]
+    fn converts_left_and_right_string_slices() {
+        let query = parse_query("RETURN left('abcd', 2) AS left, right('abcd', 2) AS right")
+            .expect("parse string slices");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Left, .. })));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Right, .. })));
     }
 
     #[test]
