@@ -1988,6 +1988,12 @@ mod transaction_option_tests {
         assert_eq!(math.rows[0].values[0], Value::Float(0.0));
         assert_eq!(math.rows[0].values[1], Value::Float(std::f64::consts::PI));
         assert_eq!(math.rows[0].values[2], Value::Integer(2));
+        let metadata = graph
+            .query("MATCH (n:Aggregate) RETURN labels(n) AS labels, properties(n) AS props, keys(n) AS keys", Params::new())
+            .unwrap();
+        assert_eq!(metadata.rows.len(), 2);
+        assert!(matches!(metadata.rows[0].values[0], Value::List(_)));
+        assert!(matches!(metadata.rows[0].values[1], Value::Map(_)));
     }
 
     #[test]
