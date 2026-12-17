@@ -1541,6 +1541,9 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 "exp" => Ok(Expression::Exp(argument)),
                 "ceil" => Ok(Expression::Rounding { mode: crate::cypher::ast::RoundingMode::Ceil, expression: argument }),
                 "floor" => Ok(Expression::Rounding { mode: crate::cypher::ast::RoundingMode::Floor, expression: argument }),
+                "trim" => Ok(Expression::Trim { mode: crate::cypher::ast::TrimMode::Both, expression: argument }),
+                "ltrim" => Ok(Expression::Trim { mode: crate::cypher::ast::TrimMode::Left, expression: argument }),
+                "rtrim" => Ok(Expression::Trim { mode: crate::cypher::ast::TrimMode::Right, expression: argument }),
                 _ => Err(Error::UnsupportedQueryFeature(format!("function `{name}`"))),
             }
         }
@@ -2086,6 +2089,15 @@ mod tests {
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Trigonometric { .. })));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::AngleConversion { .. })));
         assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Atan2 { .. })));
+    }
+
+    #[test]
+    fn converts_trim_functions() {
+        let query = parse_query("RETURN trim(' value ') AS both, ltrim(' value') AS left, rtrim('value ') AS right")
+            .expect("parse trim functions");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Both, .. })));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Left, .. })));
+        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Right, .. })));
     }
 
     #[test]
