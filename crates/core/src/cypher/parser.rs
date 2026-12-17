@@ -2345,6 +2345,9 @@ mod tests {
         let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value").expect("parse WHEN");
         assert!(query.when);
         assert!(crate::cypher::planner::plan(query).is_err());
+        let duplicate = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value WHEN false THEN RETURN 2 AS value")
+            .expect("multiple WHEN branches");
+        assert!(crate::cypher::planner::plan(duplicate).is_err());
     }
 
     #[test]
