@@ -2580,6 +2580,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_profile_options() {
+        let error = parse_query("PROFILE PROFILE RETURN 1")
+            .expect_err("duplicate profile option");
+        assert!(error.to_string().contains("only one EXPLAIN, PROFILE"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
