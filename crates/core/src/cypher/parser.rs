@@ -2477,6 +2477,16 @@ mod tests {
     }
 
     #[test]
+    fn converts_reduce_with_parameter_source() {
+        let query = parse_query("RETURN reduce(total = 0, x IN $values | total + x) AS total")
+            .expect("parse parameter reduce");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Reduce { .. })
+        ));
+    }
+
+    #[test]
     fn converts_exists_subquery_predicate() {
         let query = parse_query("MATCH (n) WHERE EXISTS { MATCH (n)-->(m) } RETURN n")
             .expect("parse EXISTS subquery");
