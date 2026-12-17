@@ -2708,6 +2708,11 @@ mod tests {
             return_items(&query)[1].expression,
             ReturnExpression::Scalar(Expression::ListIndex { .. })
         ));
+        let query = parse_query("RETURN [1, 2, 3][1..] AS suffix").expect("parse list slice");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::ListSlice { .. })
+        ));
     }
 
     #[test]
