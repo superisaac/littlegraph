@@ -1953,6 +1953,7 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(aggregates.rows[0].values[0], Value::Integer(2));
+        assert!(matches!(aggregates.rows[0].values[1], Value::List(_)));
     }
 
     #[test]
