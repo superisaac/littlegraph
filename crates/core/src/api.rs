@@ -2137,6 +2137,14 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(empty.columns, ["input"]);
         assert_eq!(empty.rows.len(), 1);
+        let nested = graph
+            .query(
+                "CYPHER 25 UNWIND [1] AS input CALL () { RETURN input + 1 AS value } RETURN input, value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(nested.rows[0].values[0], Value::Integer(1));
+        assert_eq!(nested.rows[0].values[1], Value::Integer(2));
     }
 
     #[test]
