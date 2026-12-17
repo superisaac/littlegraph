@@ -2573,6 +2573,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_explain_options() {
+        let error = parse_query("EXPLAIN EXPLAIN RETURN 1")
+            .expect_err("duplicate explain option");
+        assert!(error.to_string().contains("only one EXPLAIN"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
