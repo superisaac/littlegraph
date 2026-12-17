@@ -1939,6 +1939,10 @@ mod transaction_option_tests {
         let result = graph.query("CYPHER 25 FINISH", Params::new()).unwrap();
         assert!(result.columns.is_empty());
         assert!(result.rows.is_empty());
+        let after = graph
+            .query("CYPHER 25 FINISH RETURN 1 AS value", Params::new())
+            .expect_err("FINISH must terminate the query");
+        assert!(!after.to_string().is_empty());
     }
 
     #[test]
