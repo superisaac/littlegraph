@@ -1166,6 +1166,11 @@ fn convert_pattern(pattern: CypherPattern) -> Result<Pattern> {
 }
 
 fn convert_node(node: CypherNodePattern) -> Result<NodePattern> {
+    if node.property_map.is_some() {
+        return Err(Error::UnsupportedQueryFeature(
+            "dynamic node property maps".to_string(),
+        ));
+    }
     Ok(NodePattern {
         variable: node.var,
         labels: node.labels,
@@ -1174,6 +1179,15 @@ fn convert_node(node: CypherNodePattern) -> Result<NodePattern> {
 }
 
 fn convert_relationship(relationship: CypherRelPattern) -> Result<RelationshipPattern> {
+    if relationship.property_map.is_some() {
+        return Err(Error::UnsupportedQueryFeature(
+            "dynamic relationship property maps".to_string(),
+        ));
+    }
+    let (variable_length, min_hops, max_hops) = match relationship.range {
+        Some(range) => (true, range.start.unwrap_or(0) as usize, range.end.map(|value| value as usize)),
+        None => (false, 1, Some(1)),
+    };
     Ok(RelationshipPattern {
         variable: relationship.var,
         types: relationship.types,
@@ -1182,9 +1196,9 @@ fn convert_relationship(relationship: CypherRelPattern) -> Result<RelationshipPa
             CypherDirection::Incoming => Direction::Incoming,
             CypherDirection::Undirected => Direction::Undirected,
         },
-        variable_length: false,
-        min_hops: 1,
-        max_hops: Some(1),
+        variable_length,
+        min_hops,
+        max_hops,
         properties: convert_properties(relationship.properties)?,
     })
 }
@@ -2104,6 +2118,16 @@ mod tests {
             .expect("parse entity functions");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Id(_)));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::StartNode(_)));
+    }
+
+    #[test]
+    fn preserves_variable_length_relationship_ranges() {
+        let query = parse_query("MATCH (a)-[:KNOWS*1..3]->(b) RETURN b")
+            .expect("parse variable length relationship");
+        let relationship = &query.pattern.chains[0].relationship;
+        assert!(relationship.variable_length);
+        assert_eq!(relationship.min_hops, 1);
+        assert_eq!(relationship.max_hops, Some(3));
     }
 
     #[test]
