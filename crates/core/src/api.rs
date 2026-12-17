@@ -1889,6 +1889,10 @@ mod transaction_option_tests {
             .query("EXPLAIN RETURN 1 AS value", Params::new())
             .expect_err("EXPLAIN execution is not implemented");
         assert!(error.to_string().contains("EXPLAIN/PROFILE"));
+        let profile = graph
+            .query("PROFILE RETURN 1 AS value", Params::new())
+            .expect_err("PROFILE execution is not implemented");
+        assert!(profile.to_string().contains("EXPLAIN/PROFILE"));
     }
 
     #[test]
