@@ -601,7 +601,7 @@ struct QueryBuilder {
 }
 
 impl QueryBuilder {
-    fn build(mut self, clauses: Vec<Clause>) -> Result<Query> {
+    fn build(self, clauses: Vec<Clause>) -> Result<Query> {
         self.build_with_options(clauses, QueryOptions::default())
     }
 
@@ -1153,7 +1153,7 @@ fn query_to_call_subquery(
             patterns: query.patterns,
             predicate: query.predicate,
         })
-        .filter(|clause| query.has_initial_match)
+        .filter(|_| query.has_initial_match)
         .chain(query.extra_matches)
         .collect(),
         post_match_unwinds: Vec::new(),
