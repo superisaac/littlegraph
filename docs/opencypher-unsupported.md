@@ -31,11 +31,11 @@ pattern may contain multiple such segments.
 
 ## Expressions And Projection
 
-The current adapter does not expose most functions or aggregate expressions.
-In particular, `count()`, `collect()`, numeric/string/list functions, `CASE`,
-list comprehensions, map projections, dynamic property access, property
-wildcards, and `RETURN *` are outside the public surface. `elementId()` is the
-only function translated by the current adapter.
+The current adapter still does not expose every function or aggregate
+expression. `count()`, `collect()`, common numeric/string/list functions,
+`CASE`, list and pattern comprehensions, map projections, and dynamic property
+access now have parser and IR coverage. Property wildcards and several
+Neo4j-specific functions remain outside the public surface.
 
 The executor and planner contain implementations for some items in this list.
 They remain unsupported until the parser adapter can construct the
