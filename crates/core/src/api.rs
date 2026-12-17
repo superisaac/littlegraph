@@ -1999,6 +1999,13 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(wildcard.columns, ["n"]);
         assert_eq!(wildcard.rows.len(), 2);
+        let exists = graph
+            .query(
+                "MATCH (n:Aggregate) WHERE exists(n.id) RETURN n",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(exists.rows.len(), 2);
     }
 
     #[test]
