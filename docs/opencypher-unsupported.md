@@ -11,6 +11,10 @@ a feature is executable.
 public execution API currently returns an explicit capability error for these
 result-producing modes until plan/result serialization is exposed.
 
+`NEXT` and `WHEN` are parsed and represented in the plan. Their public
+execution entry points currently return explicit capability errors until query
+segment and branch row semantics are implemented.
+
 The public `Graph::query` path does not currently support:
 
 - `UNION` or `UNION ALL`;
