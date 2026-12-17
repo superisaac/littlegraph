@@ -1915,6 +1915,22 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn next_and_when_return_explicit_execution_boundaries() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let next = graph
+            .query("CYPHER 25 RETURN 1 AS value NEXT RETURN value", Params::new())
+            .expect_err("NEXT execution is not implemented");
+        assert!(next.to_string().contains("NEXT query segments"));
+        let when = graph
+            .query("CYPHER 25 WHEN true THEN RETURN 1 AS value", Params::new())
+            .expect_err("WHEN execution is not implemented");
+        assert!(when.to_string().contains("WHEN conditional queries"));
+    }
+
+    #[test]
     fn database_info_keeps_store_identity_when_the_directory_is_copied() {
         fn copy_directory(source: &Path, target: &Path) {
             std::fs::create_dir_all(target).unwrap();
