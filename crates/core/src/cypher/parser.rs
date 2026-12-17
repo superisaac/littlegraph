@@ -2538,6 +2538,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_cypher25_syntax_under_old_version() {
+        let error = parse_query("CYPHER 5 LET 1 AS value RETURN value")
+            .expect_err("old Cypher version must reject LET");
+        assert!(error.to_string().contains("Cypher 25 syntax requires CYPHER 25"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
