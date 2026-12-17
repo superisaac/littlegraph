@@ -2527,21 +2527,27 @@ mod tests {
     #[test]
     fn preserves_return_wildcard_projection() {
         let query = parse_query("MATCH (n) RETURN *").expect("parse RETURN wildcard");
-        assert!(matches!(query.returns, ReturnProjection::Items(ref items) if matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star))));
+        assert!(
+            matches!(query.returns, ReturnProjection::Items(ref items) if matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star)))
+        );
     }
 
     #[test]
     fn preserves_with_wildcard_projection() {
         let query = parse_query("MATCH (n) WITH * RETURN n").expect("parse WITH wildcard");
         let projection = query.with.expect("WITH projection").projection;
-        assert!(matches!(projection, ReturnProjection::Items(ref items) if matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star))));
+        assert!(
+            matches!(projection, ReturnProjection::Items(ref items) if matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star)))
+        );
     }
 
     #[test]
     fn rejects_cypher25_syntax_under_old_version() {
         let error = parse_query("CYPHER 5 LET 1 AS value RETURN value")
             .expect_err("old Cypher version must reject LET");
-        assert!(error.to_string().contains("Cypher 25 syntax requires CYPHER 25"));
+        assert!(error
+            .to_string()
+            .contains("Cypher 25 syntax requires CYPHER 25"));
     }
 
     #[test]
