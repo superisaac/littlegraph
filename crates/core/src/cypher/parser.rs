@@ -2419,6 +2419,16 @@ mod tests {
     }
 
     #[test]
+    fn converts_simple_case_expression() {
+        let query = parse_query("RETURN CASE 1 WHEN 1 THEN 'one' ELSE 'other' END AS value")
+            .expect("parse simple CASE");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::SimpleCase { .. })
+        ));
+    }
+
+    #[test]
     fn converts_map_projection_expression() {
         let query = parse_query("MATCH (n) RETURN n { .name, score: 1 } AS value")
             .expect("parse map projection");
