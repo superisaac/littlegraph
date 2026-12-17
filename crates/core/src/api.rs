@@ -2016,6 +2016,18 @@ mod transaction_option_tests {
             null_case.rows[0].values[0],
             Value::String("null".to_owned())
         );
+        let mut list_params = Params::new();
+        list_params.insert(
+            "values".to_owned(),
+            Value::List(vec![Value::Integer(1), Value::Integer(2)]),
+        );
+        let parameter_list = graph
+            .query("RETURN [x IN $values | x + 1] AS values", list_params)
+            .unwrap();
+        assert_eq!(
+            parameter_list.rows[0].values[0],
+            Value::List(vec![Value::Integer(2), Value::Integer(3)])
+        );
     }
 
     #[test]
