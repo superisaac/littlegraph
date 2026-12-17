@@ -7,6 +7,10 @@ a feature is executable.
 
 ## Query Composition
 
+`EXPLAIN` and `PROFILE` options are parsed and preserved in the plan. The
+public execution API currently returns an explicit capability error for these
+result-producing modes until plan/result serialization is exposed.
+
 The public `Graph::query` path does not currently support:
 
 - `UNION` or `UNION ALL`;
