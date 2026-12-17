@@ -2587,6 +2587,13 @@ mod tests {
     }
 
     #[test]
+    fn preserves_cypher_settings_in_query_options() {
+        let query = parse_query("CYPHER 25 runtime = interpreted RETURN 1")
+            .expect("parse cypher settings");
+        assert_eq!(query.options.settings.get("runtime").map(String::as_str), Some("interpreted"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
