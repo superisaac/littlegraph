@@ -1666,6 +1666,19 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
 
 fn convert_predicate(expression: Expr) -> Result<Predicate> {
     match expression {
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } if name.eq_ignore_ascii_case("exists") && arguments.len() == 1 => {
+            let Expr::Property { base, key } = arguments.into_iter().next().expect("exists argument") else {
+                return Err(Error::Validation("exists() requires a property expression".to_string()));
+            };
+            let Expr::Variable(variable) = *base else {
+                return Err(Error::Validation("exists() requires a variable property".to_string()));
+            };
+            Ok(Predicate::Exists(Operand::Property { variable, key }))
+        }
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Exists,
             clauses,
@@ -2074,6 +2087,9 @@ mod tests {
         let query = parse_query("MATCH (n) WHERE EXISTS { MATCH (n)-->(m) } RETURN n")
             .expect("parse EXISTS subquery");
         assert!(matches!(query.predicate, Some(Predicate::ExistsSubquery(_))));
+        let query = parse_query("MATCH (n) WHERE exists(n.name) RETURN n")
+            .expect("parse property exists predicate");
+        assert!(matches!(query.predicate, Some(Predicate::Exists(Operand::Property { .. }))));
     }
 
     #[test]
