@@ -64,6 +64,10 @@ error.
 
 ## Writes
 
+`INSERT` is currently routed through the existing `CREATE` backend. `REPLACE`
+is parsed as a distinct statement and returns an explicit unsupported backend
+error until replacement semantics are implemented.
+
 The following write forms are unsupported:
 
 - `FOREACH` forms other than the supported `SET` item form;
