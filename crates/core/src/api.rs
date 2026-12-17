@@ -1834,6 +1834,22 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn wildcard_projections_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:Item {id: 1})", Params::new())
+            .unwrap();
+        let result = graph
+            .query("MATCH (n:Item) RETURN *", Params::new())
+            .unwrap();
+        assert_eq!(result.columns, ["n"]);
+        assert_eq!(result.rows.len(), 1);
+    }
+
+    #[test]
     fn database_info_keeps_store_identity_when_the_directory_is_copied() {
         fn copy_directory(source: &Path, target: &Path) {
             std::fs::create_dir_all(target).unwrap();
