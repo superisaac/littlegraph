@@ -115,7 +115,7 @@ impl DatabaseInner {
         }
         let id = self
             .next_operation_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| BindingError::worker("database operation identifier space exhausted"))?;
         operations.insert(id, cancellation);
         Ok(OperationGuard {
