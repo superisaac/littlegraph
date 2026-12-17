@@ -15,6 +15,9 @@ result-producing modes until plan/result serialization is exposed.
 execution entry points currently return explicit capability errors until query
 segment and branch row semantics are implemented.
 
+`USE 'neo4j'` is executable for the embedded database. Other graph names and
+dynamic graph expressions return explicit validation or capability errors.
+
 The public `Graph::query` path does not currently support:
 
 - `UNION` or `UNION ALL`;
