@@ -1979,6 +1979,15 @@ mod transaction_option_tests {
         );
         assert_eq!(slices.rows[0].values[1], Value::String("ab".to_owned()));
         assert_eq!(slices.rows[0].values[2], Value::String("cd".to_owned()));
+        let math = graph
+            .query(
+                "RETURN sin(0) AS sine, radians(180) AS angle, abs(-2) AS absolute",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(math.rows[0].values[0], Value::Float(0.0));
+        assert_eq!(math.rows[0].values[1], Value::Float(std::f64::consts::PI));
+        assert_eq!(math.rows[0].values[2], Value::Integer(2));
     }
 
     #[test]
