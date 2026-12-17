@@ -1272,6 +1272,10 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
                 Expr::Variable(variable) => match name.to_ascii_lowercase().as_str() {
                     "count" => if distinct { ReturnExpression::CountDistinctVariable(variable) } else { ReturnExpression::CountVariable(variable) },
                     "collect" => if distinct { ReturnExpression::CollectDistinctVariable(variable) } else { ReturnExpression::CollectVariable(variable) },
+                    "sum" => if distinct { ReturnExpression::SumDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::SumExpression(Expression::Operand(Operand::Variable(variable))) },
+                    "avg" => if distinct { ReturnExpression::AvgDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::AvgExpression(Expression::Operand(Operand::Variable(variable))) },
+                    "min" => if distinct { ReturnExpression::MinDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::MinExpression(Expression::Operand(Operand::Variable(variable))) },
+                    "max" => if distinct { ReturnExpression::MaxDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::MaxExpression(Expression::Operand(Operand::Variable(variable))) },
                     _ => return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` on variable"))),
                 },
                 Expr::Property { base, key } => {
@@ -1279,6 +1283,10 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
                     match name.to_ascii_lowercase().as_str() {
                         "count" => if distinct { ReturnExpression::CountDistinctProperty { variable, key } } else { ReturnExpression::CountProperty { variable, key } },
                         "collect" => if distinct { ReturnExpression::CollectDistinctProperty { variable, key } } else { ReturnExpression::CollectProperty { variable, key } },
+                        "sum" => if distinct { ReturnExpression::SumExpression(Expression::Operand(Operand::Property { variable, key })) } else { ReturnExpression::SumExpression(Expression::Operand(Operand::Property { variable, key })) },
+                        "avg" => ReturnExpression::AvgExpression(Expression::Operand(Operand::Property { variable, key })),
+                        "min" => ReturnExpression::MinExpression(Expression::Operand(Operand::Property { variable, key })),
+                        "max" => ReturnExpression::MaxExpression(Expression::Operand(Operand::Property { variable, key })),
                         _ => return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` on property"))),
                     }
                 }
@@ -2099,6 +2107,10 @@ mod tests {
             .expect("parse aggregates");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::CountVariable(_)));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::CollectVariable(_)));
+        let query = parse_query("MATCH (n) RETURN sum(n.score) AS total, avg(n.score) AS average")
+            .expect("parse numeric aggregates");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::SumProperty { .. } | ReturnExpression::SumExpression(_)));
+        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::AvgProperty { .. } | ReturnExpression::AvgExpression(_)));
     }
 
     #[test]
