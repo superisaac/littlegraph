@@ -306,3 +306,20 @@ The work is complete when the compatibility matrix has no unclassified Cypher
 backend tests, every parser-only or unsupported row has a stable diagnostic,
 existing tests pass, Neo4j interoperability tests pass against the updated
 vendor, and all documentation identifies the actual versions and boundaries.
+
+## Implementation checkpoints
+
+The repository currently has the following completed checkpoints.
+
+- `cypher-rs-zk` is upgraded to `2.0.3` and the Neo4j vendor points to
+  `2026.11.0`.
+- The parser adapter preserves query options, wildcard projections, Cypher 25
+  query boundaries, update boundaries, schema/admin boundaries, and the
+  supported expression and path forms documented in the support matrix.
+- `FOREACH` with `SET` is executable through the writable public API.
+- Parser, planner, executor, storage, Bolt, Python, and integration tests pass
+  together.
+
+The remaining implementation work is concentrated in multi-segment `NEXT`
+execution, conditional branch execution, transaction-subquery scheduling,
+`COUNT { ... }` expression execution, and schema/admin backend dispatch.
