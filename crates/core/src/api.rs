@@ -2152,6 +2152,10 @@ mod transaction_option_tests {
             )
             .expect_err("transaction subquery execution is not implemented");
         assert!(error.to_string().contains("transaction subquery execution"));
+        let result = graph
+            .query("MATCH (n) RETURN count(n) AS total", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
     }
 
     #[test]
