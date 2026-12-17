@@ -2409,6 +2409,18 @@ mod tests {
     }
 
     #[test]
+    fn converts_all_any_none_single_collection_predicates() {
+        let query = parse_query("RETURN all(x IN [1] WHERE x > 0) AS all_ok, any(x IN [1] WHERE x > 0) AS any_ok, none(x IN [1] WHERE x < 0) AS none_ok, single(x IN [1] WHERE x = 1) AS single_ok")
+            .expect("parse collection predicates");
+        for item in return_items(&query) {
+            assert!(matches!(
+                item.expression,
+                ReturnExpression::Scalar(Expression::ListPredicate { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn converts_case_expression() {
         let query =
             parse_query("RETURN CASE WHEN true THEN 1 ELSE 0 END AS value").expect("parse CASE");
