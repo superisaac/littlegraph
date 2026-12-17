@@ -2177,6 +2177,10 @@ mod transaction_option_tests {
         assert!(admin
             .to_string()
             .contains("administration command execution"));
+        let result = graph
+            .query("MATCH (n) RETURN count(n) AS total", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
     }
 
     #[test]
