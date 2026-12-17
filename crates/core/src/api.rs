@@ -1815,6 +1815,25 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn foreach_set_executes_through_public_query_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:Item {id: 1})", Params::new())
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:Item {id: 1}) FOREACH (value IN [1, 2] | SET n.value = value) RETURN n.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["value"]);
+        assert_eq!(result.rows[0].values[0], Value::Integer(2));
+    }
+
+    #[test]
     fn database_info_keeps_store_identity_when_the_directory_is_copied() {
         fn copy_directory(source: &Path, target: &Path) {
             std::fs::create_dir_all(target).unwrap();
