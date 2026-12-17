@@ -2451,6 +2451,16 @@ mod tests {
     }
 
     #[test]
+    fn converts_map_projection_wildcard() {
+        let query = parse_query("MATCH (n) RETURN n { .* } AS value")
+            .expect("parse map projection wildcard");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::MapProjection { .. })
+        ));
+    }
+
+    #[test]
     fn converts_pattern_comprehension_expression() {
         let query = parse_query("MATCH (n) RETURN [(n)-->(m) | m] AS values")
             .expect("parse pattern comprehension");
