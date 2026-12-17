@@ -2291,17 +2291,16 @@ mod tests {
     fn preserves_use_graph_selection_until_planning() {
         let query = parse_query("CYPHER 25 USE 'neo4j' RETURN 1 AS value").expect("parse USE");
         assert!(query.graph_selection.is_some());
-        let error = crate::cypher::planner::plan(query).expect_err("USE needs a backend");
-        assert!(error.to_string().contains("USE graph selection"));
+        let plan = crate::cypher::planner::plan(query).expect("plan USE");
+        assert!(plan.graph_selection.is_some());
     }
 
     #[test]
     fn preserves_finish_until_planning() {
         let query = parse_query("CYPHER 25 MATCH (n) FINISH").expect("parse FINISH");
         assert!(query.finish);
-        let error =
-            crate::cypher::planner::plan(query).expect_err("FINISH needs an execution boundary");
-        assert!(error.to_string().contains("FINISH execution"));
+        let plan = crate::cypher::planner::plan(query).expect("plan FINISH");
+        assert!(plan.finish);
     }
 
     #[test]
