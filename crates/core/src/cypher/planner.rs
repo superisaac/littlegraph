@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 pub struct Plan {
     pub options: crate::cypher::ast::QueryOptions,
     pub graph_selection: Option<Expression>,
+    pub finish: bool,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -177,11 +178,6 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if query.finish {
-        return Err(Error::UnsupportedQueryFeature(
-            "FINISH execution".to_string(),
-        ));
-    }
     if query.next {
         return Err(Error::UnsupportedQueryFeature(
             "NEXT query segments".to_string(),
@@ -374,6 +370,7 @@ pub fn plan(query: Query) -> Result<Plan> {
     Ok(Plan {
         options: query.options,
         graph_selection: query.graph_selection,
+        finish: query.finish,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,

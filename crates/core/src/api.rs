@@ -545,6 +545,12 @@ impl Graph {
         mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
+        if plan.finish {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
         if let Some(selection) = &plan.graph_selection {
             let selected = match selection {
                 Expression::Literal(value) => value.clone(),
@@ -1888,6 +1894,17 @@ mod transaction_option_tests {
             .query("CYPHER 25 USE 'neo4j' RETURN 1 AS value", Params::new())
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
+    fn finish_terminates_query_with_empty_result() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 FINISH", Params::new()).unwrap();
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
     }
 
     #[test]
