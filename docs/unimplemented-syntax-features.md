@@ -18,6 +18,7 @@ The public parser adapter supports:
   `STARTS WITH`, `ENDS WITH`, and `CONTAINS`;
 - up to two `WITH` clauses, including a following `WHERE`, `ORDER BY`, `SKIP`,
   or `LIMIT`;
+- `WITH *` wildcard projection;
 - `UNWIND` before a match or within a supported `WITH` scope;
 - `RETURN`, aliases, `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`; and
 - `RETURN *` wildcard projection with planner expansion; and
