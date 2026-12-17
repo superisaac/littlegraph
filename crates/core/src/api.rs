@@ -1925,6 +1925,21 @@ mod transaction_option_tests {
                 Value::String("b".to_owned())
             ])
         );
+        let numeric = graph
+            .query(
+                "RETURN range(1, 3) AS numbers, round(1.6) AS rounded",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            numeric.rows[0].values[0],
+            Value::List(vec![
+                Value::Integer(1),
+                Value::Integer(2),
+                Value::Integer(3)
+            ])
+        );
+        assert_eq!(numeric.rows[0].values[1], Value::Float(2.0));
     }
 
     #[test]
