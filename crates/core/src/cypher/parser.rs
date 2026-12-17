@@ -2531,6 +2531,13 @@ mod tests {
     }
 
     #[test]
+    fn preserves_with_wildcard_projection() {
+        let query = parse_query("MATCH (n) WITH * RETURN n").expect("parse WITH wildcard");
+        let projection = query.with.expect("WITH projection").projection;
+        assert!(matches!(projection, ReturnProjection::Items(ref items) if matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star))));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
