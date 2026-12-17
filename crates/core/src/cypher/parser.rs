@@ -2594,6 +2594,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_cypher_settings() {
+        let error = parse_query("CYPHER 25 runtime = interpreted runtime = slotted RETURN 1")
+            .expect_err("duplicate setting");
+        assert!(error.to_string().contains("duplicate"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
