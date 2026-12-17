@@ -2320,6 +2320,9 @@ mod tests {
         assert!(query.next);
         let error = crate::cypher::planner::plan(query).expect_err("NEXT needs segment execution");
         assert!(error.to_string().contains("NEXT query segments"));
+        let error = parse_query("CYPHER 25 RETURN 1 AS value NEXT NEXT RETURN value")
+            .expect_err("duplicate NEXT");
+        assert!(!error.to_string().is_empty());
     }
 
     #[test]
