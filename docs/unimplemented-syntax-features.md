@@ -31,6 +31,11 @@ The public parser adapter supports:
 expressions. Invalid or negative values are rejected during validation or
 execution.
 
+Public API execution tests cover scalar functions, `CASE`, list and pattern
+comprehensions, collection predicates, dynamic properties, wildcard
+projections, aggregate projections, graph metadata functions, and supported
+string and numeric expressions.
+
 ## Write Queries
 
 Writes require `Graph::open_neo4j_writable`. The parser accepts these
