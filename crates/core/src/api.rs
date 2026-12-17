@@ -1905,6 +1905,12 @@ mod transaction_option_tests {
             .query("CYPHER 25 USE 'neo4j' RETURN 1 AS value", Params::new())
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(1));
+        let mut params = Params::new();
+        params.insert("graph".to_owned(), Value::String("neo4j".to_owned()));
+        let parameterized = graph
+            .query("CYPHER 25 USE $graph RETURN 1 AS value", params)
+            .unwrap();
+        assert_eq!(parameterized.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]
