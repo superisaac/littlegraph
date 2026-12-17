@@ -1145,6 +1145,7 @@ fn convert_match(clause: CypherMatchClause) -> Result<MatchClause> {
 }
 
 fn convert_pattern(pattern: CypherPattern) -> Result<Pattern> {
+    let path_variable = pattern.path_variable;
     let mut left_variable = pattern.anchor.var.clone();
     let start = convert_node(pattern.anchor)?;
     let mut chains = Vec::with_capacity(pattern.chain.len());
@@ -1162,7 +1163,7 @@ fn convert_pattern(pattern: CypherPattern) -> Result<Pattern> {
         cypher_rs_zk::ShortestPathMode::All => crate::cypher::ast::ShortestPathMode::All,
     });
     Ok(Pattern {
-        variable: None,
+        variable: path_variable,
         shortest_path,
         start,
         chains,
@@ -2139,6 +2140,13 @@ mod tests {
         let query = parse_query("MATCH p = shortestPath((a)-[:KNOWS*]->(b)) RETURN p")
             .expect("parse shortest path");
         assert_eq!(query.pattern.shortest_path, Some(crate::cypher::ast::ShortestPathMode::Single));
+    }
+
+    #[test]
+    fn preserves_named_path_binding() {
+        let query = parse_query("MATCH p = (a)-[:KNOWS]->(b) RETURN p")
+            .expect("parse named path");
+        assert_eq!(query.pattern.variable.as_deref(), Some("p"));
     }
 
     #[test]
