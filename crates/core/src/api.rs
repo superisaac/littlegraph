@@ -2192,6 +2192,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 INSERT ($missing)", Params::new())
             .expect_err("invalid insert syntax or validation");
         assert!(!missing.to_string().is_empty());
+        let remaining = graph
+            .query("MATCH (n:Item) RETURN count(n) AS total", Params::new())
+            .unwrap();
+        assert_eq!(remaining.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]
