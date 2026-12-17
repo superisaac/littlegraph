@@ -2006,6 +2006,16 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(exists.rows.len(), 2);
+        let null_case = graph
+            .query(
+                "RETURN CASE WHEN null IS NULL THEN 'null' ELSE 'value' END AS result",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            null_case.rows[0].values[0],
+            Value::String("null".to_owned())
+        );
     }
 
     #[test]
