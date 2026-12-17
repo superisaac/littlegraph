@@ -1994,6 +1994,11 @@ mod transaction_option_tests {
         assert_eq!(metadata.rows.len(), 2);
         assert!(matches!(metadata.rows[0].values[0], Value::List(_)));
         assert!(matches!(metadata.rows[0].values[1], Value::Map(_)));
+        let wildcard = graph
+            .query("MATCH (n:Aggregate) WITH * RETURN n", Params::new())
+            .unwrap();
+        assert_eq!(wildcard.columns, ["n"]);
+        assert_eq!(wildcard.rows.len(), 2);
     }
 
     #[test]
