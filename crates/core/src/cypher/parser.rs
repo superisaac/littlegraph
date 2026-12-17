@@ -2601,6 +2601,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_periodic_commit_options() {
+        let error = parse_query("USING PERIODIC COMMIT USING PERIODIC COMMIT RETURN 1")
+            .expect_err("duplicate periodic commit");
+        assert!(error.to_string().contains("only one EXPLAIN, PROFILE, and USING PERIODIC COMMIT"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
