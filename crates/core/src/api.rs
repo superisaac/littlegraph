@@ -1954,6 +1954,19 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(aggregates.rows[0].values[0], Value::Integer(2));
         assert!(matches!(aggregates.rows[0].values[1], Value::List(_)));
+        let mut dynamic_params = Params::new();
+        dynamic_params.insert("key".to_owned(), Value::String("id".to_owned()));
+        let dynamic = graph
+            .query(
+                "MATCH (n:Aggregate) RETURN n[$key] AS value",
+                dynamic_params,
+            )
+            .unwrap();
+        assert_eq!(dynamic.rows.len(), 2);
+        assert!(dynamic
+            .rows
+            .iter()
+            .all(|row| matches!(row.values[0], Value::Integer(_))));
     }
 
     #[test]
