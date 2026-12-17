@@ -1918,6 +1918,12 @@ mod transaction_option_tests {
             .query("CYPHER 25 USE $graph RETURN 1 AS value", params)
             .unwrap();
         assert_eq!(parameterized.rows[0].values[0], Value::Integer(1));
+        let mut invalid_params = Params::new();
+        invalid_params.insert("graph".to_owned(), Value::String("other".to_owned()));
+        let invalid = graph
+            .query("CYPHER 25 USE $graph RETURN 1 AS value", invalid_params)
+            .expect_err("unknown graph must be rejected");
+        assert!(invalid.to_string().contains("embedded neo4j graph"));
     }
 
     #[test]
