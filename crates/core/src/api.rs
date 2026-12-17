@@ -1861,6 +1861,13 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.columns, ["value"]);
         assert_eq!(result.rows[0].values[0], Value::Integer(2));
+        let empty = graph
+            .query(
+                "MATCH (n:Item {id: 1}) FOREACH (value IN [] | SET n.value = value) RETURN n.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(empty.rows[0].values[0], Value::Integer(2));
     }
 
     #[test]
