@@ -2608,6 +2608,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_use_after_query_clause() {
+        let error = parse_query("MATCH (n) USE 'neo4j' RETURN n")
+            .expect_err("USE must be first");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
