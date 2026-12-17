@@ -1587,6 +1587,7 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 "tofloatornull" => Ok(Expression::ToFloatOrNull(argument)),
                 "tobooleanornull" => Ok(Expression::ToBooleanOrNull(argument)),
                 "isempty" => Ok(Expression::IsEmpty(argument)),
+                "char_length" | "charlength" => Ok(Expression::Size(argument)),
                 "head" => Ok(Expression::Head(argument)),
                 "last" => Ok(Expression::Last(argument)),
                 "tail" => Ok(Expression::Tail(argument)),
@@ -2197,6 +2198,13 @@ mod tests {
             .expect("parse string slices");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Left, .. })));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Right, .. })));
+    }
+
+    #[test]
+    fn converts_char_length_alias() {
+        let query = parse_query("RETURN char_length('abc') AS length")
+            .expect("parse char_length");
+        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Size(_))));
     }
 
     #[test]
