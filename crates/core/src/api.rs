@@ -1994,6 +1994,14 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.columns, ["input", "value"]);
         assert_eq!(result.rows.len(), 1);
+        let empty = graph
+            .query(
+                "CYPHER 25 UNWIND [1] AS input OPTIONAL CALL () { MATCH (missing:NoSuchLabel) RETURN missing } RETURN input",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(empty.columns, ["input"]);
+        assert_eq!(empty.rows.len(), 1);
     }
 
     #[test]
