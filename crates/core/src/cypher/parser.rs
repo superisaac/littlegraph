@@ -1157,9 +1157,13 @@ fn convert_pattern(pattern: CypherPattern) -> Result<Pattern> {
         });
         left_variable = node_variable;
     }
+    let shortest_path = pattern.shortest.map(|mode| match mode {
+        cypher_rs_zk::ShortestPathMode::Single => crate::cypher::ast::ShortestPathMode::Single,
+        cypher_rs_zk::ShortestPathMode::All => crate::cypher::ast::ShortestPathMode::All,
+    });
     Ok(Pattern {
         variable: None,
-        shortest_path: None,
+        shortest_path,
         start,
         chains,
     })
@@ -2128,6 +2132,13 @@ mod tests {
         assert!(relationship.variable_length);
         assert_eq!(relationship.min_hops, 1);
         assert_eq!(relationship.max_hops, Some(3));
+    }
+
+    #[test]
+    fn preserves_shortest_path_mode() {
+        let query = parse_query("MATCH p = shortestPath((a)-[:KNOWS*]->(b)) RETURN p")
+            .expect("parse shortest path");
+        assert_eq!(query.pattern.shortest_path, Some(crate::cypher::ast::ShortestPathMode::Single));
     }
 
     #[test]
