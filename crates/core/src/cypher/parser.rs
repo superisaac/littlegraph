@@ -2593,6 +2593,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_periodic_commit_with_limit_options() {
+        let error = parse_query("USING PERIODIC COMMIT 10 USING PERIODIC COMMIT 20 RETURN 1")
+            .expect_err("duplicate periodic commit limit");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
     fn preserves_cypher_settings_in_query_options() {
         let query = parse_query("CYPHER 25 runtime = interpreted RETURN 1")
             .expect("parse cypher settings");
