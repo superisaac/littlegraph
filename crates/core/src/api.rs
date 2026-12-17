@@ -1962,6 +1962,22 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn schema_and_admin_commands_return_capability_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let schema = graph
+            .query("CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)", Params::new())
+            .expect_err("schema backend is not implemented");
+        assert!(schema.to_string().contains("schema command execution"));
+        let admin = graph
+            .query("CYPHER 25 SHOW DATABASES", Params::new())
+            .expect_err("admin backend is not implemented");
+        assert!(admin.to_string().contains("administration command execution"));
+    }
+
+    #[test]
     fn database_info_keeps_store_identity_when_the_directory_is_copied() {
         fn copy_directory(source: &Path, target: &Path) {
             std::fs::create_dir_all(target).unwrap();
