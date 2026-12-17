@@ -1940,6 +1940,19 @@ mod transaction_option_tests {
             ])
         );
         assert_eq!(numeric.rows[0].values[1], Value::Float(2.0));
+        graph
+            .query("CREATE (:Aggregate {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:Aggregate {id: 2})", Params::new())
+            .unwrap();
+        let aggregates = graph
+            .query(
+                "MATCH (n:Aggregate) RETURN count(n) AS total, collect(n.id) AS ids",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(aggregates.rows[0].values[0], Value::Integer(2));
     }
 
     #[test]
