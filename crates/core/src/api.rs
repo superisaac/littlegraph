@@ -1924,6 +1924,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 USE $graph RETURN 1 AS value", invalid_params)
             .expect_err("unknown graph must be rejected");
         assert!(invalid.to_string().contains("embedded neo4j graph"));
+        let missing = graph
+            .query("CYPHER 25 USE $missing RETURN 1 AS value", Params::new())
+            .expect_err("missing graph parameter must be rejected");
+        assert!(missing.to_string().contains("missing parameter `missing`"));
     }
 
     #[test]
