@@ -13,7 +13,7 @@ use cypher_rs_zk::{
 
 use crate::cypher::ast::{
     ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
-    CallSubquery, Expression, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
+    CallSubquery, Expression, ForeachStatement, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
     OrderDirection, OrderItem, Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield,
     PropertyPredicate, Query, QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, TransactionSubquery,
     ReturnItem, ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
@@ -72,10 +72,10 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
     let write_indexes = clauses
         .iter()
         .enumerate()
-        .filter_map(|(index, clause)| {
+            .filter_map(|(index, clause)| {
             matches!(
                 clause,
-                Clause::Create(_) | Clause::Insert(_) | Clause::Replace(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_)
+                Clause::Create(_) | Clause::Insert(_) | Clause::Replace(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Foreach(_)
             )
             .then_some(index)
         })
@@ -105,9 +105,31 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
         Clause::Replace(create) => build_create_statement(matches, create, trailing),
         Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
         Clause::Set(set) => build_set_statement(matches, set, trailing),
+        Clause::Foreach(foreach) => build_foreach_statement(matches, foreach, trailing),
         Clause::Delete(delete) => build_delete_statement(matches, delete, trailing),
         _ => unreachable!(),
     }
+}
+
+fn build_foreach_statement(
+    matches: Vec<MatchClause>,
+    foreach: cypher_rs_zk::ForeachClause,
+    trailing: Vec<Clause>,
+) -> Result<Statement> {
+    let mut items = Vec::new();
+    for clause in foreach.clauses {
+        match clause {
+            Clause::Set(set) => items.extend(set.items.into_iter().map(convert_set_item).collect::<Result<Vec<_>>>()?),
+            _ => return Err(Error::UnsupportedWriteQuery("FOREACH currently supports SET items".to_string())),
+        }
+    }
+    Ok(Statement::Foreach(ForeachStatement {
+        matches,
+        variable: foreach.variable,
+        expression: convert_expression(foreach.expression)?,
+        items,
+        returns: convert_write_return(trailing)?,
+    }))
 }
 
 fn build_create_statement(
@@ -2117,6 +2139,13 @@ mod tests {
             .expect("parse string slices");
         assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Left, .. })));
         assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Right, .. })));
+    }
+
+    #[test]
+    fn converts_foreach_set_statement() {
+        let statement = parse_statement("FOREACH (value IN [1, 2] | SET n.value = value)")
+            .expect("parse FOREACH");
+        assert!(matches!(statement, Statement::Foreach(_)));
     }
 
     #[test]
