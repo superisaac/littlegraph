@@ -1967,6 +1967,18 @@ mod transaction_option_tests {
             .rows
             .iter()
             .all(|row| matches!(row.values[0], Value::Integer(_))));
+        let slices = graph
+            .query(
+                "RETURN [1, 2, 3][1..] AS suffix, left('abcd', 2) AS prefix, right('abcd', 2) AS tail",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            slices.rows[0].values[0],
+            Value::List(vec![Value::Integer(2), Value::Integer(3)])
+        );
+        assert_eq!(slices.rows[0].values[1], Value::String("ab".to_owned()));
+        assert_eq!(slices.rows[0].values[2], Value::String("cd".to_owned()));
     }
 
     #[test]
