@@ -317,6 +317,9 @@ The repository currently has the following completed checkpoints.
   query boundaries, update boundaries, schema/admin boundaries, and the
   supported expression and path forms documented in the support matrix.
 - `FOREACH` with `SET` is executable through the writable public API.
+- `USE 'neo4j'`, `FINISH`, optional subquery row preservation, wildcard
+  projections, and the supported scalar, collection, path, metadata, and
+  aggregate expressions have public API execution coverage.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
   together.
 
