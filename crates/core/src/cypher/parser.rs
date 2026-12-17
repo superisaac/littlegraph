@@ -2621,6 +2621,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_finish_after_return() {
+        let error = parse_query("CYPHER 25 RETURN 1 AS value FINISH")
+            .expect_err("FINISH cannot follow RETURN");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
