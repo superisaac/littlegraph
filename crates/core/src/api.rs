@@ -1874,7 +1874,9 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect_err("FOREACH requires a list");
-        assert!(invalid.to_string().contains("FOREACH expression must evaluate to a list"));
+        assert!(invalid
+            .to_string()
+            .contains("FOREACH expression must evaluate to a list"));
     }
 
     #[test]
@@ -1936,7 +1938,10 @@ mod transaction_option_tests {
             .expect_err("missing graph parameter must be rejected");
         assert!(missing.to_string().contains("missing parameter `missing`"));
         let dynamic = graph
-            .query("CYPHER 25 USE toString('neo4j') RETURN 1 AS value", Params::new())
+            .query(
+                "CYPHER 25 USE toString('neo4j') RETURN 1 AS value",
+                Params::new(),
+            )
             .expect_err("dynamic graph expression is unsupported");
         assert!(dynamic.to_string().contains("dynamic USE graph expression"));
     }
@@ -1963,7 +1968,10 @@ mod transaction_option_tests {
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         let next = graph
-            .query("CYPHER 25 RETURN 1 AS value NEXT RETURN value", Params::new())
+            .query(
+                "CYPHER 25 RETURN 1 AS value NEXT RETURN value",
+                Params::new(),
+            )
             .expect_err("NEXT execution is not implemented");
         assert!(next.to_string().contains("NEXT query segments"));
         let when = graph
@@ -2010,13 +2018,18 @@ mod transaction_option_tests {
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         let schema = graph
-            .query("CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)", Params::new())
+            .query(
+                "CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)",
+                Params::new(),
+            )
             .expect_err("schema backend is not implemented");
         assert!(schema.to_string().contains("schema command execution"));
         let admin = graph
             .query("CYPHER 25 SHOW DATABASES", Params::new())
             .expect_err("admin backend is not implemented");
-        assert!(admin.to_string().contains("administration command execution"));
+        assert!(admin
+            .to_string()
+            .contains("administration command execution"));
     }
 
     #[test]
