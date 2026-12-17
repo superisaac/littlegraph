@@ -1902,6 +1902,17 @@ mod transaction_option_tests {
         );
         assert_eq!(expressions.rows[0].values[1], Value::Integer(2));
         assert_eq!(expressions.rows[0].values[2], Value::Integer(1));
+        let lists = graph
+            .query(
+                "RETURN [x IN [1, 2] | x + 1] AS values, all(x IN [1, 2] WHERE x > 0) AS valid",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            lists.rows[0].values[0],
+            Value::List(vec![Value::Integer(2), Value::Integer(3)])
+        );
+        assert_eq!(lists.rows[0].values[1], Value::Boolean(true));
     }
 
     #[test]
