@@ -1913,6 +1913,18 @@ mod transaction_option_tests {
             Value::List(vec![Value::Integer(2), Value::Integer(3)])
         );
         assert_eq!(lists.rows[0].values[1], Value::Boolean(true));
+        let strings = graph
+            .query("RETURN substring('abcd', 1, 2) AS text, replace('aba', 'a', 'x') AS replaced, split('a,b', ',') AS parts", Params::new())
+            .unwrap();
+        assert_eq!(strings.rows[0].values[0], Value::String("bc".to_owned()));
+        assert_eq!(strings.rows[0].values[1], Value::String("xbx".to_owned()));
+        assert_eq!(
+            strings.rows[0].values[2],
+            Value::List(vec![
+                Value::String("a".to_owned()),
+                Value::String("b".to_owned())
+            ])
+        );
     }
 
     #[test]
