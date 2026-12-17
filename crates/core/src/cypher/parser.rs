@@ -12,12 +12,13 @@ use cypher_rs_zk::{
 };
 
 use crate::cypher::ast::{
-    ComparisonOperator, CreateRelationshipStatement, CreateStatement, DeleteStatement, Direction,
-    CallSubquery, Expression, ForeachStatement, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand,
-    OrderDirection, OrderItem, Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield,
-    PropertyPredicate, Query, QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, TransactionSubquery,
-    ReturnItem, ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
-    UnwindClause, WithProjection,
+    CallSubquery, ComparisonOperator, CreateRelationshipStatement, CreateStatement,
+    DeleteStatement, Direction, Expression, ForeachStatement, MatchClause, MergeAction,
+    MergeBranch, MergeStatement, NodePattern, Operand, OrderDirection, OrderItem, Pattern,
+    PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query, QueryOptions,
+    RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
+    ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
+    TransactionSubquery, UnwindClause, WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -29,7 +30,11 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
 
     let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
-    if query.clauses.iter().any(|clause| matches!(clause, Clause::Union(_))) {
+    if query
+        .clauses
+        .iter()
+        .any(|clause| matches!(clause, Clause::Union(_)))
+    {
         let mut segments: Vec<Vec<Clause>> = vec![Vec::new()];
         let mut union_all = Vec::new();
         for clause in query.clauses {
@@ -46,7 +51,9 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
                 let statement = build_statement(segment, options.clone())?;
                 match statement {
                     Statement::Single(query) => Ok(query),
-                    _ => Err(Error::UnsupportedQueryFeature("UNION write branches".to_string())),
+                    _ => Err(Error::UnsupportedQueryFeature(
+                        "UNION write branches".to_string(),
+                    )),
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -72,10 +79,16 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
     let write_indexes = clauses
         .iter()
         .enumerate()
-            .filter_map(|(index, clause)| {
+        .filter_map(|(index, clause)| {
             matches!(
                 clause,
-                Clause::Create(_) | Clause::Insert(_) | Clause::Replace(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Foreach(_)
+                Clause::Create(_)
+                    | Clause::Insert(_)
+                    | Clause::Replace(_)
+                    | Clause::Merge(_)
+                    | Clause::Set(_)
+                    | Clause::Delete(_)
+                    | Clause::Foreach(_)
             )
             .then_some(index)
         })
@@ -119,8 +132,17 @@ fn build_foreach_statement(
     let mut items = Vec::new();
     for clause in foreach.clauses {
         match clause {
-            Clause::Set(set) => items.extend(set.items.into_iter().map(convert_set_item).collect::<Result<Vec<_>>>()?),
-            _ => return Err(Error::UnsupportedWriteQuery("FOREACH currently supports SET items".to_string())),
+            Clause::Set(set) => items.extend(
+                set.items
+                    .into_iter()
+                    .map(convert_set_item)
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            _ => {
+                return Err(Error::UnsupportedWriteQuery(
+                    "FOREACH currently supports SET items".to_string(),
+                ))
+            }
         }
     }
     Ok(Statement::Foreach(ForeachStatement {
@@ -706,8 +728,20 @@ impl QueryBuilder {
             Clause::Call(clause) => self.push_procedure_call(clause),
             Clause::Subquery(clauses) => self.push_subquery(clauses, false),
             Clause::OptionalSubquery(clauses) => self.push_subquery(clauses, true),
-            Clause::SubqueryScope(_) => Err(Error::UnsupportedQueryFeature("subquery scope".to_string())),
-            Clause::SubqueryInTransactions { concurrent, batch_size, batch_size_parameter, concurrency, concurrency_parameter, on_error, status_variable, disjoint, .. } => {
+            Clause::SubqueryScope(_) => {
+                Err(Error::UnsupportedQueryFeature("subquery scope".to_string()))
+            }
+            Clause::SubqueryInTransactions {
+                concurrent,
+                batch_size,
+                batch_size_parameter,
+                concurrency,
+                concurrency_parameter,
+                on_error,
+                status_variable,
+                disjoint,
+                ..
+            } => {
                 self.transaction_subqueries.push(TransactionSubquery {
                     concurrent,
                     batch_size,
@@ -723,7 +757,9 @@ impl QueryBuilder {
             Clause::Use(expression) => self.push_use(expression),
             Clause::When(when) => self.push_when(when),
             Clause::Finish => self.push_finish(),
-            Clause::QueryBlock(_) => Err(Error::UnsupportedQueryFeature("query blocks".to_string())),
+            Clause::QueryBlock(_) => {
+                Err(Error::UnsupportedQueryFeature("query blocks".to_string()))
+            }
             Clause::Next => self.push_next(),
             Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
         }
@@ -959,7 +995,9 @@ impl QueryBuilder {
 
     fn push_use(&mut self, expression: Expr) -> Result<()> {
         if self.scope != Scope::Initial || self.graph_selection.is_some() {
-            return Err(Error::Parse("USE must be the first query clause".to_string()));
+            return Err(Error::Parse(
+                "USE must be the first query clause".to_string(),
+            ));
         }
         self.graph_selection = Some(convert_expression(expression)?);
         Ok(())
@@ -967,7 +1005,9 @@ impl QueryBuilder {
 
     fn push_finish(&mut self) -> Result<()> {
         if self.scope == Scope::Returned || self.finish {
-            return Err(Error::Parse("FINISH must terminate a query once".to_string()));
+            return Err(Error::Parse(
+                "FINISH must terminate a query once".to_string(),
+            ));
         }
         self.finish = true;
         Ok(())
@@ -975,7 +1015,9 @@ impl QueryBuilder {
 
     fn push_next(&mut self) -> Result<()> {
         if self.scope != Scope::Returned || self.next {
-            return Err(Error::Parse("NEXT must follow a completed query segment".to_string()));
+            return Err(Error::Parse(
+                "NEXT must follow a completed query segment".to_string(),
+            ));
         }
         self.next = true;
         self.returns = None;
@@ -985,7 +1027,9 @@ impl QueryBuilder {
 
     fn push_when(&mut self, _when: cypher_rs_zk::WhenClause) -> Result<()> {
         if self.when || self.scope == Scope::Returned {
-            return Err(Error::Parse("WHEN must occur once before RETURN".to_string()));
+            return Err(Error::Parse(
+                "WHEN must occur once before RETURN".to_string(),
+            ));
         }
         self.when = true;
         Ok(())
@@ -1002,7 +1046,11 @@ impl QueryBuilder {
             Scope::Initial => self.calls.push(call),
             Scope::AfterWith => self.post_with_with_calls.push(call),
             Scope::AfterSecondWith => self.post_with_with_calls.push(call),
-            Scope::Returned => return Err(Error::Parse("subquery cannot appear after RETURN".to_string())),
+            Scope::Returned => {
+                return Err(Error::Parse(
+                    "subquery cannot appear after RETURN".to_string(),
+                ))
+            }
         }
         Ok(())
     }
@@ -1085,7 +1133,11 @@ fn convert_query_options(options: &[cypher_rs_zk::QueryOption]) -> Result<QueryO
     Ok(converted)
 }
 
-fn query_to_call_subquery(query: Query, imports: &cypher_rs_zk::SubqueryImports, optional: bool) -> Result<CallSubquery> {
+fn query_to_call_subquery(
+    query: Query,
+    imports: &cypher_rs_zk::SubqueryImports,
+    optional: bool,
+) -> Result<CallSubquery> {
     let imports = match imports {
         cypher_rs_zk::SubqueryImports::All => Vec::new(),
         cypher_rs_zk::SubqueryImports::Named(names) => names.clone(),
@@ -1190,7 +1242,11 @@ fn convert_relationship(relationship: CypherRelPattern) -> Result<RelationshipPa
         ));
     }
     let (variable_length, min_hops, max_hops) = match relationship.range {
-        Some(range) => (true, range.start.unwrap_or(0) as usize, range.end.map(|value| value as usize)),
+        Some(range) => (
+            true,
+            range.start.unwrap_or(0) as usize,
+            range.end.map(|value| value as usize),
+        ),
         None => (false, 1, Some(1)),
     };
     Ok(RelationshipPattern {
@@ -1230,10 +1286,10 @@ fn convert_projection(clause: ReturnClause) -> Result<ReturnProjection> {
     }
     items.extend(
         clause
-        .items
-        .into_iter()
-        .map(|item| convert_return_item(item.expr, item.alias))
-        .collect::<Result<Vec<_>>>()?,
+            .items
+            .into_iter()
+            .map(|item| convert_return_item(item.expr, item.alias))
+            .collect::<Result<Vec<_>>>()?,
     );
     Ok(ReturnProjection::Items(items))
 }
@@ -1260,39 +1316,179 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             distinct,
             arguments: FunctionArguments::Wildcard,
         } if name.eq_ignore_ascii_case("count") => {
-            if distinct { ReturnExpression::CountDistinctStar } else { ReturnExpression::CountStar }
+            if distinct {
+                ReturnExpression::CountDistinctStar
+            } else {
+                ReturnExpression::CountStar
+            }
         }
         Expr::FunctionCall {
             name,
             distinct,
             arguments: FunctionArguments::Expressions(mut arguments),
-        } if matches!(name.to_ascii_lowercase().as_str(), "count" | "collect" | "sum" | "avg" | "min" | "max") && arguments.len() == 1 => {
+        } if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "count" | "collect" | "sum" | "avg" | "min" | "max"
+        ) && arguments.len() == 1 =>
+        {
             let argument = arguments.remove(0);
             let scalar = match argument {
                 Expr::Variable(variable) => match name.to_ascii_lowercase().as_str() {
-                    "count" => if distinct { ReturnExpression::CountDistinctVariable(variable) } else { ReturnExpression::CountVariable(variable) },
-                    "collect" => if distinct { ReturnExpression::CollectDistinctVariable(variable) } else { ReturnExpression::CollectVariable(variable) },
-                    "sum" => if distinct { ReturnExpression::SumDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::SumExpression(Expression::Operand(Operand::Variable(variable))) },
-                    "avg" => if distinct { ReturnExpression::AvgDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::AvgExpression(Expression::Operand(Operand::Variable(variable))) },
-                    "min" => if distinct { ReturnExpression::MinDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::MinExpression(Expression::Operand(Operand::Variable(variable))) },
-                    "max" => if distinct { ReturnExpression::MaxDistinctExpression(Expression::Operand(Operand::Variable(variable))) } else { ReturnExpression::MaxExpression(Expression::Operand(Operand::Variable(variable))) },
-                    _ => return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` on variable"))),
+                    "count" => {
+                        if distinct {
+                            ReturnExpression::CountDistinctVariable(variable)
+                        } else {
+                            ReturnExpression::CountVariable(variable)
+                        }
+                    }
+                    "collect" => {
+                        if distinct {
+                            ReturnExpression::CollectDistinctVariable(variable)
+                        } else {
+                            ReturnExpression::CollectVariable(variable)
+                        }
+                    }
+                    "sum" => {
+                        if distinct {
+                            ReturnExpression::SumDistinctExpression(Expression::Operand(
+                                Operand::Variable(variable),
+                            ))
+                        } else {
+                            ReturnExpression::SumExpression(Expression::Operand(Operand::Variable(
+                                variable,
+                            )))
+                        }
+                    }
+                    "avg" => {
+                        if distinct {
+                            ReturnExpression::AvgDistinctExpression(Expression::Operand(
+                                Operand::Variable(variable),
+                            ))
+                        } else {
+                            ReturnExpression::AvgExpression(Expression::Operand(Operand::Variable(
+                                variable,
+                            )))
+                        }
+                    }
+                    "min" => {
+                        if distinct {
+                            ReturnExpression::MinDistinctExpression(Expression::Operand(
+                                Operand::Variable(variable),
+                            ))
+                        } else {
+                            ReturnExpression::MinExpression(Expression::Operand(Operand::Variable(
+                                variable,
+                            )))
+                        }
+                    }
+                    "max" => {
+                        if distinct {
+                            ReturnExpression::MaxDistinctExpression(Expression::Operand(
+                                Operand::Variable(variable),
+                            ))
+                        } else {
+                            ReturnExpression::MaxExpression(Expression::Operand(Operand::Variable(
+                                variable,
+                            )))
+                        }
+                    }
+                    _ => {
+                        return Err(Error::UnsupportedQueryFeature(format!(
+                            "aggregate `{name}` on variable"
+                        )))
+                    }
                 },
                 Expr::Property { base, key } => {
-                    let Expr::Variable(variable) = *base else { return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` target"))); };
+                    let Expr::Variable(variable) = *base else {
+                        return Err(Error::UnsupportedQueryFeature(format!(
+                            "aggregate `{name}` target"
+                        )));
+                    };
                     match name.to_ascii_lowercase().as_str() {
-                        "count" => if distinct { ReturnExpression::CountDistinctProperty { variable, key } } else { ReturnExpression::CountProperty { variable, key } },
-                        "collect" => if distinct { ReturnExpression::CollectDistinctProperty { variable, key } } else { ReturnExpression::CollectProperty { variable, key } },
-                        "sum" => if distinct { ReturnExpression::SumDistinctExpression(Expression::Operand(Operand::Property { variable, key })) } else { ReturnExpression::SumExpression(Expression::Operand(Operand::Property { variable, key })) },
-                        "avg" => if distinct { ReturnExpression::AvgDistinctExpression(Expression::Operand(Operand::Property { variable, key })) } else { ReturnExpression::AvgExpression(Expression::Operand(Operand::Property { variable, key })) },
-                        "min" => if distinct { ReturnExpression::MinDistinctExpression(Expression::Operand(Operand::Property { variable, key })) } else { ReturnExpression::MinExpression(Expression::Operand(Operand::Property { variable, key })) },
-                        "max" => if distinct { ReturnExpression::MaxDistinctExpression(Expression::Operand(Operand::Property { variable, key })) } else { ReturnExpression::MaxExpression(Expression::Operand(Operand::Property { variable, key })) },
-                        _ => return Err(Error::UnsupportedQueryFeature(format!("aggregate `{name}` on property"))),
+                        "count" => {
+                            if distinct {
+                                ReturnExpression::CountDistinctProperty { variable, key }
+                            } else {
+                                ReturnExpression::CountProperty { variable, key }
+                            }
+                        }
+                        "collect" => {
+                            if distinct {
+                                ReturnExpression::CollectDistinctProperty { variable, key }
+                            } else {
+                                ReturnExpression::CollectProperty { variable, key }
+                            }
+                        }
+                        "sum" => {
+                            if distinct {
+                                ReturnExpression::SumDistinctExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            } else {
+                                ReturnExpression::SumExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            }
+                        }
+                        "avg" => {
+                            if distinct {
+                                ReturnExpression::AvgDistinctExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            } else {
+                                ReturnExpression::AvgExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            }
+                        }
+                        "min" => {
+                            if distinct {
+                                ReturnExpression::MinDistinctExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            } else {
+                                ReturnExpression::MinExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            }
+                        }
+                        "max" => {
+                            if distinct {
+                                ReturnExpression::MaxDistinctExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            } else {
+                                ReturnExpression::MaxExpression(Expression::Operand(
+                                    Operand::Property { variable, key },
+                                ))
+                            }
+                        }
+                        _ => {
+                            return Err(Error::UnsupportedQueryFeature(format!(
+                                "aggregate `{name}` on property"
+                            )))
+                        }
                     }
                 }
                 expression => match name.to_ascii_lowercase().as_str() {
-                    "count" => if distinct { ReturnExpression::CountDistinctExpression(convert_expression(expression)?) } else { ReturnExpression::CountExpression(convert_expression(expression)?) },
-                    "collect" => if distinct { ReturnExpression::CollectDistinctExpression(convert_expression(expression)?) } else { ReturnExpression::CollectExpression(convert_expression(expression)?) },
+                    "count" => {
+                        if distinct {
+                            ReturnExpression::CountDistinctExpression(convert_expression(
+                                expression,
+                            )?)
+                        } else {
+                            ReturnExpression::CountExpression(convert_expression(expression)?)
+                        }
+                    }
+                    "collect" => {
+                        if distinct {
+                            ReturnExpression::CollectDistinctExpression(convert_expression(
+                                expression,
+                            )?)
+                        } else {
+                            ReturnExpression::CollectExpression(convert_expression(expression)?)
+                        }
+                    }
                     "sum" => ReturnExpression::SumExpression(convert_expression(expression)?),
                     "avg" => ReturnExpression::AvgExpression(convert_expression(expression)?),
                     "min" => ReturnExpression::MinExpression(convert_expression(expression)?),
@@ -1318,7 +1514,20 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             name,
             arguments: FunctionArguments::Expressions(arguments),
             ..
-        } if matches!(name.to_ascii_lowercase().as_str(), "labels" | "type" | "properties" | "keys" | "id" | "startnode" | "endnode" | "nodes" | "relationships" | "length") => {
+        } if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "labels"
+                | "type"
+                | "properties"
+                | "keys"
+                | "id"
+                | "startnode"
+                | "endnode"
+                | "nodes"
+                | "relationships"
+                | "length"
+        ) =>
+        {
             let [Expr::Variable(variable)] = arguments.as_slice() else {
                 return Err(Error::Validation(format!("{name}() requires one variable")));
             };
@@ -1370,15 +1579,31 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             let items = items
                 .into_iter()
                 .map(|item| match item {
-                    cypher_rs_zk::MapProjectionItem::AllProperties => Ok(crate::cypher::ast::MapProjectionItem::AllProperties),
-                    cypher_rs_zk::MapProjectionItem::Property(key) => Ok(crate::cypher::ast::MapProjectionItem::Property(key)),
-                    cypher_rs_zk::MapProjectionItem::Variable(name) => Ok(crate::cypher::ast::MapProjectionItem::Variable(name)),
-                    cypher_rs_zk::MapProjectionItem::Literal { key, value } => Ok(crate::cypher::ast::MapProjectionItem::Expression { key, expression: convert_expression(value)? }),
+                    cypher_rs_zk::MapProjectionItem::AllProperties => {
+                        Ok(crate::cypher::ast::MapProjectionItem::AllProperties)
+                    }
+                    cypher_rs_zk::MapProjectionItem::Property(key) => {
+                        Ok(crate::cypher::ast::MapProjectionItem::Property(key))
+                    }
+                    cypher_rs_zk::MapProjectionItem::Variable(name) => {
+                        Ok(crate::cypher::ast::MapProjectionItem::Variable(name))
+                    }
+                    cypher_rs_zk::MapProjectionItem::Literal { key, value } => {
+                        Ok(crate::cypher::ast::MapProjectionItem::Expression {
+                            key,
+                            expression: convert_expression(value)?,
+                        })
+                    }
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Expression::MapProjection { variable, items })
         }
-        Expr::PatternComprehension { pattern, predicate, projection, .. } => {
+        Expr::PatternComprehension {
+            pattern,
+            predicate,
+            projection,
+            ..
+        } => {
             let predicate = predicate
                 .map(|value| convert_predicate(*value))
                 .transpose()?
@@ -1389,10 +1614,15 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 projection: Box::new(convert_expression(*projection)?),
             })
         }
-        Expr::Reduce { accumulator, initial, variable, source, expression } => {
-            let expression = expression.ok_or_else(|| {
-                Error::Parse("REDUCE expression is missing its body".to_string())
-            })?;
+        Expr::Reduce {
+            accumulator,
+            initial,
+            variable,
+            source,
+            expression,
+        } => {
+            let expression = expression
+                .ok_or_else(|| Error::Parse("REDUCE expression is missing its body".to_string()))?;
             Ok(Expression::Reduce {
                 accumulator,
                 initial: Box::new(convert_expression(*initial)?),
@@ -1403,7 +1633,12 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
         }
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
-        Expr::ListComprehension { variable, source, predicate, projection } => {
+        Expr::ListComprehension {
+            variable,
+            source,
+            predicate,
+            projection,
+        } => {
             let predicate = predicate
                 .map(|value| convert_predicate(*value).map(Box::new))
                 .transpose()?;
@@ -1415,20 +1650,37 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     .map(|value| convert_expression(*value))
                     .transpose()?
                     .map(Box::new)
-                    .unwrap_or_else(|| Box::new(Expression::Operand(Operand::Variable(variable.clone())))),
+                    .unwrap_or_else(|| {
+                        Box::new(Expression::Operand(Operand::Variable(variable.clone())))
+                    }),
             })
         }
-        Expr::CollectionPredicate { kind, variable, source, predicate } => {
+        Expr::CollectionPredicate {
+            kind,
+            variable,
+            source,
+            predicate,
+        } => {
             let mode = match kind {
-                cypher_rs_zk::CollectionPredicateKind::All => crate::cypher::ast::ListPredicateMode::All,
-                cypher_rs_zk::CollectionPredicateKind::Any => crate::cypher::ast::ListPredicateMode::Any,
-                cypher_rs_zk::CollectionPredicateKind::None => crate::cypher::ast::ListPredicateMode::None,
-                cypher_rs_zk::CollectionPredicateKind::Single => crate::cypher::ast::ListPredicateMode::Single,
+                cypher_rs_zk::CollectionPredicateKind::All => {
+                    crate::cypher::ast::ListPredicateMode::All
+                }
+                cypher_rs_zk::CollectionPredicateKind::Any => {
+                    crate::cypher::ast::ListPredicateMode::Any
+                }
+                cypher_rs_zk::CollectionPredicateKind::None => {
+                    crate::cypher::ast::ListPredicateMode::None
+                }
+                cypher_rs_zk::CollectionPredicateKind::Single => {
+                    crate::cypher::ast::ListPredicateMode::Single
+                }
             };
             let predicate = predicate
                 .map(|value| convert_predicate(*value))
                 .transpose()?
-                .unwrap_or(Predicate::Boolean(Expression::Literal(Value::Boolean(true))));
+                .unwrap_or(Predicate::Boolean(Expression::Literal(Value::Boolean(
+                    true,
+                ))));
             Ok(Expression::ListPredicate {
                 mode,
                 variable,
@@ -1436,7 +1688,11 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 predicate: Box::new(predicate),
             })
         }
-        Expr::Case { operand, alternatives, else_expr } => {
+        Expr::Case {
+            operand,
+            alternatives,
+            else_expr,
+        } => {
             if let Some(operand) = operand {
                 let alternatives = alternatives
                     .into_iter()
@@ -1493,7 +1749,11 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 key: "__littlegraph_element_id".to_owned(),
             }))
         }
-        Expr::FunctionCall { name, arguments: FunctionArguments::Expressions(arguments), .. } => {
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } => {
             let name_lower = name.to_ascii_lowercase();
             if name_lower == "range" && (2..=3).contains(&arguments.len()) {
                 let mut values = arguments.into_iter().map(convert_expression);
@@ -1507,7 +1767,11 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 let value = Box::new(values.next().expect("substring value")?);
                 let start = Box::new(values.next().expect("substring start")?);
                 let length = values.next().map(|value| value.map(Box::new)).transpose()?;
-                return Ok(Expression::Substring { value, start, length });
+                return Ok(Expression::Substring {
+                    value,
+                    start,
+                    length,
+                });
             }
             if name_lower == "replace" && arguments.len() == 3 {
                 let mut values = arguments.into_iter().map(convert_expression);
@@ -1549,18 +1813,58 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                         .collect::<Result<Vec<_>>>()?,
                 ));
             }
-            if matches!(name_lower.as_str(), "radians" | "degrees" | "sin" | "cos" | "tan" | "cot" | "acos" | "asin" | "atan" | "haversin") && arguments.len() == 1 {
+            if matches!(
+                name_lower.as_str(),
+                "radians"
+                    | "degrees"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "cot"
+                    | "acos"
+                    | "asin"
+                    | "atan"
+                    | "haversin"
+            ) && arguments.len() == 1
+            {
                 let argument = Box::new(convert_expression(arguments[0].clone())?);
                 return Ok(match name_lower.as_str() {
-                    "radians" => Expression::AngleConversion { mode: crate::cypher::ast::AngleConversionMode::Radians, expression: argument },
-                    "degrees" => Expression::AngleConversion { mode: crate::cypher::ast::AngleConversionMode::Degrees, expression: argument },
-                    "sin" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Sin, expression: argument },
-                    "cos" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Cos, expression: argument },
-                    "tan" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Tan, expression: argument },
-                    "cot" => Expression::Trigonometric { mode: crate::cypher::ast::TrigonometricMode::Cot, expression: argument },
-                    "acos" => Expression::InverseTrigonometric { mode: crate::cypher::ast::InverseTrigonometricMode::Acos, expression: argument },
-                    "asin" => Expression::InverseTrigonometric { mode: crate::cypher::ast::InverseTrigonometricMode::Asin, expression: argument },
-                    "atan" => Expression::InverseTrigonometric { mode: crate::cypher::ast::InverseTrigonometricMode::Atan, expression: argument },
+                    "radians" => Expression::AngleConversion {
+                        mode: crate::cypher::ast::AngleConversionMode::Radians,
+                        expression: argument,
+                    },
+                    "degrees" => Expression::AngleConversion {
+                        mode: crate::cypher::ast::AngleConversionMode::Degrees,
+                        expression: argument,
+                    },
+                    "sin" => Expression::Trigonometric {
+                        mode: crate::cypher::ast::TrigonometricMode::Sin,
+                        expression: argument,
+                    },
+                    "cos" => Expression::Trigonometric {
+                        mode: crate::cypher::ast::TrigonometricMode::Cos,
+                        expression: argument,
+                    },
+                    "tan" => Expression::Trigonometric {
+                        mode: crate::cypher::ast::TrigonometricMode::Tan,
+                        expression: argument,
+                    },
+                    "cot" => Expression::Trigonometric {
+                        mode: crate::cypher::ast::TrigonometricMode::Cot,
+                        expression: argument,
+                    },
+                    "acos" => Expression::InverseTrigonometric {
+                        mode: crate::cypher::ast::InverseTrigonometricMode::Acos,
+                        expression: argument,
+                    },
+                    "asin" => Expression::InverseTrigonometric {
+                        mode: crate::cypher::ast::InverseTrigonometricMode::Asin,
+                        expression: argument,
+                    },
+                    "atan" => Expression::InverseTrigonometric {
+                        mode: crate::cypher::ast::InverseTrigonometricMode::Atan,
+                        expression: argument,
+                    },
                     "haversin" => Expression::Haversin(argument),
                     _ => unreachable!(),
                 });
@@ -1600,11 +1904,26 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 "log" => Ok(Expression::Log(argument)),
                 "log10" => Ok(Expression::Log10(argument)),
                 "exp" => Ok(Expression::Exp(argument)),
-                "ceil" => Ok(Expression::Rounding { mode: crate::cypher::ast::RoundingMode::Ceil, expression: argument }),
-                "floor" => Ok(Expression::Rounding { mode: crate::cypher::ast::RoundingMode::Floor, expression: argument }),
-                "trim" => Ok(Expression::Trim { mode: crate::cypher::ast::TrimMode::Both, expression: argument }),
-                "ltrim" => Ok(Expression::Trim { mode: crate::cypher::ast::TrimMode::Left, expression: argument }),
-                "rtrim" => Ok(Expression::Trim { mode: crate::cypher::ast::TrimMode::Right, expression: argument }),
+                "ceil" => Ok(Expression::Rounding {
+                    mode: crate::cypher::ast::RoundingMode::Ceil,
+                    expression: argument,
+                }),
+                "floor" => Ok(Expression::Rounding {
+                    mode: crate::cypher::ast::RoundingMode::Floor,
+                    expression: argument,
+                }),
+                "trim" => Ok(Expression::Trim {
+                    mode: crate::cypher::ast::TrimMode::Both,
+                    expression: argument,
+                }),
+                "ltrim" => Ok(Expression::Trim {
+                    mode: crate::cypher::ast::TrimMode::Left,
+                    expression: argument,
+                }),
+                "rtrim" => Ok(Expression::Trim {
+                    mode: crate::cypher::ast::TrimMode::Right,
+                    expression: argument,
+                }),
                 _ => Err(Error::UnsupportedQueryFeature(format!("function `{name}`"))),
             }
         }
@@ -1630,8 +1949,14 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
         }
         Expr::Slice { base, start, end } => Ok(Expression::ListSlice {
             value: Box::new(convert_expression(*base)?),
-            start: start.map(|value| convert_expression(*value)).transpose()?.map(Box::new),
-            end: end.map(|value| convert_expression(*value)).transpose()?.map(Box::new),
+            start: start
+                .map(|value| convert_expression(*value))
+                .transpose()?
+                .map(Box::new),
+            end: end
+                .map(|value| convert_expression(*value))
+                .transpose()?
+                .map(Box::new),
         }),
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => Ok(Expression::Predicate(
             Box::new(convert_binary_predicate(op, *lhs, *rhs)?),
@@ -1671,11 +1996,17 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
             arguments: FunctionArguments::Expressions(arguments),
             ..
         } if name.eq_ignore_ascii_case("exists") && arguments.len() == 1 => {
-            let Expr::Property { base, key } = arguments.into_iter().next().expect("exists argument") else {
-                return Err(Error::Validation("exists() requires a property expression".to_string()));
+            let Expr::Property { base, key } =
+                arguments.into_iter().next().expect("exists argument")
+            else {
+                return Err(Error::Validation(
+                    "exists() requires a property expression".to_string(),
+                ));
             };
             let Expr::Variable(variable) = *base else {
-                return Err(Error::Validation("exists() requires a variable property".to_string()));
+                return Err(Error::Validation(
+                    "exists() requires a variable property".to_string(),
+                ));
             };
             Ok(Predicate::Exists(Operand::Property { variable, key }))
         }
@@ -1689,10 +2020,16 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
                     Clause::Match(clause) => matches.push(convert_match(clause)?),
                     Clause::Where(expression) => {
                         let predicate = convert_predicate(expression)?;
-                        let target = matches.last_mut().ok_or_else(|| Error::Parse("EXISTS WHERE requires MATCH".to_string()))?;
+                        let target = matches.last_mut().ok_or_else(|| {
+                            Error::Parse("EXISTS WHERE requires MATCH".to_string())
+                        })?;
                         target.predicate = Some(predicate);
                     }
-                    _ => return Err(Error::UnsupportedQueryFeature("EXISTS subquery clause".to_string())),
+                    _ => {
+                        return Err(Error::UnsupportedQueryFeature(
+                            "EXISTS subquery clause".to_string(),
+                        ))
+                    }
                 }
             }
             Ok(Predicate::ExistsSubquery(matches))
@@ -1892,15 +2229,24 @@ mod tests {
 
     #[test]
     fn parses_cypher25_let_as_scope_preserving_projection() {
-        let query = parse_query("CYPHER 25 LET 1 AS seed RETURN seed")
-            .expect("parse Cypher 25 LET");
+        let query =
+            parse_query("CYPHER 25 LET 1 AS seed RETURN seed").expect("parse Cypher 25 LET");
         let with = query.with.expect("LET is represented as a projection");
         let ReturnProjection::Items(items) = with.projection else {
             panic!("expected LET projection items");
         };
-        assert!(matches!(items.first().map(|item| &item.expression), Some(ReturnExpression::Star)));
-        assert!(matches!(items.get(1).map(|item| &item.expression), Some(ReturnExpression::Scalar(Expression::Literal(_)))));
-        assert_eq!(items.get(1).and_then(|item| item.alias.as_deref()), Some("seed"));
+        assert!(matches!(
+            items.first().map(|item| &item.expression),
+            Some(ReturnExpression::Star)
+        ));
+        assert!(matches!(
+            items.get(1).map(|item| &item.expression),
+            Some(ReturnExpression::Scalar(Expression::Literal(_)))
+        ));
+        assert_eq!(
+            items.get(1).and_then(|item| item.alias.as_deref()),
+            Some("seed")
+        );
         assert_eq!(query.options.cypher_version.as_deref(), Some("25"));
     }
 
@@ -1910,12 +2256,15 @@ mod tests {
             .expect("parse Cypher 25 subquery");
         assert_eq!(query.calls.len(), 1);
         assert!(query.calls[0].imports.is_empty());
-        assert_eq!(query.calls[0].returns, ReturnProjection::Items(vec![
-            crate::cypher::ast::ReturnItem {
-                expression: ReturnExpression::Scalar(Expression::Literal(crate::value::Value::Integer(1))),
+        assert_eq!(
+            query.calls[0].returns,
+            ReturnProjection::Items(vec![crate::cypher::ast::ReturnItem {
+                expression: ReturnExpression::Scalar(Expression::Literal(
+                    crate::value::Value::Integer(1)
+                )),
                 alias: Some("value".to_string()),
-            }
-        ]));
+            }])
+        );
     }
 
     #[test]
@@ -1924,18 +2273,23 @@ mod tests {
             "CYPHER 25 CREATE VECTOR INDEX movie_embedding FOR (m:Movie) ON (m.embedding)",
         )
         .expect("schema AST");
-        let schema_error = crate::cypher::planner::plan(schema).expect_err("schema execution is outside the graph query IR");
-        assert!(schema_error.to_string().contains("schema command execution"));
+        let schema_error = crate::cypher::planner::plan(schema)
+            .expect_err("schema execution is outside the graph query IR");
+        assert!(schema_error
+            .to_string()
+            .contains("schema command execution"));
 
         let admin = parse_query("CYPHER 25 SHOW DATABASES").expect("administration AST");
-        let admin_error = crate::cypher::planner::plan(admin).expect_err("administration execution is outside the graph query IR");
-        assert!(admin_error.to_string().contains("administration command execution"));
+        let admin_error = crate::cypher::planner::plan(admin)
+            .expect_err("administration execution is outside the graph query IR");
+        assert!(admin_error
+            .to_string()
+            .contains("administration command execution"));
     }
 
     #[test]
     fn preserves_use_graph_selection_until_planning() {
-        let query = parse_query("CYPHER 25 USE 'neo4j' RETURN 1 AS value")
-            .expect("parse USE");
+        let query = parse_query("CYPHER 25 USE 'neo4j' RETURN 1 AS value").expect("parse USE");
         assert!(query.graph_selection.is_some());
         let error = crate::cypher::planner::plan(query).expect_err("USE needs a backend");
         assert!(error.to_string().contains("USE graph selection"));
@@ -1943,17 +2297,17 @@ mod tests {
 
     #[test]
     fn preserves_finish_until_planning() {
-        let query = parse_query("CYPHER 25 MATCH (n) FINISH")
-            .expect("parse FINISH");
+        let query = parse_query("CYPHER 25 MATCH (n) FINISH").expect("parse FINISH");
         assert!(query.finish);
-        let error = crate::cypher::planner::plan(query).expect_err("FINISH needs an execution boundary");
+        let error =
+            crate::cypher::planner::plan(query).expect_err("FINISH needs an execution boundary");
         assert!(error.to_string().contains("FINISH execution"));
     }
 
     #[test]
     fn preserves_next_segment_boundary_until_planning() {
-        let query = parse_query("CYPHER 25 RETURN 1 AS value NEXT RETURN value")
-            .expect("parse NEXT");
+        let query =
+            parse_query("CYPHER 25 RETURN 1 AS value NEXT RETURN value").expect("parse NEXT");
         assert!(query.next);
         let error = crate::cypher::planner::plan(query).expect_err("NEXT needs segment execution");
         assert!(error.to_string().contains("NEXT query segments"));
@@ -1961,8 +2315,8 @@ mod tests {
 
     #[test]
     fn parses_union_branches_into_statement_union() {
-        let statement = parse_statement("RETURN 1 AS value UNION ALL RETURN 2 AS value")
-            .expect("parse UNION");
+        let statement =
+            parse_statement("RETURN 1 AS value UNION ALL RETURN 2 AS value").expect("parse UNION");
         let Statement::Union { first, parts } = statement else {
             panic!("expected UNION statement");
         };
@@ -1976,8 +2330,7 @@ mod tests {
         let query = parse_query("CYPHER 25 OPTIONAL CALL () { RETURN 1 AS value } RETURN value")
             .expect("parse OPTIONAL CALL");
         assert!(query.calls[0].optional);
-        let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value")
-            .expect("parse WHEN");
+        let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value").expect("parse WHEN");
         assert!(query.when);
         assert!(crate::cypher::planner::plan(query).is_err());
     }
@@ -2038,8 +2391,8 @@ mod tests {
 
     #[test]
     fn converts_case_expression() {
-        let query = parse_query("RETURN CASE WHEN true THEN 1 ELSE 0 END AS value")
-            .expect("parse CASE");
+        let query =
+            parse_query("RETURN CASE WHEN true THEN 1 ELSE 0 END AS value").expect("parse CASE");
         assert!(matches!(
             return_items(&query)[0].expression,
             ReturnExpression::Scalar(Expression::Case { .. })
@@ -2086,18 +2439,30 @@ mod tests {
     fn converts_exists_subquery_predicate() {
         let query = parse_query("MATCH (n) WHERE EXISTS { MATCH (n)-->(m) } RETURN n")
             .expect("parse EXISTS subquery");
-        assert!(matches!(query.predicate, Some(Predicate::ExistsSubquery(_))));
+        assert!(matches!(
+            query.predicate,
+            Some(Predicate::ExistsSubquery(_))
+        ));
         let query = parse_query("MATCH (n) WHERE exists(n.name) RETURN n")
             .expect("parse property exists predicate");
-        assert!(matches!(query.predicate, Some(Predicate::Exists(Operand::Property { .. }))));
+        assert!(matches!(
+            query.predicate,
+            Some(Predicate::Exists(Operand::Property { .. }))
+        ));
     }
 
     #[test]
     fn converts_scalar_function_expressions() {
         let query = parse_query("RETURN toLower('Alice') AS name, size([1, 2]) AS count")
             .expect("parse scalar functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::ToLower(_))));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Size(_))));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::ToLower(_))
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::Size(_))
+        ));
     }
 
     #[test]
@@ -2106,55 +2471,99 @@ mod tests {
             "RETURN range(1, 3) AS numbers, substring('abcd', 1, 2) AS text, pi() AS circle",
         )
         .expect("parse scalar functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Range { .. })));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Substring { .. })));
-        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Pi)));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Range { .. })
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::Substring { .. })
+        ));
+        assert!(matches!(
+            return_items(&query)[2].expression,
+            ReturnExpression::Scalar(Expression::Pi)
+        ));
     }
 
     #[test]
     fn converts_coalesce_function() {
-        let query = parse_query("RETURN coalesce(null, 'value') AS value")
-            .expect("parse coalesce");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Coalesce(_))));
+        let query = parse_query("RETURN coalesce(null, 'value') AS value").expect("parse coalesce");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Coalesce(_))
+        ));
     }
 
     #[test]
     fn converts_aggregate_projections() {
         let query = parse_query("MATCH (n) RETURN count(n) AS total, collect(n) AS nodes")
             .expect("parse aggregates");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::CountVariable(_)));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::CollectVariable(_)));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::CountVariable(_)
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::CollectVariable(_)
+        ));
         let query = parse_query("MATCH (n) RETURN sum(n.score) AS total, avg(n.score) AS average")
             .expect("parse numeric aggregates");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::SumProperty { .. } | ReturnExpression::SumExpression(_)));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::AvgProperty { .. } | ReturnExpression::AvgExpression(_)));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::SumProperty { .. } | ReturnExpression::SumExpression(_)
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::AvgProperty { .. } | ReturnExpression::AvgExpression(_)
+        ));
         let query = parse_query("MATCH (n) RETURN sum(DISTINCT n.score) AS total")
             .expect("parse distinct aggregate");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::SumDistinctExpression(_)));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::SumDistinctExpression(_)
+        ));
     }
 
     #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Operand(Operand::DynamicProperty { .. }))));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::ListIndex { .. })));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Operand(Operand::DynamicProperty { .. }))
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::ListIndex { .. })
+        ));
     }
 
     #[test]
     fn converts_graph_metadata_functions() {
         let query = parse_query("MATCH (n) RETURN labels(n) AS labels, properties(n) AS props")
             .expect("parse graph metadata functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Labels(_)));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Properties(_)));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Labels(_)
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Properties(_)
+        ));
     }
 
     #[test]
     fn converts_entity_access_functions() {
         let query = parse_query("MATCH (n)-[r]->(m) RETURN id(n) AS id, startNode(r) AS start")
             .expect("parse entity functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Id(_)));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::StartNode(_)));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Id(_)
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::StartNode(_)
+        ));
     }
 
     #[test]
@@ -2171,13 +2580,15 @@ mod tests {
     fn preserves_shortest_path_mode() {
         let query = parse_query("MATCH p = shortestPath((a)-[:KNOWS*]->(b)) RETURN p")
             .expect("parse shortest path");
-        assert_eq!(query.pattern.shortest_path, Some(crate::cypher::ast::ShortestPathMode::Single));
+        assert_eq!(
+            query.pattern.shortest_path,
+            Some(crate::cypher::ast::ShortestPathMode::Single)
+        );
     }
 
     #[test]
     fn preserves_named_path_binding() {
-        let query = parse_query("MATCH p = (a)-[:KNOWS]->(b) RETURN p")
-            .expect("parse named path");
+        let query = parse_query("MATCH p = (a)-[:KNOWS]->(b) RETURN p").expect("parse named path");
         assert_eq!(query.pattern.variable.as_deref(), Some("p"));
     }
 
@@ -2185,42 +2596,95 @@ mod tests {
     fn converts_numeric_functions() {
         let query = parse_query("RETURN sign(-1) AS sign, floor(1.5) AS floor, log10(100) AS log")
             .expect("parse numeric functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Sign(_))));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Rounding { .. })));
-        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Log10(_))));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Sign(_))
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::Rounding { .. })
+        ));
+        assert!(matches!(
+            return_items(&query)[2].expression,
+            ReturnExpression::Scalar(Expression::Log10(_))
+        ));
     }
 
     #[test]
     fn converts_trigonometric_functions() {
-        let query = parse_query("RETURN sin(0) AS sine, radians(180) AS angle, atan2(1, 2) AS ratio")
-            .expect("parse trigonometric functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Trigonometric { .. })));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::AngleConversion { .. })));
-        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Atan2 { .. })));
+        let query =
+            parse_query("RETURN sin(0) AS sine, radians(180) AS angle, atan2(1, 2) AS ratio")
+                .expect("parse trigonometric functions");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Trigonometric { .. })
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::AngleConversion { .. })
+        ));
+        assert!(matches!(
+            return_items(&query)[2].expression,
+            ReturnExpression::Scalar(Expression::Atan2 { .. })
+        ));
     }
 
     #[test]
     fn converts_trim_functions() {
-        let query = parse_query("RETURN trim(' value ') AS both, ltrim(' value') AS left, rtrim('value ') AS right")
-            .expect("parse trim functions");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Both, .. })));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Left, .. })));
-        assert!(matches!(return_items(&query)[2].expression, ReturnExpression::Scalar(Expression::Trim { mode: crate::cypher::ast::TrimMode::Right, .. })));
+        let query = parse_query(
+            "RETURN trim(' value ') AS both, ltrim(' value') AS left, rtrim('value ') AS right",
+        )
+        .expect("parse trim functions");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Trim {
+                mode: crate::cypher::ast::TrimMode::Both,
+                ..
+            })
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::Trim {
+                mode: crate::cypher::ast::TrimMode::Left,
+                ..
+            })
+        ));
+        assert!(matches!(
+            return_items(&query)[2].expression,
+            ReturnExpression::Scalar(Expression::Trim {
+                mode: crate::cypher::ast::TrimMode::Right,
+                ..
+            })
+        ));
     }
 
     #[test]
     fn converts_left_and_right_string_slices() {
         let query = parse_query("RETURN left('abcd', 2) AS left, right('abcd', 2) AS right")
             .expect("parse string slices");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Left, .. })));
-        assert!(matches!(return_items(&query)[1].expression, ReturnExpression::Scalar(Expression::StringSlice { mode: crate::cypher::ast::StringSliceMode::Right, .. })));
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::StringSlice {
+                mode: crate::cypher::ast::StringSliceMode::Left,
+                ..
+            })
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::Scalar(Expression::StringSlice {
+                mode: crate::cypher::ast::StringSliceMode::Right,
+                ..
+            })
+        ));
     }
 
     #[test]
     fn converts_char_length_alias() {
-        let query = parse_query("RETURN char_length('abc') AS length")
-            .expect("parse char_length");
-        assert!(matches!(return_items(&query)[0].expression, ReturnExpression::Scalar(Expression::Size(_))));
+        let query = parse_query("RETURN char_length('abc') AS length").expect("parse char_length");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::Size(_))
+        ));
     }
 
     #[test]
