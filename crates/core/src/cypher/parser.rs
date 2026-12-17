@@ -2471,6 +2471,19 @@ mod tests {
     }
 
     #[test]
+    fn converts_pattern_comprehension_with_predicate() {
+        let query = parse_query("MATCH (n) RETURN [(n)-->(m) WHERE m.id > 0 | m] AS values")
+            .expect("parse filtered pattern comprehension");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::Scalar(Expression::PatternComprehension {
+                predicate: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn converts_reduce_expression() {
         let query = parse_query("RETURN reduce(total = 0, x IN [1, 2] | total + x) AS total")
             .expect("parse REDUCE");
