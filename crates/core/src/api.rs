@@ -1893,6 +1893,15 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.columns, ["n"]);
         assert_eq!(result.rows.len(), 1);
+        let expressions = graph
+            .query("RETURN toLower('ALICE') AS name, size([1, 2]) AS length, CASE WHEN true THEN 1 ELSE 0 END AS flag", Params::new())
+            .unwrap();
+        assert_eq!(
+            expressions.rows[0].values[0],
+            Value::String("alice".to_owned())
+        );
+        assert_eq!(expressions.rows[0].values[1], Value::Integer(2));
+        assert_eq!(expressions.rows[0].values[2], Value::Integer(1));
     }
 
     #[test]
