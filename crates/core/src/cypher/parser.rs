@@ -114,18 +114,20 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
 
     match write {
         Clause::Create(create) => build_create_statement(matches, create, trailing),
-        Clause::Insert(create) => build_create_statement(matches, create, trailing)
-            .map(|statement| match statement {
+        Clause::Insert(create) => {
+            build_create_statement(matches, create, trailing).map(|statement| match statement {
                 Statement::Create(value) => Statement::Insert(value),
                 Statement::CreateRelationship(value) => Statement::CreateRelationship(value),
                 other => other,
-            }),
-        Clause::Replace(create) => build_create_statement(matches, create, trailing)
-            .map(|statement| match statement {
+            })
+        }
+        Clause::Replace(create) => {
+            build_create_statement(matches, create, trailing).map(|statement| match statement {
                 Statement::Create(value) => Statement::Replace(value),
                 Statement::CreateRelationship(value) => Statement::CreateRelationship(value),
                 other => other,
-            }),
+            })
+        }
         Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
         Clause::Set(set) => build_set_statement(matches, set, trailing),
         Clause::Foreach(foreach) => build_foreach_statement(matches, foreach, trailing),
@@ -2345,8 +2347,10 @@ mod tests {
         let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value").expect("parse WHEN");
         assert!(query.when);
         assert!(crate::cypher::planner::plan(query).is_err());
-        let duplicate = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value WHEN false THEN RETURN 2 AS value")
-            .expect("multiple WHEN branches");
+        let duplicate = parse_query(
+            "CYPHER 25 WHEN true THEN RETURN 1 AS value WHEN false THEN RETURN 2 AS value",
+        )
+        .expect("multiple WHEN branches");
         assert!(crate::cypher::planner::plan(duplicate).is_err());
     }
 
@@ -2537,6 +2541,18 @@ mod tests {
             return_items(&query)[0].expression,
             ReturnExpression::SumDistinctExpression(_)
         ));
+        let query = parse_query(
+            "MATCH (n) RETURN count(DISTINCT n) AS total, collect(DISTINCT n) AS nodes",
+        )
+        .expect("parse distinct count collect");
+        assert!(matches!(
+            return_items(&query)[0].expression,
+            ReturnExpression::CountDistinctVariable(_)
+        ));
+        assert!(matches!(
+            return_items(&query)[1].expression,
+            ReturnExpression::CollectDistinctVariable(_)
+        ));
     }
 
     #[test]
@@ -2573,22 +2589,22 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_cypher_version_declarations() {
-        let error = parse_query("CYPHER 25 CYPHER 25 RETURN 1")
-            .expect_err("duplicate version declaration");
-        assert!(error.to_string().contains("only one CYPHER version declaration"));
+        let error =
+            parse_query("CYPHER 25 CYPHER 25 RETURN 1").expect_err("duplicate version declaration");
+        assert!(error
+            .to_string()
+            .contains("only one CYPHER version declaration"));
     }
 
     #[test]
     fn rejects_duplicate_explain_options() {
-        let error = parse_query("EXPLAIN EXPLAIN RETURN 1")
-            .expect_err("duplicate explain option");
+        let error = parse_query("EXPLAIN EXPLAIN RETURN 1").expect_err("duplicate explain option");
         assert!(error.to_string().contains("only one EXPLAIN"));
     }
 
     #[test]
     fn rejects_duplicate_profile_options() {
-        let error = parse_query("PROFILE PROFILE RETURN 1")
-            .expect_err("duplicate profile option");
+        let error = parse_query("PROFILE PROFILE RETURN 1").expect_err("duplicate profile option");
         assert!(error.to_string().contains("only one EXPLAIN, PROFILE"));
     }
 
@@ -2601,9 +2617,12 @@ mod tests {
 
     #[test]
     fn preserves_cypher_settings_in_query_options() {
-        let query = parse_query("CYPHER 25 runtime = interpreted RETURN 1")
-            .expect("parse cypher settings");
-        assert_eq!(query.options.settings.get("runtime").map(String::as_str), Some("interpreted"));
+        let query =
+            parse_query("CYPHER 25 runtime = interpreted RETURN 1").expect("parse cypher settings");
+        assert_eq!(
+            query.options.settings.get("runtime").map(String::as_str),
+            Some("interpreted")
+        );
     }
 
     #[test]
@@ -2617,13 +2636,14 @@ mod tests {
     fn rejects_duplicate_periodic_commit_options() {
         let error = parse_query("USING PERIODIC COMMIT USING PERIODIC COMMIT RETURN 1")
             .expect_err("duplicate periodic commit");
-        assert!(error.to_string().contains("only one EXPLAIN, PROFILE, and USING PERIODIC COMMIT"));
+        assert!(error
+            .to_string()
+            .contains("only one EXPLAIN, PROFILE, and USING PERIODIC COMMIT"));
     }
 
     #[test]
     fn rejects_use_after_query_clause() {
-        let error = parse_query("MATCH (n) USE 'neo4j' RETURN n")
-            .expect_err("USE must be first");
+        let error = parse_query("MATCH (n) USE 'neo4j' RETURN n").expect_err("USE must be first");
         assert!(!error.to_string().is_empty());
     }
 
