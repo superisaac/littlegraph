@@ -1947,6 +1947,21 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn transaction_subquery_returns_explicit_capability_error() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let error = graph
+            .query(
+                "CYPHER 25 UNWIND [1] AS input CALL () { RETURN input } IN TRANSACTIONS OF 1 ROW",
+                Params::new(),
+            )
+            .expect_err("transaction subquery execution is not implemented");
+        assert!(error.to_string().contains("transaction subquery execution"));
+    }
+
+    #[test]
     fn database_info_keeps_store_identity_when_the_directory_is_copied() {
         fn copy_directory(source: &Path, target: &Path) {
             std::fs::create_dir_all(target).unwrap();
