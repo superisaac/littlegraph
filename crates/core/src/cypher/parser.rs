@@ -2545,6 +2545,12 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unknown_cypher_version() {
+        let error = parse_query("CYPHER 99 RETURN 1").expect_err("unknown version");
+        assert!(error.to_string().contains("unsupported CYPHER version"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
