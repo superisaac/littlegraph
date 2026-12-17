@@ -489,6 +489,11 @@ impl Graph {
         match statement {
             Statement::Single(query) => {
                 let plan = plan(query)?;
+                if plan.options.explain || plan.options.profile {
+                    return Err(Error::UnsupportedQueryFeature(
+                        "EXPLAIN/PROFILE result execution".to_owned(),
+                    ));
+                }
                 self.execute_plan(plan, params)
             }
             Statement::Create(create) => self.execute_create(create, params),
@@ -1847,6 +1852,18 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.columns, ["n"]);
         assert_eq!(result.rows.len(), 1);
+    }
+
+    #[test]
+    fn explain_and_profile_have_explicit_execution_boundaries() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let error = graph
+            .query("EXPLAIN RETURN 1 AS value", Params::new())
+            .expect_err("EXPLAIN execution is not implemented");
+        assert!(error.to_string().contains("EXPLAIN/PROFILE"));
     }
 
     #[test]
