@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub options: crate::cypher::ast::QueryOptions,
+    pub graph_selection: Option<Expression>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -176,11 +177,6 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if query.graph_selection.is_some() {
-        return Err(Error::UnsupportedQueryFeature(
-            "USE graph selection execution".to_string(),
-        ));
-    }
     if query.finish {
         return Err(Error::UnsupportedQueryFeature(
             "FINISH execution".to_string(),
@@ -377,6 +373,7 @@ pub fn plan(query: Query) -> Result<Plan> {
 
     Ok(Plan {
         options: query.options,
+        graph_selection: query.graph_selection,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,

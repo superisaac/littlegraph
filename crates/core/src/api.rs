@@ -545,6 +545,18 @@ impl Graph {
         mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
+        if let Some(selection) = &plan.graph_selection {
+            let selected = match selection {
+                Expression::Literal(value) => value.clone(),
+                Expression::Parameter(name) => params.get(name).cloned().ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
+                _ => return Err(Error::UnsupportedQueryFeature("dynamic USE graph expression".to_owned())),
+            };
+            if selected != Value::String("neo4j".to_owned()) {
+                return Err(Error::UnsupportedQueryFeature(
+                    "USE only supports the embedded neo4j graph".to_owned(),
+                ));
+            }
+        }
         let procedure_stages = [
             &plan.procedure_calls,
             &plan.post_with_procedure_calls,
@@ -1864,6 +1876,18 @@ mod transaction_option_tests {
             .query("EXPLAIN RETURN 1 AS value", Params::new())
             .expect_err("EXPLAIN execution is not implemented");
         assert!(error.to_string().contains("EXPLAIN/PROFILE"));
+    }
+
+    #[test]
+    fn use_embedded_graph_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query("CYPHER 25 USE 'neo4j' RETURN 1 AS value", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]
