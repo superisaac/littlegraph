@@ -2566,6 +2566,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_cypher_version_declarations() {
+        let error = parse_query("CYPHER 25 CYPHER 25 RETURN 1")
+            .expect_err("duplicate version declaration");
+        assert!(error.to_string().contains("only one CYPHER version declaration"));
+    }
+
+    #[test]
     fn converts_dynamic_property_and_list_access() {
         let query = parse_query("MATCH (n) RETURN n[$key] AS value, [1, 2][0] AS first")
             .expect("parse dynamic access");
