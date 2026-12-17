@@ -114,8 +114,18 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
 
     match write {
         Clause::Create(create) => build_create_statement(matches, create, trailing),
-        Clause::Insert(create) => build_create_statement(matches, create, trailing),
-        Clause::Replace(create) => build_create_statement(matches, create, trailing),
+        Clause::Insert(create) => build_create_statement(matches, create, trailing)
+            .map(|statement| match statement {
+                Statement::Create(value) => Statement::Insert(value),
+                Statement::CreateRelationship(value) => Statement::CreateRelationship(value),
+                other => other,
+            }),
+        Clause::Replace(create) => build_create_statement(matches, create, trailing)
+            .map(|statement| match statement {
+                Statement::Create(value) => Statement::Replace(value),
+                Statement::CreateRelationship(value) => Statement::CreateRelationship(value),
+                other => other,
+            }),
         Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
         Clause::Set(set) => build_set_statement(matches, set, trailing),
         Clause::Foreach(foreach) => build_foreach_statement(matches, foreach, trailing),

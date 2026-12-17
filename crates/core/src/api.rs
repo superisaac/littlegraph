@@ -1978,6 +1978,21 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn insert_uses_create_backend_and_replace_is_explicitly_unimplemented() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CYPHER 25 INSERT (:Item {id: 1})", Params::new())
+            .expect("INSERT uses the create backend");
+        let replace = graph
+            .query("CYPHER 25 REPLACE (:Item {id: 2})", Params::new())
+            .expect_err("REPLACE backend is not implemented");
+        assert!(replace.to_string().contains("REPLACE backend execution"));
+    }
+
+    #[test]
     fn database_info_keeps_store_identity_when_the_directory_is_copied() {
         fn copy_directory(source: &Path, target: &Path) {
             std::fs::create_dir_all(target).unwrap();
