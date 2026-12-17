@@ -2032,6 +2032,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 REPLACE (:Item {id: 2})", Params::new())
             .expect_err("REPLACE backend is not implemented");
         assert!(replace.to_string().contains("REPLACE backend execution"));
+        let missing = graph
+            .query("CYPHER 25 INSERT ($missing)", Params::new())
+            .expect_err("invalid insert syntax or validation");
+        assert!(!missing.to_string().is_empty());
     }
 
     #[test]
