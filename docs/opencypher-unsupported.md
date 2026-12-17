@@ -58,7 +58,7 @@ error.
 
 The following write forms are unsupported:
 
-- `FOREACH`;
+- `FOREACH` forms other than the supported `SET` item form;
 - multiple write clauses in one query;
 - multiple patterns in one `CREATE` clause;
 - a standalone relationship `CREATE` or relationship `MERGE` without a

@@ -40,7 +40,8 @@ restricted statement shapes:
   `ON CREATE SET` and `ON MATCH SET`;
 - `MATCH ... SET` for properties, property-map merge/replacement, and labels;
 - `MATCH ... REMOVE` for properties and labels; and
-- `MATCH ... DELETE` and `MATCH ... DETACH DELETE` for bound variables.
+- `MATCH ... DELETE` and `MATCH ... DETACH DELETE` for bound variables;
+- `MATCH ... FOREACH (... | SET ...)` for writable graph updates.
 
 `CREATE`, `MERGE`, `SET`, and `REMOVE` may be followed directly by `RETURN`.
 `DELETE` does not support a trailing clause. A query may contain only one
