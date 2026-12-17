@@ -322,6 +322,8 @@ The repository currently has the following completed checkpoints.
   aggregate expressions have public API execution coverage.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
   together.
+- Capability errors for unimplemented Cypher 25 backends are covered by public
+  API tests that verify storage state remains unchanged.
 
 The remaining implementation work is concentrated in multi-segment `NEXT`
 execution, conditional branch execution, transaction-subquery scheduling,
