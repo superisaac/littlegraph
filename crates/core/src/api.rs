@@ -1868,6 +1868,13 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(empty.rows[0].values[0], Value::Integer(2));
+        let invalid = graph
+            .query(
+                "MATCH (n:Item {id: 1}) FOREACH (value IN 1 | SET n.value = value)",
+                Params::new(),
+            )
+            .expect_err("FOREACH requires a list");
+        assert!(invalid.to_string().contains("FOREACH expression must evaluate to a list"));
     }
 
     #[test]
