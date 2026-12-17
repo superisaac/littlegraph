@@ -21,9 +21,8 @@ The public `Graph::query` path does not currently support:
 The following pattern features are not translated by the public parser
 adapter:
 
-- variable-length relationships and quantified path patterns;
-- named path bindings;
-- `shortestPath()` and `allShortestPaths()`; and
+- quantified path patterns and repeatable elements;
+- `shortestPath()` execution for path expressions; and
 - pattern predicates and pattern comprehensions.
 
 Relationships are therefore matched as fixed, single-hop segments, although a

@@ -11,6 +11,7 @@ The public parser adapter supports:
 
 - `MATCH` and `OPTIONAL MATCH`, including repeated clauses and
   comma-separated patterns;
+- variable-length relationship ranges, named paths, and shortest-path modes;
 - fixed-length node and relationship patterns, labels, relationship types,
   directions, and inline property maps;
 - `WHERE` with comparisons, `AND`, `OR`, `NOT`, null tests, `IN`,
