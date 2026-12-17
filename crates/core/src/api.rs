@@ -554,8 +554,15 @@ impl Graph {
         if let Some(selection) = &plan.graph_selection {
             let selected = match selection {
                 Expression::Literal(value) => value.clone(),
-                Expression::Parameter(name) => params.get(name).cloned().ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
-                _ => return Err(Error::UnsupportedQueryFeature("dynamic USE graph expression".to_owned())),
+                Expression::Parameter(name) => params
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
+                _ => {
+                    return Err(Error::UnsupportedQueryFeature(
+                        "dynamic USE graph expression".to_owned(),
+                    ))
+                }
             };
             if selected != Value::String("neo4j".to_owned()) {
                 return Err(Error::UnsupportedQueryFeature(
