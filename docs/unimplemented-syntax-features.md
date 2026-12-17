@@ -20,7 +20,9 @@ The public parser adapter supports:
 - `UNWIND` before a match or within a supported `WITH` scope;
 - `RETURN`, aliases, `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`; and
 - scalar literals, parameters, lists, maps, variable/property references,
-  arithmetic, and `elementId(node_or_relationship)`.
+  arithmetic, list and pattern comprehensions, collection predicates,
+  `CASE`, dynamic property access, aggregate projections, graph metadata
+  functions, string and numeric functions, and `elementId(node_or_relationship)`.
 
 `SKIP` and `LIMIT` accept integer literals, parameters, and supported scalar
 expressions. Invalid or negative values are rejected during validation or
