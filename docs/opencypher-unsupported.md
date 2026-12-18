@@ -19,7 +19,7 @@ segment and branch row semantics are implemented.
 dynamic graph expressions return explicit validation or capability errors.
 
 `COUNT { ... }` subquery expressions remain outside the executable surface.
-The parser boundary is covered by a regression test until a scoped subquery
+The parser returns a dedicated capability diagnostic until a scoped subquery
 expression IR and executor are available.
 
 The public `Graph::query` path does not currently support:
