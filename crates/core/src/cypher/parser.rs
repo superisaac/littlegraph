@@ -2523,6 +2523,9 @@ mod tests {
             query.predicate,
             Some(Predicate::Exists(Operand::Property { .. }))
         ));
+        let count = parse_query("RETURN COUNT { MATCH (n) RETURN n } AS total")
+            .expect_err("COUNT subquery execution is not implemented");
+        assert!(!count.to_string().is_empty());
     }
 
     #[test]
