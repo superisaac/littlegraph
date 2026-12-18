@@ -589,6 +589,11 @@ impl Graph {
                 "transaction subquery execution".to_owned(),
             ));
         }
+        if !plan.schema_commands.is_empty() {
+            return Err(Error::UnsupportedWriteQuery(
+                "Neo4j schema mutation is not implemented".to_owned(),
+            ));
+        }
         if plan.finish {
             return Ok(QueryResult {
                 columns: Vec::new(),
@@ -2257,7 +2262,9 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect_err("schema backend is not implemented");
-        assert!(schema.to_string().contains("schema command execution"));
+        assert!(schema
+            .to_string()
+            .contains("Neo4j schema mutation is not implemented"));
         let admin = graph
             .query("CYPHER 25 SHOW DATABASES", Params::new())
             .expect_err("admin backend is not implemented");
