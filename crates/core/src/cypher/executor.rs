@@ -539,7 +539,7 @@ fn apply_call_subquery(
     for row in rows {
         storage.check_query_control()?;
         let mut imported = Row::new();
-        if call.imports.is_empty() {
+        if call.import_all {
             imported = row.clone();
         } else {
             for import in &call.imports {
@@ -600,6 +600,9 @@ fn apply_call_subquery(
             }
             validate_predicate_params(clause.predicate.as_ref(), params)?;
             call_input_rows = apply_match_clause(storage, params, call_input_rows, clause)?;
+        }
+        for nested in &call.nested_calls {
+            call_input_rows = apply_call_subquery(storage, params, call_input_rows, nested)?;
         }
 
         let call_rows = apply_with_projection(

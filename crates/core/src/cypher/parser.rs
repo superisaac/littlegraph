@@ -1150,12 +1150,14 @@ fn query_to_call_subquery(
     imports: &cypher_rs_zk::SubqueryImports,
     optional: bool,
 ) -> Result<CallSubquery> {
+    let import_all = matches!(imports, cypher_rs_zk::SubqueryImports::All);
     let imports = match imports {
         cypher_rs_zk::SubqueryImports::All => Vec::new(),
         cypher_rs_zk::SubqueryImports::Named(names) => names.clone(),
     };
     Ok(CallSubquery {
         optional,
+        import_all,
         imports,
         predicate: None,
         unwinds: query.unwinds,
@@ -1187,6 +1189,7 @@ fn query_to_call_subquery(
         order_by: query.order_by,
         skip: query.skip,
         limit: query.limit,
+        nested_calls: query.calls,
     })
 }
 

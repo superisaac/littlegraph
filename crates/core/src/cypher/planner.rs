@@ -160,6 +160,7 @@ pub struct PlannedWithProjection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedCallSubquery {
     pub optional: bool,
+    pub import_all: bool,
     pub imports: Vec<String>,
     pub predicate: Option<Predicate>,
     pub unwinds: Vec<UnwindClause>,
@@ -175,6 +176,7 @@ pub struct PlannedCallSubquery {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+    pub nested_calls: Vec<PlannedCallSubquery>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
@@ -541,7 +543,7 @@ fn plan_call_subqueries(
             validate_return_variable(import, &outer_bound_variables)?;
         }
 
-        let call_import_variables = if call.imports.is_empty() {
+        let call_import_variables = if call.import_all {
             outer_bound_variables.clone()
         } else {
             call.imports.clone()
@@ -584,6 +586,8 @@ fn plan_call_subqueries(
             &call.post_with_with_matches,
             call_post_with_with_unwind_bound_variables.clone(),
         )?;
+        let (nested_calls, call_return_bound_variables) =
+            plan_call_subqueries(&call.nested_calls, &call_return_bound_variables)?;
         validate_match_predicates_from(
             &call.matches,
             call_unwind_bound_variables,
@@ -626,6 +630,7 @@ fn plan_call_subqueries(
 
         planned_calls.push(PlannedCallSubquery {
             optional: call.optional,
+            import_all: call.import_all,
             imports: call.imports.clone(),
             predicate: call.predicate.clone(),
             unwinds: call.unwinds.clone(),
@@ -641,6 +646,7 @@ fn plan_call_subqueries(
             order_by: call.order_by.clone(),
             skip: call.skip.clone(),
             limit: call.limit.clone(),
+            nested_calls,
         });
     }
 

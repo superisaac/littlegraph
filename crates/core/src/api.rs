@@ -2145,12 +2145,26 @@ mod transaction_option_tests {
         assert_eq!(empty.rows.len(), 1);
         let nested = graph
             .query(
-                "CYPHER 25 UNWIND [1] AS input CALL () { RETURN input + 1 AS value } RETURN input, value",
+                "CYPHER 25 UNWIND [1] AS input CALL (input) { RETURN input + 1 AS value } RETURN input, value",
                 Params::new(),
             )
             .unwrap();
         assert_eq!(nested.rows[0].values[0], Value::Integer(1));
         assert_eq!(nested.rows[0].values[1], Value::Integer(2));
+        let deeply_nested = graph
+            .query(
+                "CYPHER 25 CALL () { CALL () { RETURN 3 AS value } RETURN value } RETURN value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(deeply_nested.rows[0].values[0], Value::Integer(3));
+        let isolated = graph
+            .query(
+                "CYPHER 25 UNWIND [1] AS outer CALL () { RETURN outer } RETURN outer",
+                Params::new(),
+            )
+            .expect_err("CALL () must isolate outer variables");
+        assert!(isolated.to_string().contains("not bound"));
     }
 
     #[test]

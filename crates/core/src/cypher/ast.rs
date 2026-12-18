@@ -253,6 +253,7 @@ pub struct UnwindClause {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallSubquery {
     pub optional: bool,
+    pub import_all: bool,
     pub imports: Vec<String>,
     pub predicate: Option<Predicate>,
     pub unwinds: Vec<UnwindClause>,
@@ -276,6 +277,7 @@ pub struct CallSubquery {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+    pub nested_calls: Vec<CallSubquery>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
