@@ -324,6 +324,11 @@ The repository currently has the following completed checkpoints.
   together.
 - Capability errors for unimplemented Cypher 25 backends are covered by public
   API tests that verify storage state remains unchanged.
+- Node and relationship `INSERT` use the existing create backends, while node
+  and relationship `REPLACE` retain distinct statement variants and report
+  explicit backend capability errors.
+- `COUNT { ... }` remains a parser boundary with no executable subquery
+  expression backend.
 
 The remaining implementation work is concentrated in multi-segment `NEXT`
 execution, conditional branch execution, transaction-subquery scheduling,
