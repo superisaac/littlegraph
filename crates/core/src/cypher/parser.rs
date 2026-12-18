@@ -1643,6 +1643,12 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 expression: Box::new(convert_expression(*expression)?),
             })
         }
+        Expr::Subquery {
+            kind: cypher_rs_zk::SubqueryExprKind::Count,
+            ..
+        } => Err(Error::UnsupportedQueryFeature(
+            "COUNT subquery expressions".to_string(),
+        )),
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
         Expr::ListComprehension {
@@ -2046,6 +2052,12 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
             }
             Ok(Predicate::ExistsSubquery(matches))
         }
+        Expr::Subquery {
+            kind: cypher_rs_zk::SubqueryExprKind::Count,
+            ..
+        } => Err(Error::UnsupportedQueryFeature(
+            "COUNT subquery expressions".to_string(),
+        )),
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => {
             convert_binary_predicate(op, *lhs, *rhs)
         }
@@ -2525,7 +2537,7 @@ mod tests {
         ));
         let count = parse_query("RETURN COUNT { MATCH (n) RETURN n } AS total")
             .expect_err("COUNT subquery execution is not implemented");
-        assert!(!count.to_string().is_empty());
+        assert!(count.to_string().contains("COUNT subquery expressions"));
     }
 
     #[test]
