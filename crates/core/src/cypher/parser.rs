@@ -18,7 +18,7 @@ use crate::cypher::ast::{
     PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query, QueryOptions,
     RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
     ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
-    TransactionSubquery, UnwindClause, WithProjection,
+    TransactionSubquery, UnwindClause, WhenBranch, WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -629,6 +629,7 @@ struct QueryBuilder {
     finish: bool,
     next: bool,
     when: bool,
+    when_branches: Vec<WhenBranch>,
     transaction_subqueries: Vec<TransactionSubquery>,
     schema_commands: Vec<String>,
     admin_commands: Vec<String>,
@@ -677,6 +678,7 @@ impl QueryBuilder {
             next: self.next,
             next_segments: Vec::new(),
             when: self.when,
+            when_branches: self.when_branches,
             transaction_subqueries: self.transaction_subqueries,
             schema_commands: self.schema_commands,
             admin_commands: self.admin_commands,
@@ -1067,13 +1069,25 @@ impl QueryBuilder {
         Ok(())
     }
 
-    fn push_when(&mut self, _when: cypher_rs_zk::WhenClause) -> Result<()> {
+    fn push_when(&mut self, when: cypher_rs_zk::WhenClause) -> Result<()> {
         if self.when || self.scope == Scope::Returned {
             return Err(Error::Parse(
                 "WHEN must occur once before RETURN".to_string(),
             ));
         }
         self.when = true;
+        for branch in when.branches {
+            self.when_branches.push(WhenBranch {
+                predicate: convert_expression(branch.predicate)?,
+                query: Box::new(QueryBuilder::default().build(branch.clauses)?),
+            });
+        }
+        if let Some(else_branch) = when.else_branch {
+            self.when_branches.push(WhenBranch {
+                predicate: Expression::Literal(Value::Boolean(true)),
+                query: Box::new(QueryBuilder::default().build(else_branch)?),
+            });
+        }
         Ok(())
     }
 
@@ -2411,12 +2425,12 @@ mod tests {
         assert!(query.calls[0].optional);
         let query = parse_query("CYPHER 25 WHEN true THEN RETURN 1 AS value").expect("parse WHEN");
         assert!(query.when);
-        assert!(crate::cypher::planner::plan(query).is_err());
+        assert!(crate::cypher::planner::plan(query).is_ok());
         let duplicate = parse_query(
             "CYPHER 25 WHEN true THEN RETURN 1 AS value WHEN false THEN RETURN 2 AS value",
         )
         .expect("multiple WHEN branches");
-        assert!(crate::cypher::planner::plan(duplicate).is_err());
+        assert!(crate::cypher::planner::plan(duplicate).is_ok());
     }
 
     #[test]

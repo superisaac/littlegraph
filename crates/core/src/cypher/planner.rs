@@ -14,6 +14,7 @@ pub struct Plan {
     pub options: crate::cypher::ast::QueryOptions,
     pub graph_selection: Option<Expression>,
     pub finish: bool,
+    pub when_branches: Vec<PlannedWhenBranch>,
     pub next_segments: Vec<Plan>,
     pub transaction_subqueries: Vec<crate::cypher::ast::TransactionSubquery>,
     pub has_initial_match: bool,
@@ -64,6 +65,12 @@ pub struct Plan {
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
     pub bound_variables: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedWhenBranch {
+    pub predicate: Expression,
+    pub plan: Plan,
 }
 
 #[cfg(test)]
@@ -183,11 +190,6 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if query.when {
-        return Err(Error::UnsupportedQueryFeature(
-            "WHEN conditional queries".to_string(),
-        ));
-    }
     if !query.schema_commands.is_empty() {
         return Err(Error::UnsupportedQueryFeature(
             "schema command execution".to_string(),
@@ -366,6 +368,16 @@ pub fn plan(query: Query) -> Result<Plan> {
         options: query.options,
         graph_selection: query.graph_selection,
         finish: query.finish,
+        when_branches: query
+            .when_branches
+            .into_iter()
+            .map(|branch| {
+                Ok(PlannedWhenBranch {
+                    predicate: branch.predicate,
+                    plan: plan(*branch.query)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
         next_segments: query
             .next_segments
             .into_iter()

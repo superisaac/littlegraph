@@ -26,7 +26,7 @@ use crate::value::{NodeValue, PathValue, RelationshipValue, Value};
 pub struct Executor;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Binding {
+pub(crate) enum Binding {
     Null,
     Node(NodeId),
     Relationship(RelationshipId),
@@ -35,7 +35,7 @@ enum Binding {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PathBinding {
+pub(crate) struct PathBinding {
     nodes: Vec<NodeId>,
     relationships: Vec<RelationshipId>,
 }
@@ -46,7 +46,7 @@ impl Binding {
     }
 }
 
-type Row = BTreeMap<String, Binding>;
+pub(crate) type Row = BTreeMap<String, Binding>;
 
 const QUERY_CONTROL_COMPARISON_BATCH: usize = 256;
 
@@ -2502,7 +2502,7 @@ fn evaluate_static_operand(operand: &Operand, params: &Params) -> Result<Value> 
     }
 }
 
-fn evaluate_row_expression(
+pub(crate) fn evaluate_row_expression(
     storage: &dyn StorageInterface,
     row: &Row,
     expression: &Expression,

@@ -138,6 +138,7 @@ pub struct Query {
     pub next: bool,
     pub next_segments: Vec<Query>,
     pub when: bool,
+    pub when_branches: Vec<WhenBranch>,
     pub transaction_subqueries: Vec<TransactionSubquery>,
     pub schema_commands: Vec<String>,
     pub admin_commands: Vec<String>,
@@ -189,6 +190,12 @@ pub struct Query {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WhenBranch {
+    pub predicate: Expression,
+    pub query: Box<Query>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

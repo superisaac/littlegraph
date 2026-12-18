@@ -18,7 +18,10 @@ use crate::cypher::ast::{
     ReturnItem, ReturnProjection, RoundingMode, SetItem, SetStatement, Statement, StringOperator,
     StringSliceMode, TrigonometricMode, TrimMode,
 };
-use crate::cypher::executor::{evaluate_write_procedure_invocations, execute, WriteProcedureStage};
+use crate::cypher::executor::{
+    evaluate_row_expression, evaluate_write_procedure_invocations, execute, Row,
+    WriteProcedureStage,
+};
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureHandler, ProcedureMode};
@@ -551,6 +554,20 @@ impl Graph {
         plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
+        if !plan.when_branches.is_empty() {
+            let row = Row::new();
+            for branch in plan.when_branches {
+                let value =
+                    evaluate_row_expression(&self.read_storage(), &row, &branch.predicate, params)?;
+                if matches!(value, Value::Boolean(true)) {
+                    return self.execute_plan(branch.plan, params);
+                }
+            }
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
         if !plan.next_segments.is_empty() {
             let segments = plan.next_segments.clone();
             let mut result = self.execute_plan_without_next(plan, params)?;
@@ -2138,8 +2155,8 @@ mod transaction_option_tests {
         assert_eq!(next.rows[0].values[0], Value::Integer(2));
         let when = graph
             .query("CYPHER 25 WHEN true THEN RETURN 1 AS value", Params::new())
-            .expect_err("WHEN execution is not implemented");
-        assert!(when.to_string().contains("WHEN conditional queries"));
+            .unwrap();
+        assert_eq!(when.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]
@@ -7469,6 +7486,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         next: false,
         next_segments: Vec::new(),
         when: false,
+        when_branches: Vec::new(),
         transaction_subqueries: Vec::new(),
         schema_commands: Vec::new(),
         admin_commands: Vec::new(),
