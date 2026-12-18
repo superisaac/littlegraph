@@ -55,6 +55,15 @@ pub(crate) struct SchemaMetadata {
     pub constraints: Vec<SchemaConstraintDescriptor>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RangeIndexMutation {
+    pub name: String,
+    pub entity_type: SchemaEntityType,
+    pub entity_token: String,
+    pub property_keys: Vec<String>,
+    pub if_not_exists: bool,
+}
+
 /// Read-only storage operations required to execute a query plan.
 pub(crate) trait StorageInterface {
     fn check_query_control(&self) -> Result<()> {
@@ -198,6 +207,18 @@ pub(crate) trait TransactionalStorage: StorageInterface {
 
 /// Mutating operations used by Cypher write statements.
 pub(crate) trait WritableStorage: TransactionalStorage {
+    fn create_range_index(&mut self, _mutation: RangeIndexMutation) -> Result<()> {
+        Err(Error::UnsupportedWriteQuery(
+            "Neo4j schema mutation is not implemented".to_owned(),
+        ))
+    }
+
+    fn drop_schema_index(&mut self, _name: &str) -> Result<()> {
+        Err(Error::UnsupportedWriteQuery(
+            "Neo4j schema mutation is not implemented".to_owned(),
+        ))
+    }
+
     fn ensure_label_token(&mut self, label: &str) -> Result<()>;
 
     fn ensure_relationship_type_token(&mut self, relationship_type: &str) -> Result<()>;

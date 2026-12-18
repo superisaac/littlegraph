@@ -17,6 +17,7 @@ pub struct Plan {
     pub when_branches: Vec<PlannedWhenBranch>,
     pub next_segments: Vec<Plan>,
     pub transaction_subqueries: Vec<crate::cypher::ast::TransactionSubquery>,
+    pub schema_commands: Vec<String>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -190,11 +191,6 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if !query.schema_commands.is_empty() {
-        return Err(Error::UnsupportedQueryFeature(
-            "schema command execution".to_string(),
-        ));
-    }
     if !query.admin_commands.is_empty() {
         return Err(Error::UnsupportedQueryFeature(
             "administration command execution".to_string(),
@@ -384,6 +380,7 @@ pub fn plan(query: Query) -> Result<Plan> {
             .map(plan)
             .collect::<Result<Vec<_>>>()?,
         transaction_subqueries: query.transaction_subqueries,
+        schema_commands: query.schema_commands,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,
