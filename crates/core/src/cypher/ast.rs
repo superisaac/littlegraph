@@ -280,6 +280,7 @@ pub struct CallSubquery {
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
     pub nested_calls: Vec<CallSubquery>,
+    pub post_with_calls: Vec<CallSubquery>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

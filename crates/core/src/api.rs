@@ -2179,6 +2179,13 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(deeply_nested.rows[0].values[0], Value::Integer(3));
+        let post_with_nested = graph
+            .query(
+                "CYPHER 25 CALL () { WITH 1 AS seed CALL () { RETURN 2 AS value } RETURN value } RETURN value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(post_with_nested.rows[0].values[0], Value::Integer(2));
         let isolated = graph
             .query(
                 "CYPHER 25 UNWIND [1] AS outer CALL () { RETURN outer } RETURN outer",
@@ -2186,6 +2193,13 @@ mod transaction_option_tests {
             )
             .expect_err("CALL () must isolate outer variables");
         assert!(isolated.to_string().contains("not bound"));
+        let imported = graph
+            .query(
+                "CYPHER 25 UNWIND [4] AS outer CALL (outer) { RETURN outer + 1 AS value } RETURN value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(imported.rows[0].values[0], Value::Integer(5));
     }
 
     #[test]

@@ -179,6 +179,7 @@ pub struct PlannedCallSubquery {
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
     pub nested_calls: Vec<PlannedCallSubquery>,
+    pub post_with_calls: Vec<PlannedCallSubquery>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
@@ -586,6 +587,8 @@ fn plan_call_subqueries(
         )?;
         let (nested_calls, call_return_bound_variables) =
             plan_call_subqueries(&call.nested_calls, &call_return_bound_variables)?;
+        let (post_with_calls, call_return_bound_variables) =
+            plan_call_subqueries(&call.post_with_calls, &call_return_bound_variables)?;
         validate_match_predicates_from(
             &call.matches,
             call_unwind_bound_variables,
@@ -645,6 +648,7 @@ fn plan_call_subqueries(
             skip: call.skip.clone(),
             limit: call.limit.clone(),
             nested_calls,
+            post_with_calls,
         });
     }
 

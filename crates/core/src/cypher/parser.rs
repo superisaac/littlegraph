@@ -1220,6 +1220,7 @@ fn query_to_call_subquery(
         skip: query.skip,
         limit: query.limit,
         nested_calls: query.calls,
+        post_with_calls: query.post_with_with_calls,
     })
 }
 

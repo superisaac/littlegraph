@@ -604,6 +604,9 @@ fn apply_call_subquery(
         for nested in &call.nested_calls {
             call_input_rows = apply_call_subquery(storage, params, call_input_rows, nested)?;
         }
+        for nested in &call.post_with_calls {
+            call_input_rows = apply_call_subquery(storage, params, call_input_rows, nested)?;
+        }
 
         let call_rows = apply_with_projection(
             storage,
