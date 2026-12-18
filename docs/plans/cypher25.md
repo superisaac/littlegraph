@@ -329,6 +329,7 @@ The repository currently has the following completed checkpoints.
   explicit backend capability errors.
 - `COUNT { ... }` remains a parser boundary with no executable subquery
   expression backend.
+- Its dedicated capability diagnostic is verified through the public API.
 
 The remaining implementation work is concentrated in multi-segment `NEXT`
 execution, conditional branch execution, transaction-subquery scheduling,
