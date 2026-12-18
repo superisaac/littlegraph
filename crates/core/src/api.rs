@@ -504,6 +504,12 @@ impl Graph {
             Statement::CreateRelationship(create) => {
                 self.execute_create_relationship(create, params)
             }
+            Statement::InsertRelationship(create) => {
+                self.execute_create_relationship(create, params)
+            }
+            Statement::ReplaceRelationship(_) => Err(Error::UnsupportedWriteQuery(
+                "REPLACE backend execution is not implemented".to_owned(),
+            )),
             Statement::Set(set) => self.execute_set(set, params),
             Statement::Foreach(foreach) => self.execute_foreach(foreach, params),
             Statement::Delete(delete) => self.execute_delete(delete, params),
@@ -2232,6 +2238,27 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect("relationship INSERT uses create backend");
+    }
+
+    #[test]
+    fn replace_relationship_returns_explicit_capability_error() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:Left {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:Right {id: 2})", Params::new())
+            .unwrap();
+        let error = graph
+            .query(
+                "CYPHER 25 MATCH (a:Left {id: 1}), (b:Right {id: 2}) REPLACE (a)-[:LINKS]->(b)",
+                Params::new(),
+            )
+            .expect_err("relationship REPLACE backend is not implemented");
+        assert!(error.to_string().contains("REPLACE backend execution"));
     }
 
     #[test]

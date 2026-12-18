@@ -11,6 +11,8 @@ pub enum Statement {
     Insert(CreateStatement),
     Replace(CreateStatement),
     CreateRelationship(CreateRelationshipStatement),
+    InsertRelationship(CreateRelationshipStatement),
+    ReplaceRelationship(CreateRelationshipStatement),
     Set(SetStatement),
     Foreach(ForeachStatement),
     Delete(DeleteStatement),

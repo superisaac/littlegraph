@@ -117,14 +117,14 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
         Clause::Insert(create) => {
             build_create_statement(matches, create, trailing).map(|statement| match statement {
                 Statement::Create(value) => Statement::Insert(value),
-                Statement::CreateRelationship(value) => Statement::CreateRelationship(value),
+                Statement::CreateRelationship(value) => Statement::InsertRelationship(value),
                 other => other,
             })
         }
         Clause::Replace(create) => {
             build_create_statement(matches, create, trailing).map(|statement| match statement {
                 Statement::Create(value) => Statement::Replace(value),
-                Statement::CreateRelationship(value) => Statement::CreateRelationship(value),
+                Statement::CreateRelationship(value) => Statement::ReplaceRelationship(value),
                 other => other,
             })
         }
