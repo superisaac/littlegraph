@@ -22,6 +22,8 @@ The public parser adapter supports:
 - `UNWIND` before a match or within a supported `WITH` scope;
 - `RETURN`, aliases, `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`; and
 - `RETURN *` wildcard projection with planner expansion; and
+- wildcard projection is also expanded for node and relationship `INSERT`
+  returns;
 - scalar literals, parameters, lists, maps, variable/property references,
   arithmetic, list and pattern comprehensions, collection predicates,
   `CASE`, dynamic property access, aggregate projections, graph metadata
