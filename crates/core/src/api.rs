@@ -2238,6 +2238,14 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect("relationship INSERT uses create backend");
+        let wildcard = graph
+            .query(
+                "MATCH (a:Left {id: 1}), (b:Right {id: 2}) INSERT (a)-[link:OTHER_LINKS]->(b) RETURN *",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(wildcard.columns, ["link"]);
+        assert_eq!(wildcard.rows.len(), 1);
         let result = graph
             .query(
                 "MATCH (a:Left {id: 1})-[r:LINKS]->(b:Right {id: 2}) RETURN r",
@@ -6835,7 +6843,20 @@ fn create_relationship_returns(
     relationship_variables: &[String],
 ) -> Result<Vec<ReturnItem>> {
     match returns {
-        ReturnProjection::Items(items) => Ok(items.clone()),
+        ReturnProjection::Items(items) => {
+            if items
+                .iter()
+                .any(|item| matches!(item.expression, ReturnExpression::Star))
+            {
+                create_relationship_returns(
+                    &ReturnProjection::Star,
+                    path_variable,
+                    relationship_variables,
+                )
+            } else {
+                Ok(items.clone())
+            }
+        }
         ReturnProjection::Star => {
             if path_variable.is_none() && relationship_variables.is_empty() {
                 return Err(Error::Validation(
