@@ -2170,6 +2170,13 @@ mod transaction_option_tests {
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(0));
+        let count = graph
+            .query(
+                "RETURN COUNT { MATCH (n) RETURN n } AS total",
+                Params::new(),
+            )
+            .expect_err("COUNT subquery is not implemented");
+        assert!(count.to_string().contains("COUNT subquery expressions"));
     }
 
     #[test]
