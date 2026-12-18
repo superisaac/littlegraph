@@ -1401,6 +1401,7 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
             validate_static_expression(else_expression)
         }
         crate::cypher::ast::Expression::Predicate(predicate) => validate_predicate(predicate, &[]),
+        crate::cypher::ast::Expression::CountSubquery(_) => Ok(()),
     }
 }
 
@@ -1808,6 +1809,7 @@ fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> Stri
         crate::cypher::ast::Expression::Case { .. }
         | crate::cypher::ast::Expression::SimpleCase { .. } => "CASE".to_string(),
         crate::cypher::ast::Expression::Predicate(_) => "predicate".to_string(),
+        crate::cypher::ast::Expression::CountSubquery(_) => "count_subquery".to_string(),
     }
 }
 
@@ -2245,6 +2247,7 @@ fn validate_expression(
         crate::cypher::ast::Expression::Predicate(predicate) => {
             validate_predicate(predicate, bound_variables)
         }
+        crate::cypher::ast::Expression::CountSubquery(_) => Ok(()),
     }
 }
 

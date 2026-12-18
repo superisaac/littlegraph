@@ -468,6 +468,7 @@ pub enum Expression {
         else_expression: Box<Expression>,
     },
     Predicate(Box<Predicate>),
+    CountSubquery(Vec<MatchClause>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

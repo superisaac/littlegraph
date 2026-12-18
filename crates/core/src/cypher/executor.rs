@@ -1615,6 +1615,7 @@ fn validate_return_params(returns: &[ReturnItem], params: &Params) -> Result<()>
 
 fn validate_expression_parameter_refs(expression: &Expression, params: &Params) -> Result<()> {
     match expression {
+        Expression::CountSubquery(_) => Ok(()),
         Expression::Literal(_) => Ok(()),
         Expression::Parameter(name) => {
             params
@@ -2133,6 +2134,9 @@ fn properties_match(
 
 fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value> {
     match expression {
+        Expression::CountSubquery(_) => Err(Error::UnsupportedQueryFeature(
+            "COUNT subquery requires row execution context".to_string(),
+        )),
         Expression::Literal(value) => Ok(value.clone()),
         Expression::Parameter(name) => params
             .get(name)
@@ -2503,6 +2507,13 @@ fn evaluate_row_expression(
 ) -> Result<Value> {
     storage.check_query_control()?;
     match expression {
+        Expression::CountSubquery(matches) => {
+            let mut rows = vec![row.clone()];
+            for clause in matches {
+                rows = apply_match_clause(storage, params, rows, clause)?;
+            }
+            Ok(Value::Integer(rows.len() as i64))
+        }
         Expression::Literal(value) => Ok(value.clone()),
         Expression::Parameter(name) => params
             .get(name)
@@ -6281,6 +6292,7 @@ fn scalar_expression_column(expression: &Expression) -> String {
         Expression::E => "e()".to_string(),
         Expression::Case { .. } | Expression::SimpleCase { .. } => "CASE".to_string(),
         Expression::Predicate(_) => "predicate".to_string(),
+        Expression::CountSubquery(_) => "count_subquery".to_string(),
     }
 }
 

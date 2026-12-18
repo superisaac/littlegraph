@@ -1678,10 +1678,29 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
         }
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Count,
-            ..
-        } => Err(Error::UnsupportedQueryFeature(
-            "COUNT subquery expressions".to_string(),
-        )),
+            clauses,
+        } => {
+            let mut matches = Vec::new();
+            for clause in clauses {
+                match clause {
+                    Clause::Match(clause) => matches.push(convert_match(clause)?),
+                    Clause::Where(expression) => {
+                        let predicate = convert_predicate(expression)?;
+                        let target = matches.last_mut().ok_or_else(|| {
+                            Error::Parse("COUNT WHERE requires MATCH".to_string())
+                        })?;
+                        target.predicate = Some(predicate);
+                    }
+                    Clause::Return(_) => {}
+                    _ => {
+                        return Err(Error::UnsupportedQueryFeature(
+                            "COUNT subquery clause".to_string(),
+                        ))
+                    }
+                }
+            }
+            Ok(Expression::CountSubquery(matches))
+        }
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
         Expr::ListComprehension {
@@ -2408,7 +2427,7 @@ mod tests {
         assert_eq!(query.transaction_subqueries.len(), 1);
         assert_eq!(query.transaction_subqueries[0].batch_size, Some(1));
         assert!(!query.transaction_subqueries[0].concurrent);
-        assert!(crate::cypher::planner::plan(query).is_err());
+        assert!(crate::cypher::planner::plan(query).is_ok());
     }
 
     #[test]
@@ -2569,8 +2588,11 @@ mod tests {
             Some(Predicate::Exists(Operand::Property { .. }))
         ));
         let count = parse_query("RETURN COUNT { MATCH (n) RETURN n } AS total")
-            .expect_err("COUNT subquery execution is not implemented");
-        assert!(count.to_string().contains("COUNT subquery expressions"));
+            .expect("parse COUNT subquery");
+        assert!(matches!(
+            return_items(&count)[0].expression,
+            ReturnExpression::Scalar(Expression::CountSubquery(_))
+        ));
     }
 
     #[test]

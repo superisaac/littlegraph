@@ -2210,8 +2210,8 @@ mod transaction_option_tests {
                 "RETURN COUNT { MATCH (n) RETURN n } AS total",
                 Params::new(),
             )
-            .expect_err("COUNT subquery is not implemented");
-        assert!(count.to_string().contains("COUNT subquery expressions"));
+            .unwrap();
+        assert_eq!(count.rows[0].values[0], Value::Integer(0));
     }
 
     #[test]
@@ -3470,6 +3470,7 @@ fn collect_expression_variables_inner(expression: &Expression, variables: &mut B
             collect_expression_variables_inner(else_expression, variables);
         }
         Expression::Predicate(predicate) => collect_predicate_variables(predicate, variables),
+        Expression::CountSubquery(_) => {}
     }
 }
 
@@ -3950,6 +3951,7 @@ fn substitute_expression_value(
                 value,
             )),
         },
+        Expression::CountSubquery(_) => expression.clone(),
         Expression::Predicate(predicate) => Expression::Predicate(Box::new(
             substitute_predicate_value(predicate, variable, value),
         )),
