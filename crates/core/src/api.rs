@@ -2238,6 +2238,13 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect("relationship INSERT uses create backend");
+        let result = graph
+            .query(
+                "MATCH (a:Left {id: 1})-[r:LINKS]->(b:Right {id: 2}) RETURN r",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
     }
 
     #[test]
