@@ -767,6 +767,7 @@ impl QueryBuilder {
                 Err(Error::UnsupportedQueryFeature("subquery scope".to_string()))
             }
             Clause::SubqueryInTransactions {
+                clauses,
                 concurrent,
                 batch_size,
                 batch_size_parameter,
@@ -777,7 +778,13 @@ impl QueryBuilder {
                 disjoint,
                 ..
             } => {
+                let nested_clauses = match clauses.first() {
+                    Some(Clause::SubqueryScope(_)) => clauses.into_iter().skip(1).collect(),
+                    _ => clauses,
+                };
+                let nested = QueryBuilder::default().build(nested_clauses)?;
                 self.transaction_subqueries.push(TransactionSubquery {
+                    query: Box::new(nested),
                     concurrent,
                     batch_size,
                     batch_size_parameter,

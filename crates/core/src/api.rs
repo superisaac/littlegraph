@@ -567,6 +567,11 @@ impl Graph {
         mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
+        if !plan.transaction_subqueries.is_empty() {
+            return Err(Error::UnsupportedQueryFeature(
+                "transaction subquery execution".to_owned(),
+            ));
+        }
         if plan.finish {
             return Ok(QueryResult {
                 columns: Vec::new(),

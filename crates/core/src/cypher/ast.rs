@@ -191,8 +191,9 @@ pub struct Query {
     pub limit: Option<RowCount>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransactionSubquery {
+    pub query: Box<Query>,
     pub concurrent: bool,
     pub batch_size: Option<u64>,
     pub batch_size_parameter: Option<String>,

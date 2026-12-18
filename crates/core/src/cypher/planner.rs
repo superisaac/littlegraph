@@ -15,6 +15,7 @@ pub struct Plan {
     pub graph_selection: Option<Expression>,
     pub finish: bool,
     pub next_segments: Vec<Plan>,
+    pub transaction_subqueries: Vec<crate::cypher::ast::TransactionSubquery>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -184,11 +185,6 @@ pub fn plan(query: Query) -> Result<Plan> {
     if query.when {
         return Err(Error::UnsupportedQueryFeature(
             "WHEN conditional queries".to_string(),
-        ));
-    }
-    if !query.transaction_subqueries.is_empty() {
-        return Err(Error::UnsupportedQueryFeature(
-            "transaction subquery execution".to_string(),
         ));
     }
     if !query.schema_commands.is_empty() {
@@ -374,6 +370,7 @@ pub fn plan(query: Query) -> Result<Plan> {
             .into_iter()
             .map(plan)
             .collect::<Result<Vec<_>>>()?,
+        transaction_subqueries: query.transaction_subqueries,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,
