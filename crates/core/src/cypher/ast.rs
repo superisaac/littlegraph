@@ -136,6 +136,7 @@ pub struct Query {
     pub graph_selection: Option<Expression>,
     pub finish: bool,
     pub next: bool,
+    pub next_segments: Vec<Query>,
     pub when: bool,
     pub transaction_subqueries: Vec<TransactionSubquery>,
     pub schema_commands: Vec<String>,

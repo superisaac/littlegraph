@@ -72,6 +72,28 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
 pub fn parse_query(input: &str) -> Result<Query> {
     let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
+    if query
+        .clauses
+        .iter()
+        .any(|clause| matches!(clause, Clause::Next))
+    {
+        let mut segments = vec![Vec::new()];
+        for clause in query.clauses {
+            if matches!(clause, Clause::Next) {
+                segments.push(Vec::new());
+            } else {
+                segments.last_mut().unwrap().push(clause);
+            }
+        }
+        let mut parsed = segments
+            .into_iter()
+            .map(|clauses| QueryBuilder::default().build_with_options(clauses, options.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut first = parsed.remove(0);
+        first.next = true;
+        first.next_segments = parsed;
+        return Ok(first);
+    }
     QueryBuilder::default().build_with_options(query.clauses, options)
 }
 
@@ -653,6 +675,7 @@ impl QueryBuilder {
             graph_selection: self.graph_selection,
             finish: self.finish,
             next: self.next,
+            next_segments: Vec::new(),
             when: self.when,
             transaction_subqueries: self.transaction_subqueries,
             schema_commands: self.schema_commands,
@@ -2333,10 +2356,10 @@ mod tests {
     #[test]
     fn preserves_next_segment_boundary_until_planning() {
         let query =
-            parse_query("CYPHER 25 RETURN 1 AS value NEXT RETURN value").expect("parse NEXT");
+            parse_query("CYPHER 25 RETURN 1 AS value NEXT RETURN 2 AS value").expect("parse NEXT");
         assert!(query.next);
-        let error = crate::cypher::planner::plan(query).expect_err("NEXT needs segment execution");
-        assert!(error.to_string().contains("NEXT query segments"));
+        assert_eq!(query.next_segments.len(), 1);
+        crate::cypher::planner::plan(query).expect("plan NEXT segments");
         let error = parse_query("CYPHER 25 RETURN 1 AS value NEXT NEXT RETURN value")
             .expect_err("duplicate NEXT");
         assert!(!error.to_string().is_empty());

@@ -548,6 +548,22 @@ impl Graph {
 
     fn execute_plan(
         &mut self,
+        plan: crate::cypher::planner::Plan,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        if !plan.next_segments.is_empty() {
+            let segments = plan.next_segments.clone();
+            let mut result = self.execute_plan_without_next(plan, params)?;
+            for segment in segments {
+                result = self.execute_plan(segment, params)?;
+            }
+            return Ok(result);
+        }
+        self.execute_plan_without_next(plan, params)
+    }
+
+    fn execute_plan_without_next(
+        &mut self,
         mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
@@ -2110,11 +2126,11 @@ mod transaction_option_tests {
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         let next = graph
             .query(
-                "CYPHER 25 RETURN 1 AS value NEXT RETURN value",
+                "CYPHER 25 RETURN 1 AS value NEXT RETURN 2 AS value",
                 Params::new(),
             )
-            .expect_err("NEXT execution is not implemented");
-        assert!(next.to_string().contains("NEXT query segments"));
+            .unwrap();
+        assert_eq!(next.rows[0].values[0], Value::Integer(2));
         let when = graph
             .query("CYPHER 25 WHEN true THEN RETURN 1 AS value", Params::new())
             .expect_err("WHEN execution is not implemented");
@@ -7430,6 +7446,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         graph_selection: None,
         finish: false,
         next: false,
+        next_segments: Vec::new(),
         when: false,
         transaction_subqueries: Vec::new(),
         schema_commands: Vec::new(),

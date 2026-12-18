@@ -14,6 +14,7 @@ pub struct Plan {
     pub options: crate::cypher::ast::QueryOptions,
     pub graph_selection: Option<Expression>,
     pub finish: bool,
+    pub next_segments: Vec<Plan>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -180,11 +181,6 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    if query.next {
-        return Err(Error::UnsupportedQueryFeature(
-            "NEXT query segments".to_string(),
-        ));
-    }
     if query.when {
         return Err(Error::UnsupportedQueryFeature(
             "WHEN conditional queries".to_string(),
@@ -373,6 +369,11 @@ pub fn plan(query: Query) -> Result<Plan> {
         options: query.options,
         graph_selection: query.graph_selection,
         finish: query.finish,
+        next_segments: query
+            .next_segments
+            .into_iter()
+            .map(plan)
+            .collect::<Result<Vec<_>>>()?,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,
