@@ -2279,6 +2279,11 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.columns, ["n"]);
         assert_eq!(result.rows.len(), 1);
+        let wildcard = graph
+            .query("CYPHER 25 INSERT (m:Movie {id: 2}) RETURN *", Params::new())
+            .unwrap();
+        assert_eq!(wildcard.columns, ["m"]);
+        assert_eq!(wildcard.rows.len(), 1);
     }
 
     #[test]
@@ -6796,7 +6801,22 @@ fn create_returns(
     created_variable: Option<&str>,
 ) -> Result<Vec<ReturnItem>> {
     match returns {
-        ReturnProjection::Items(items) => Ok(items.clone()),
+        ReturnProjection::Items(items) => {
+            if items
+                .iter()
+                .any(|item| matches!(item.expression, ReturnExpression::Star))
+            {
+                let variable = created_variable.ok_or_else(|| {
+                    Error::Validation("CREATE RETURN * requires a node variable".to_string())
+                })?;
+                Ok(vec![ReturnItem {
+                    expression: ReturnExpression::Variable(variable.to_string()),
+                    alias: None,
+                }])
+            } else {
+                Ok(items.clone())
+            }
+        }
         ReturnProjection::Star => {
             let variable = created_variable.ok_or_else(|| {
                 Error::Validation("CREATE RETURN * requires a node variable".to_string())
