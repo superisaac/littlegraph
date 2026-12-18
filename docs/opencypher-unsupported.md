@@ -75,6 +75,10 @@ error.
 is parsed as a distinct statement and returns an explicit unsupported backend
 error until replacement semantics are implemented.
 
+Relationship `INSERT` also uses the existing relationship-create backend.
+Relationship `REPLACE` retains its own statement variant and returns the same
+explicit backend capability error.
+
 The following write forms are unsupported:
 
 - `FOREACH` forms other than the supported `SET` item form;
