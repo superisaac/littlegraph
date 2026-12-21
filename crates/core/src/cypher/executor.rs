@@ -114,6 +114,15 @@ fn path_contains_relationship(
 }
 
 pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> Result<QueryResult> {
+    execute_with_rows(storage, plan, params, vec![Row::new()])
+}
+
+pub(crate) fn execute_with_rows(
+    storage: &dyn StorageInterface,
+    plan: Plan,
+    params: &Params,
+    initial_rows: Vec<Row>,
+) -> Result<QueryResult> {
     storage.check_query_control()?;
     let match_clauses = plan_match_clauses(&plan);
     for clause in &match_clauses {
@@ -133,7 +142,7 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
         validate_predicate_params(with.predicate.as_ref(), params)?;
     }
 
-    let mut rows = vec![Row::new()];
+    let mut rows = initial_rows;
     for clause in &match_clauses {
         rows = apply_match_clause(storage, params, rows, clause)?;
     }

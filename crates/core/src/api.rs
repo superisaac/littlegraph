@@ -19,8 +19,8 @@ use crate::cypher::ast::{
     StringSliceMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
-    evaluate_row_expression, evaluate_write_procedure_invocations, execute, Row,
-    WriteProcedureStage,
+    evaluate_row_expression, evaluate_write_procedure_invocations, execute, execute_with_rows,
+    Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
@@ -572,11 +572,38 @@ impl Graph {
             let segments = plan.next_segments.clone();
             let mut result = self.execute_plan_without_next(plan, params)?;
             for segment in segments {
-                result = self.execute_plan(segment, params)?;
+                let input_rows = result
+                    .rows
+                    .iter()
+                    .map(|record| {
+                        result
+                            .columns
+                            .iter()
+                            .cloned()
+                            .zip(record.values.iter().cloned())
+                            .map(|(column, value)| (column, Binding::Value(value)))
+                            .collect::<Row>()
+                    })
+                    .collect::<Vec<_>>();
+                result = self.execute_plan_with_rows(segment, params, input_rows)?;
             }
             return Ok(result);
         }
         self.execute_plan_without_next(plan, params)
+    }
+
+    fn execute_plan_with_rows(
+        &mut self,
+        plan: crate::cypher::planner::Plan,
+        params: &Params,
+        input_rows: Vec<Row>,
+    ) -> Result<QueryResult> {
+        if !plan.next_segments.is_empty() || !plan.when_branches.is_empty() {
+            return Err(Error::UnsupportedQueryFeature(
+                "nested NEXT or WHEN segments with incoming rows".to_owned(),
+            ));
+        }
+        execute_with_rows(&self.read_storage(), plan, params, input_rows)
     }
 
     fn execute_plan_without_next(
@@ -2169,11 +2196,11 @@ mod transaction_option_tests {
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         let next = graph
             .query(
-                "CYPHER 25 RETURN 1 AS value NEXT RETURN 2 AS value",
+                "CYPHER 25 RETURN 1 AS value NEXT RETURN value",
                 Params::new(),
             )
             .unwrap();
-        assert_eq!(next.rows[0].values[0], Value::Integer(2));
+        assert_eq!(next.rows[0].values[0], Value::Integer(1));
         let when = graph
             .query("CYPHER 25 WHEN true THEN RETURN 1 AS value", Params::new())
             .unwrap();

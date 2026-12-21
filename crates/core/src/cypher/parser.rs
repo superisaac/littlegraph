@@ -33,6 +33,28 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
     if query
         .clauses
         .iter()
+        .any(|clause| matches!(clause, Clause::Next))
+    {
+        let mut segments = vec![Vec::new()];
+        for clause in query.clauses {
+            if matches!(clause, Clause::Next) {
+                segments.push(Vec::new());
+            } else {
+                segments.last_mut().unwrap().push(clause);
+            }
+        }
+        let mut parsed = segments
+            .into_iter()
+            .map(|clauses| QueryBuilder::default().build_with_options(clauses, options.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut first = parsed.remove(0);
+        first.next = true;
+        first.next_segments = parsed;
+        return Ok(Statement::Single(first));
+    }
+    if query
+        .clauses
+        .iter()
         .any(|clause| matches!(clause, Clause::Union(_)))
     {
         let mut segments: Vec<Vec<Clause>> = vec![Vec::new()];

@@ -204,6 +204,10 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
+    plan_with_external_bindings(query, &[])
+}
+
+fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Result<Plan> {
     if !query.schema_commands.is_empty() {
         return Err(Error::UnsupportedQueryFeature(
             "schema command execution: Neo4j schema mutation is not implemented".to_string(),
@@ -215,7 +219,8 @@ pub fn plan(query: Query) -> Result<Plan> {
         ));
     }
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
-    let match_bound_variables = collect_match_bound_variables(&pre_with_match_clauses)?;
+    let mut match_bound_variables = external_bindings.to_vec();
+    match_bound_variables.extend(collect_match_bound_variables(&pre_with_match_clauses)?);
     let unwind_bound_variables = plan_unwinds(&query.unwinds, &match_bound_variables)?;
     let unwind_bound_variables =
         collect_match_bound_variables_from(&query.post_unwind_matches, unwind_bound_variables)?;
@@ -307,7 +312,11 @@ pub fn plan(query: Query) -> Result<Plan> {
         &query.post_call_with_matches,
         post_call_with_unwind_bound_variables.clone(),
     )?;
-    validate_match_predicates_from(&pre_with_match_clauses, Vec::new(), BTreeMap::new())?;
+    validate_match_predicates_from(
+        &pre_with_match_clauses,
+        external_bindings.to_vec(),
+        BTreeMap::new(),
+    )?;
     validate_match_predicates_from(
         &query.post_unwind_matches,
         plan_unwinds(&query.unwinds, &match_bound_variables)?,
@@ -388,14 +397,19 @@ pub fn plan(query: Query) -> Result<Plan> {
             .map(|branch| {
                 Ok(PlannedWhenBranch {
                     predicate: branch.predicate,
-                    plan: plan(*branch.query)?,
+                    plan: plan_with_external_bindings(*branch.query, external_bindings)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?,
         next_segments: query
             .next_segments
             .into_iter()
-            .map(plan)
+            .map(|segment| {
+                plan_with_external_bindings(
+                    segment,
+                    &returns.iter().map(return_column).collect::<Vec<_>>(),
+                )
+            })
             .collect::<Result<Vec<_>>>()?,
         transaction_subqueries: query.transaction_subqueries,
         schema_commands: query.schema_commands,
