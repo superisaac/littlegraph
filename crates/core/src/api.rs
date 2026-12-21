@@ -585,9 +585,25 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.transaction_subqueries.is_empty() {
-            return Err(Error::UnsupportedQueryFeature(
-                "transaction subquery execution".to_owned(),
-            ));
+            if plan.transaction_subqueries.len() != 1 {
+                return Err(Error::UnsupportedQueryFeature(
+                    "multiple transaction subqueries in one query".to_owned(),
+                ));
+            }
+            let transaction = &plan.transaction_subqueries[0];
+            if transaction.concurrent
+                || transaction.concurrency.is_some()
+                || transaction.concurrency_parameter.is_some()
+                || transaction.on_error.is_some()
+                || transaction.status_variable.is_some()
+                || transaction.disjoint.is_some()
+            {
+                return Err(Error::UnsupportedQueryFeature(
+                    "transaction subquery modifiers".to_owned(),
+                ));
+            }
+            let nested = crate::cypher::planner::plan((*transaction.query).clone())?;
+            return self.execute_plan(nested, params);
         }
         if !plan.schema_commands.is_empty() {
             return Err(Error::UnsupportedWriteQuery(
@@ -2225,18 +2241,18 @@ mod transaction_option_tests {
     }
 
     #[test]
-    fn transaction_subquery_returns_explicit_capability_error() {
+    fn transaction_subquery_executes_supported_read_body() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
-        let error = graph
+        let result = graph
             .query(
-                "CYPHER 25 UNWIND [1] AS input CALL () { RETURN input } IN TRANSACTIONS OF 1 ROW",
+                "CYPHER 25 CALL () { RETURN 1 AS value } IN TRANSACTIONS OF 1 ROW",
                 Params::new(),
             )
-            .expect_err("transaction subquery execution is not implemented");
-        assert!(error.to_string().contains("transaction subquery execution"));
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();

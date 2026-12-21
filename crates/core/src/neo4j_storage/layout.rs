@@ -231,7 +231,7 @@ fn empty_metadata() -> Result<Vec<u8>> {
     store_id[position + 1] = 1;
 
     let mut metadata = vec![0_u8; (STORE_ID_FIRST_SLOT as usize + STORE_ID_SLOT_COUNT) * 9];
-    for (index, payload) in external_store_id.chunks_exact(8).enumerate() {
+    for (index, payload) in external_store_id.chunks(8).enumerate() {
         let offset =
             (EXTERNAL_STORE_ID_FIRST_SLOT as usize + index) * METADATA_RECORD_SIZE as usize;
         metadata[offset] = IN_USE;
@@ -241,7 +241,7 @@ fn empty_metadata() -> Result<Vec<u8>> {
     metadata[legacy_offset] = IN_USE;
     metadata[legacy_offset + 1..legacy_offset + 9]
         .copy_from_slice(&LEGACY_STORE_VERSION.to_be_bytes());
-    for (index, payload) in store_id.chunks_exact(8).enumerate() {
+    for (index, payload) in store_id.chunks(8).enumerate() {
         let offset = (STORE_ID_FIRST_SLOT as usize + index) * METADATA_RECORD_SIZE as usize;
         metadata[offset] = IN_USE;
         metadata[offset + 1..offset + 9].copy_from_slice(payload);
@@ -561,7 +561,7 @@ mod tests {
 
     fn write_metadata(path: &Path, serialized_store_id: &[u8; 64]) {
         let mut bytes = vec![0_u8; (STORE_ID_FIRST_SLOT as usize + STORE_ID_SLOT_COUNT) * 9];
-        for (index, payload) in [0x11_u8; 16].chunks_exact(8).enumerate() {
+        for (index, payload) in [0x11_u8; 16].chunks(8).enumerate() {
             let offset = (EXTERNAL_STORE_ID_FIRST_SLOT as usize + index) * 9;
             bytes[offset] = IN_USE;
             bytes[offset + 1..offset + 9].copy_from_slice(payload);
@@ -571,7 +571,7 @@ mod tests {
         bytes[legacy_offset + 1..legacy_offset + 9]
             .copy_from_slice(&LEGACY_STORE_VERSION.to_be_bytes());
 
-        for (index, payload) in serialized_store_id.chunks_exact(8).enumerate() {
+        for (index, payload) in serialized_store_id.chunks(8).enumerate() {
             let offset = (STORE_ID_FIRST_SLOT as usize + index) * 9;
             bytes[offset] = IN_USE;
             bytes[offset + 1..offset + 9].copy_from_slice(payload);

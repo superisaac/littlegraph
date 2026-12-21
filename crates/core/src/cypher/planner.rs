@@ -140,6 +140,19 @@ mod procedure_planner_tests {
             crate::cypher::procedure::ProcedureMode::Write
         );
     }
+
+    #[test]
+    fn reports_schema_mutation_capability_boundary() {
+        let error = plan(
+            parse_query("CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)")
+                .expect("parse schema command"),
+        )
+        .expect_err("schema mutation is not executable");
+
+        assert!(error
+            .to_string()
+            .contains("Neo4j schema mutation is not implemented"));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +204,11 @@ pub struct PlannedCallSubquery {
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
+    if !query.schema_commands.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "schema command execution: Neo4j schema mutation is not implemented".to_string(),
+        ));
+    }
     if !query.admin_commands.is_empty() {
         return Err(Error::UnsupportedQueryFeature(
             "administration command execution".to_string(),
