@@ -457,10 +457,14 @@ impl Neo4jWritableStorage {
                 Error::UnsupportedWriteQuery("schema store has no reusable record".to_owned())
             })?;
         if self.storage.schema_metadata().is_some_and(|metadata| {
-            !metadata.indexes.is_empty() || !metadata.constraints.is_empty()
+            !metadata.constraints.is_empty()
+                || metadata
+                    .indexes
+                    .iter()
+                    .any(|index| index.index_type != "RANGE" || index.unique)
         }) {
             return Err(Error::UnsupportedWriteQuery(
-                "schema mutation currently supports only an empty schema store".to_owned(),
+                "schema mutation supports only non-unique range indexes".to_owned(),
             ));
         }
 

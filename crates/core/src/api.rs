@@ -3124,7 +3124,7 @@ mod transaction_option_tests {
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         graph
-            .query("CREATE (:Movie {name: 'Alien'})", Params::new())
+            .query("CREATE (:Movie {name: 'Alien', year: 1979})", Params::new())
             .expect("seed schema tokens");
         let schema = graph
             .query(
@@ -3155,6 +3155,18 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .is_err());
+        graph
+            .query(
+                "CYPHER 25 CREATE INDEX movie_year FOR (m:Movie) ON (m.year)",
+                Params::new(),
+            )
+            .expect("multiple range indexes share the schema store");
+        drop(graph);
+        let mut graph = Graph::open_neo4j_writable(&database).expect("reopen multiple indexes");
+        let indexes = graph
+            .query("CYPHER 25 SHOW INDEXES", Params::new())
+            .expect("read multiple indexes");
+        assert!(indexes.rows.len() >= 2);
         graph
             .query("CYPHER 25 DROP INDEX movie_name", Params::new())
             .expect("drop persisted range index");
