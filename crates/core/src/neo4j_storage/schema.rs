@@ -125,6 +125,11 @@ pub(super) fn node_existence_constraint_properties(
             "schema constraint name must not be empty".to_owned(),
         ));
     }
+    if name.chars().any(char::is_control) {
+        return Err(crate::Error::Validation(
+            "schema constraint name must not contain control characters".to_owned(),
+        ));
+    }
     let mut properties = Properties::new();
     properties.insert(key("name"), Value::String(name.to_owned()));
     properties.insert(key("schemaEntityType"), Value::String("NODE".to_owned()));
@@ -935,5 +940,6 @@ mod tests {
         );
         let keys = properties.keys().collect::<Vec<_>>();
         assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(node_existence_constraint_properties("bad\n", 3, 7).is_err());
     }
 }
