@@ -153,6 +153,7 @@ pub enum AdminCommand {
     ShowConstraints,
     ShowProcedures,
     ShowFunctions,
+    ShowSupportedPrivileges,
     Unsupported(String),
 }
 

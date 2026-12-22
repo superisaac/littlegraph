@@ -35,6 +35,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `SHOW DATABASES` | yes | yes | yes | database metadata | executable subset | administration API test |
 | `SHOW INDEXES` / `SHOW CONSTRAINTS` | yes | yes | yes | schema metadata | executable subset | administration API test |
 | `SHOW PROCEDURES` | yes | yes | yes | procedure catalog | executable subset | administration API test |
+| `SHOW SUPPORTED PRIVILEGES` | yes | yes | yes | static privilege catalog | executable subset | administration API test |
 | other administration commands | yes | boundary | no | none | unsupported | stable administration capability error |
 | query blocks | yes | yes | supported standalone block form | row/query executor | executable subset | query block parser/API tests |
 

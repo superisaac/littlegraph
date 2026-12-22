@@ -1025,6 +1025,29 @@ impl Graph {
                     })
                 }
             }
+            AdminCommand::ShowSupportedPrivileges => {
+                let privileges = [
+                    ("MATCH", "Read graph data."),
+                    ("TRAVERSE", "Traverse graph relationships."),
+                    ("READ", "Read graph properties."),
+                    ("WRITE", "Write graph data."),
+                    ("CREATE", "Create graph entities."),
+                    ("DELETE", "Delete graph entities."),
+                    ("EXECUTE", "Execute procedures and functions."),
+                ];
+                Ok(QueryResult {
+                    columns: vec!["action".to_owned(), "description".to_owned()],
+                    rows: privileges
+                        .into_iter()
+                        .map(|(action, description)| Record {
+                            values: vec![
+                                Value::String(action.to_owned()),
+                                Value::String(description.to_owned()),
+                            ],
+                        })
+                        .collect(),
+                })
+            }
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -3012,6 +3035,13 @@ mod transaction_option_tests {
             .rows
             .iter()
             .any(|row| { row.values.first() == Some(&Value::String("date".to_owned())) }));
+        let privileges = graph
+            .query("CYPHER 25 SHOW SUPPORTED PRIVILEGES", Params::new())
+            .expect("SHOW SUPPORTED PRIVILEGES backend");
+        assert!(privileges
+            .rows
+            .iter()
+            .any(|row| { row.values.first() == Some(&Value::String("READ".to_owned())) }));
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();
