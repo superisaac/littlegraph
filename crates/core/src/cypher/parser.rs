@@ -260,6 +260,7 @@ fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
         cypher_rs_zk::AdminCommand::ShowSupportedPrivileges => {
             AdminCommand::ShowSupportedPrivileges
         }
+        cypher_rs_zk::AdminCommand::ShowServers => AdminCommand::ShowServers,
         other => AdminCommand::Unsupported(format!("{other:?}")),
     }
 }

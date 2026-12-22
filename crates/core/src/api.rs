@@ -1048,6 +1048,26 @@ impl Graph {
                         .collect(),
                 })
             }
+            AdminCommand::ShowServers => Ok(QueryResult {
+                columns: vec![
+                    "name".to_owned(),
+                    "address".to_owned(),
+                    "state".to_owned(),
+                    "health".to_owned(),
+                    "hosting".to_owned(),
+                    "versions".to_owned(),
+                ],
+                rows: vec![Record {
+                    values: vec![
+                        Value::String("embedded".to_owned()),
+                        Value::String("embedded".to_owned()),
+                        Value::String("Available".to_owned()),
+                        Value::String("Available".to_owned()),
+                        Value::List(vec![Value::String("neo4j".to_owned())]),
+                        Value::List(vec![Value::String("littlegraph".to_owned())]),
+                    ],
+                }],
+            }),
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -3042,6 +3062,14 @@ mod transaction_option_tests {
             .rows
             .iter()
             .any(|row| { row.values.first() == Some(&Value::String("READ".to_owned())) }));
+        let servers = graph
+            .query("CYPHER 25 SHOW SERVERS", Params::new())
+            .expect("SHOW SERVERS backend");
+        assert_eq!(servers.rows.len(), 1);
+        assert_eq!(
+            servers.rows[0].values[0],
+            Value::String("embedded".to_owned())
+        );
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();
