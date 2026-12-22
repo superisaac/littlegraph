@@ -3358,4 +3358,13 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn reports_unknown_function_capabilities_stably() {
+        let error =
+            parse_statement("RETURN neo4j.internalFunction(1)").expect_err("unknown function");
+        assert!(error
+            .to_string()
+            .contains("function `neo4j.internalFunction`"));
+    }
 }
