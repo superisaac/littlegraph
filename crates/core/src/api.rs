@@ -3204,6 +3204,12 @@ mod transaction_option_tests {
             .is_err());
         graph
             .query(
+                "CYPHER 25 CREATE INDEX movie_name_alias IF NOT EXISTS FOR (m:Movie) ON (m.name)",
+                Params::new(),
+            )
+            .expect("IF NOT EXISTS accepts an existing schema under another name");
+        graph
+            .query(
                 "CYPHER 25 CREATE INDEX movie_year FOR (m:Movie) ON (m.year)",
                 Params::new(),
             )
