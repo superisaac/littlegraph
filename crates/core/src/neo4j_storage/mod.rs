@@ -33,7 +33,10 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{Node, NodeId, Relationship, RelationshipId};
-use crate::storage_interface::{DatabaseMetadata, SchemaMetadata, StorageInterface};
+use crate::storage_interface::{
+    DatabaseMetadata, SchemaDescriptor, SchemaEntityType, SchemaIndexDescriptor, SchemaMetadata,
+    StorageInterface,
+};
 
 pub use layout::Neo4jStoreFormat;
 
@@ -702,6 +705,34 @@ impl Neo4jStorage {
             .relationship_types
             .values()
             .any(|name| name == relationship_type)
+    }
+
+    pub(super) fn insert_schema_range_index(
+        &mut self,
+        id: u64,
+        name: String,
+        entity_type: SchemaEntityType,
+        entity_token: String,
+        property_keys: Vec<String>,
+    ) {
+        self.schema.indexes.push(SchemaIndexDescriptor {
+            id,
+            name,
+            schema: SchemaDescriptor {
+                entity_type,
+                entity_tokens: vec![entity_token],
+                property_keys,
+                matching_type: "COMPLETE_ALL_TOKENS".to_owned(),
+            },
+            index_type: "RANGE".to_owned(),
+            provider: "range-1.0".to_owned(),
+            unique: false,
+            owning_constraint: None,
+        });
+    }
+
+    pub(super) fn remove_schema_index(&mut self, id: u64) {
+        self.schema.indexes.retain(|index| index.id != id);
     }
 
     pub(super) fn insert_label_token(&mut self, id: u32, label: String) -> Result<()> {

@@ -559,6 +559,13 @@ impl Neo4jWritableStorage {
         self.active_transaction_mut()?
             .schema_records
             .insert(schema_id, bytes);
+        self.storage.insert_schema_range_index(
+            schema_id,
+            mutation.name,
+            mutation.entity_type,
+            mutation.entity_token,
+            mutation.property_keys,
+        );
         self.finish_mutation(())
     }
 
@@ -619,6 +626,7 @@ impl Neo4jWritableStorage {
         self.active_transaction_mut()?
             .schema_records
             .insert(id, super::schema::encode_schema_record(false, None)?);
+        self.storage.remove_schema_index(id);
         self.finish_mutation(())
     }
 
