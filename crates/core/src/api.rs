@@ -3120,6 +3120,18 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(concurrent_rows.rows.len(), 4);
 
+        let concurrent_status = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL () { RETURN value } \
+                 IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE \
+                 REPORT STATUS AS status",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(concurrent_status.columns, ["value", "status"]);
+        assert_eq!(concurrent_status.rows.len(), 3);
+        assert!(matches!(concurrent_status.rows[0].values[1], Value::Map(_)));
+
         let status = graph
             .query(
                 "CYPHER 25 CALL () { RETURN 1 AS value } \
