@@ -3,6 +3,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 
 use regex::Regex;
 
@@ -365,13 +367,20 @@ fn apply_load_csv_clause(
             "LOAD CSV URL must be a string".to_owned(),
         ));
     };
-    if path.contains("://") {
+    let content = if let Some(url) = path.strip_prefix("http://") {
+        read_http_csv(url)?
+    } else if path.starts_with("https://") {
         return Err(Error::UnsupportedQueryFeature(
-            "LOAD CSV remote URLs are not supported".to_owned(),
+            "LOAD CSV HTTPS URLs require a TLS HTTP client backend".to_owned(),
         ));
-    }
-    let content = fs::read_to_string(&path)
-        .map_err(|error| Error::Execution(format!("LOAD CSV cannot read `{path}`: {error}")))?;
+    } else if path.contains("://") {
+        return Err(Error::UnsupportedQueryFeature(
+            "LOAD CSV URL scheme is unsupported".to_owned(),
+        ));
+    } else {
+        fs::read_to_string(&path)
+            .map_err(|error| Error::Execution(format!("LOAD CSV cannot read `{path}`: {error}")))?
+    };
     let delimiter = clause
         .field_terminator
         .as_deref()
@@ -420,6 +429,40 @@ fn apply_load_csv_clause(
         }
     }
     Ok(output)
+}
+
+fn read_http_csv(target: &str) -> Result<String> {
+    let (authority, path) = target.split_once('/').unwrap_or((target, ""));
+    let (host, port) = authority
+        .rsplit_once(':')
+        .map_or((authority, 80), |(host, port)| {
+            (host, port.parse::<u16>().unwrap_or(80))
+        });
+    let mut stream = TcpStream::connect((host, port)).map_err(|error| {
+        Error::Execution(format!("LOAD CSV cannot connect to `{target}`: {error}"))
+    })?;
+    let request = format!(
+        "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: text/csv, */*\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| Error::Execution(format!("LOAD CSV request failed: {error}")))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| Error::Execution(format!("LOAD CSV response failed: {error}")))?;
+    let response = String::from_utf8(response)
+        .map_err(|_| Error::Execution("LOAD CSV response is not UTF-8".to_owned()))?;
+    let (headers, body) = response.split_once("\r\n\r\n").ok_or_else(|| {
+        Error::Execution("LOAD CSV response has no HTTP header terminator".to_owned())
+    })?;
+    let status = headers.lines().next().unwrap_or_default();
+    if !status.starts_with("HTTP/1.1 2") && !status.starts_with("HTTP/1.0 2") {
+        return Err(Error::Execution(format!(
+            "LOAD CSV HTTP request failed: {status}"
+        )));
+    }
+    Ok(body.to_owned())
 }
 
 fn apply_procedure_call(

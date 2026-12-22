@@ -25,8 +25,9 @@ dynamic graph expressions return explicit validation or capability errors.
 `COUNT { ... }` subquery expressions execute against the current row for the
 supported match-only subquery form.
 
-`LOAD CSV` supports local files with list rows or header maps. `START` supports
-node and relationship `ALL` and numeric ID lookups.
+`LOAD CSV` supports local files and HTTP URLs with list rows or header maps.
+HTTPS URLs require a TLS HTTP client backend. `START` supports node and
+relationship `ALL` and numeric ID lookups.
 
 Transaction subqueries support sequential batching, parameterized batch sizes,
 the concurrent syntax, `ON ERROR CONTINUE`/`BREAK`/`RETRY`, `REPORT STATUS`,

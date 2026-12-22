@@ -2646,6 +2646,40 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn load_csv_reads_http_urls_through_public_api() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nConnection: close\r\n\r\nname\nAda\n",
+                )
+                .unwrap();
+        });
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                &format!(
+                    "LOAD CSV WITH HEADERS FROM 'http://{address}/people.csv' AS row RETURN row.name AS name"
+                ),
+                Params::new(),
+            )
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(result.rows[0].values[0], Value::String("Ada".to_owned()));
+    }
+
+    #[test]
     fn start_node_id_lookup_executes_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
