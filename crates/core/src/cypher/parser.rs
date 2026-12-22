@@ -255,6 +255,8 @@ fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
         cypher_rs_zk::AdminCommand::ShowDatabases => AdminCommand::ShowDatabases,
         cypher_rs_zk::AdminCommand::ShowIndexes => AdminCommand::ShowIndexes,
         cypher_rs_zk::AdminCommand::ShowConstraints => AdminCommand::ShowConstraints,
+        cypher_rs_zk::AdminCommand::ShowProcedures => AdminCommand::ShowProcedures,
+        cypher_rs_zk::AdminCommand::ShowFunctions => AdminCommand::ShowFunctions,
         other => AdminCommand::Unsupported(format!("{other:?}")),
     }
 }

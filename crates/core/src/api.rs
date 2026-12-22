@@ -986,6 +986,33 @@ impl Graph {
                     rows,
                 })
             }
+            AdminCommand::ShowProcedures | AdminCommand::ShowFunctions => {
+                let functions = matches!(commands[0], AdminCommand::ShowFunctions);
+                let rows = if functions {
+                    Vec::new()
+                } else {
+                    crate::cypher::procedure::catalog()
+                        .iter()
+                        .map(|procedure| Record {
+                            values: vec![
+                                Value::String(procedure.name.to_owned()),
+                                Value::String(procedure.description.to_owned()),
+                                Value::String(procedure.mode.to_string()),
+                                Value::Boolean(false),
+                            ],
+                        })
+                        .collect()
+                };
+                Ok(QueryResult {
+                    columns: vec![
+                        "name".to_owned(),
+                        "description".to_owned(),
+                        "mode".to_owned(),
+                        "worksOnSystem".to_owned(),
+                    ],
+                    rows,
+                })
+            }
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -2959,6 +2986,13 @@ mod transaction_option_tests {
             .expect("SHOW DATABASES backend");
         assert_eq!(admin.columns, ["name"]);
         assert_eq!(admin.rows.len(), 1);
+        let procedures = graph
+            .query("CYPHER 25 SHOW PROCEDURES", Params::new())
+            .expect("SHOW PROCEDURES backend");
+        assert!(procedures
+            .rows
+            .iter()
+            .any(|row| { row.values.first() == Some(&Value::String("db.ping".to_owned())) }));
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();

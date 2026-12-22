@@ -151,6 +151,8 @@ pub enum AdminCommand {
     ShowDatabases,
     ShowIndexes,
     ShowConstraints,
+    ShowProcedures,
+    ShowFunctions,
     Unsupported(String),
 }
 

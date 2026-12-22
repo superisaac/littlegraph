@@ -494,6 +494,10 @@ pub(crate) fn resolve(name: &str) -> Result<&'static ProcedureSignature> {
     })
 }
 
+pub(crate) fn catalog() -> &'static [ProcedureSignature] {
+    PROCEDURES
+}
+
 fn ping(_storage: &dyn StorageInterface, _arguments: &[Value]) -> Result<ProcedureRows> {
     Ok(Box::new(std::iter::once(Ok(BTreeMap::from([(
         "success".to_owned(),
