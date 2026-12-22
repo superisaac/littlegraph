@@ -345,6 +345,8 @@ The repository currently has the following completed checkpoints.
   batches, and retry applies inside each concurrent worker.
 - Specialized index, administration, START, and HTTPS `LOAD CSV` boundaries
   now expose stable capability diagnostics with regression coverage.
+- Schema index and constraint rule codecs reject empty, control-character, and
+  duplicate property identifiers before record encoding.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 
