@@ -65,6 +65,15 @@ pub(super) fn range_index_properties(
             "schema range index requires at least one property key".to_owned(),
         ));
     }
+    let mut unique_property_keys = std::collections::BTreeSet::new();
+    if property_key_ids
+        .iter()
+        .any(|id| !unique_property_keys.insert(*id))
+    {
+        return Err(crate::Error::Validation(
+            "schema range index contains duplicate property keys".to_owned(),
+        ));
+    }
     let entity_type_name = match entity_type {
         SchemaEntityType::Node => "NODE",
         SchemaEntityType::Relationship => "RELATIONSHIP",
@@ -889,6 +898,7 @@ mod tests {
         );
         assert!(range_index_properties("", SchemaEntityType::Node, 3, &[7]).is_err());
         assert!(range_index_properties("idx", SchemaEntityType::Node, 3, &[]).is_err());
+        assert!(range_index_properties("idx", SchemaEntityType::Node, 3, &[7, 7]).is_err());
     }
 
     #[test]
