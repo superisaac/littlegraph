@@ -337,6 +337,8 @@ The repository currently has the following completed checkpoints.
 - `LOAD CSV` supports local files with list rows and header maps.
 - `LOAD CSV` supports local files and HTTP URLs with list rows and header maps.
 - `START` supports node and relationship `ALL` and numeric ID lookups.
+- Concurrent transaction subqueries evaluate explicit `DISJOINT BY` expressions
+  per input row when scheduling read batches.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 

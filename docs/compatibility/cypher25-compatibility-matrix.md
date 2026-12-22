@@ -16,7 +16,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
 | `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
 | `CALL { ... }` | yes | yes | ordinary and optional scopes | procedure/query executor | partial | `optional_call_subquery_preserves_outer_rows` |
-| `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, error/status syntax | transaction executor | partial | `transaction_subquery_executes_supported_read_body` |
+| `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, retry/error/status syntax, expression-key `DISJOINT BY` | transaction executor | partial | `transaction_subquery_executes_supported_read_body` |
 | `COUNT { ... }` | yes | yes | supported match-only form | row executor | partial | count public API tests |
 | `LOAD CSV` local file / HTTP URL | yes | yes | list rows and header maps | filesystem / HTTP reader | executable subset | local and HTTP API tests |
 | `LOAD CSV` HTTPS URL | yes | yes | no | TLS HTTP client unavailable | unsupported | stable capability diagnostic |
