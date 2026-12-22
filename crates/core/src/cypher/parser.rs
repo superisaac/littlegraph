@@ -3323,4 +3323,35 @@ mod tests {
             [SchemaCommand::Unsupported(message)] if message.contains("constraint writer")
         ));
     }
+
+    #[test]
+    fn retains_stable_specialized_index_backend_boundaries() {
+        for (query, message) in [
+            (
+                "CYPHER 25 CREATE VECTOR INDEX v FOR (n:Movie) ON (n.embedding)",
+                "vector index backend",
+            ),
+            (
+                "CYPHER 25 CREATE TEXT INDEX t FOR (n:Movie) ON (n.title)",
+                "text index backend",
+            ),
+            (
+                "CYPHER 25 CREATE POINT INDEX p FOR (n:Movie) ON (n.location)",
+                "point index backend",
+            ),
+            (
+                "CYPHER 25 CREATE FULLTEXT INDEX f FOR ()-[r:REL]-() ON EACH [r.title]",
+                "fulltext index backend",
+            ),
+        ] {
+            let Statement::Single(query) = parse_statement(query).expect("parse index boundary")
+            else {
+                panic!("expected query statement");
+            };
+            assert!(matches!(
+                query.schema_commands.as_slice(),
+                [SchemaCommand::Unsupported(actual)] if actual.contains(message)
+            ));
+        }
+    }
 }
