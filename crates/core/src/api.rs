@@ -795,14 +795,10 @@ impl Graph {
                     match output {
                         Ok(mut batch_result) => {
                             if let Some(status_variable) = &transaction.status_variable {
-                                if !result
+                                if !batch_result
                                     .columns
                                     .iter()
                                     .any(|column| column == status_variable)
-                                    && !batch_result
-                                        .columns
-                                        .iter()
-                                        .any(|column| column == status_variable)
                                 {
                                     batch_result.columns.push(status_variable.clone());
                                 }
@@ -3130,6 +3126,10 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(concurrent_status.columns, ["value", "status"]);
         assert_eq!(concurrent_status.rows.len(), 3);
+        assert!(concurrent_status
+            .rows
+            .iter()
+            .all(|row| row.values.len() == concurrent_status.columns.len()));
         assert!(matches!(concurrent_status.rows[0].values[1], Value::Map(_)));
 
         let status = graph
