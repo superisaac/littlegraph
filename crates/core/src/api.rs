@@ -758,12 +758,26 @@ impl Graph {
                     wave.iter()
                         .map(|batch| {
                             scope.spawn(|| {
-                                execute_with_rows(
-                                    self.backend.read(),
-                                    nested.clone(),
-                                    params,
-                                    batch.clone(),
-                                )
+                                let mut attempts = 0;
+                                loop {
+                                    match execute_with_rows(
+                                        self.backend.read(),
+                                        nested.clone(),
+                                        params,
+                                        batch.clone(),
+                                    ) {
+                                        Ok(result) => break Ok(result),
+                                        Err(error) => {
+                                            attempts += 1;
+                                            let mode =
+                                                transaction.on_error.as_deref().unwrap_or("Fail");
+                                            if mode.contains("Retry") && attempts < 3 {
+                                                continue;
+                                            }
+                                            break Err(error);
+                                        }
+                                    }
+                                }
                             })
                         })
                         .collect::<Vec<_>>()
