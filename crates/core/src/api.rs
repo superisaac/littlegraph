@@ -1115,6 +1115,16 @@ impl Graph {
                 ],
                 rows: Vec::new(),
             }),
+            AdminCommand::ShowPrivileges => Ok(QueryResult {
+                columns: vec![
+                    "access".to_owned(),
+                    "action".to_owned(),
+                    "resource".to_owned(),
+                    "graph".to_owned(),
+                    "role".to_owned(),
+                ],
+                rows: Vec::new(),
+            }),
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -3144,6 +3154,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 SHOW SETTINGS", Params::new())
             .expect("SHOW SETTINGS backend");
         assert!(settings.rows.is_empty());
+        let privileges = graph
+            .query("CYPHER 25 SHOW PRIVILEGES", Params::new())
+            .expect("SHOW PRIVILEGES backend");
+        assert!(privileges.rows.is_empty());
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();

@@ -161,6 +161,7 @@ pub enum AdminCommand {
     ShowUsers,
     ShowRoles,
     ShowSettings,
+    ShowPrivileges,
     Unsupported(String),
 }
 
