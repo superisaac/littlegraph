@@ -3300,6 +3300,35 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn schema_index_rollback_leaves_no_persisted_rule() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:Movie {name: 'Alien'})", Params::new())
+            .unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)",
+                Params::new(),
+            )
+            .unwrap();
+        transaction.rollback().unwrap();
+        drop(graph);
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let indexes = graph
+            .query("CYPHER 25 SHOW INDEXES", Params::new())
+            .unwrap();
+        assert!(!indexes.rows.iter().any(|row| {
+            row.values
+                .iter()
+                .any(|value| value == &Value::String("movie_name".to_owned()))
+        }));
+    }
+
+    #[test]
     fn insert_and_replace_use_their_write_backends() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
