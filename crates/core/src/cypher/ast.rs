@@ -157,6 +157,7 @@ pub enum AdminCommand {
     ShowServers,
     ShowCurrentUser,
     ShowTransactions,
+    ShowAliases,
     Unsupported(String),
 }
 

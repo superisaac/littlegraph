@@ -40,7 +40,7 @@ The public `Graph::query` path does not currently support:
 - schema mutation commands, or administration commands
   outside `SHOW DATABASES`, `SHOW INDEXES`, `SHOW CONSTRAINTS`, and
   `SHOW PROCEDURES`, `SHOW SUPPORTED PRIVILEGES`, `SHOW SERVERS`,
-  `SHOW CURRENT USER`, and `SHOW TRANSACTIONS`;
+  `SHOW CURRENT USER`, `SHOW TRANSACTIONS`, and `SHOW ALIASES`;
 - more than two `WITH` clauses; or
 - arbitrary interleaving of `MATCH`, `UNWIND`, and `WITH` beyond the scopes
   described in [Cypher Syntax Support](unimplemented-syntax-features.md).

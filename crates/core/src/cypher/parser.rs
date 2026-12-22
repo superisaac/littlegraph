@@ -263,6 +263,7 @@ fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
         cypher_rs_zk::AdminCommand::ShowServers => AdminCommand::ShowServers,
         cypher_rs_zk::AdminCommand::ShowCurrentUser => AdminCommand::ShowCurrentUser,
         cypher_rs_zk::AdminCommand::ShowTransactions => AdminCommand::ShowTransactions,
+        cypher_rs_zk::AdminCommand::ShowAliases => AdminCommand::ShowAliases,
         other => AdminCommand::Unsupported(format!("{other:?}")),
     }
 }

@@ -1083,6 +1083,16 @@ impl Graph {
                 ],
                 rows: Vec::new(),
             }),
+            AdminCommand::ShowAliases => Ok(QueryResult {
+                columns: vec![
+                    "name".to_owned(),
+                    "database".to_owned(),
+                    "location".to_owned(),
+                    "user".to_owned(),
+                    "driver".to_owned(),
+                ],
+                rows: Vec::new(),
+            }),
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -3096,6 +3106,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 SHOW TRANSACTIONS", Params::new())
             .expect("SHOW TRANSACTIONS backend");
         assert!(transactions.rows.is_empty());
+        let aliases = graph
+            .query("CYPHER 25 SHOW ALIASES", Params::new())
+            .expect("SHOW ALIASES backend");
+        assert!(aliases.rows.is_empty());
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();
