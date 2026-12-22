@@ -585,6 +585,11 @@ impl Neo4jWritableStorage {
     }
 
     fn drop_schema_index_record(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err(Error::Validation(
+                "schema index name must not be empty".to_owned(),
+            ));
+        }
         let id = self
             .storage
             .schema_metadata()
