@@ -11,9 +11,8 @@ the [version manifest](compatibility/cypher25-version-manifest.toml).
 
 ## Query Composition
 
-`EXPLAIN` and `PROFILE` options are parsed and preserved in the plan. The
-public execution API currently returns an explicit capability error for these
-result-producing modes until plan/result serialization is exposed.
+`EXPLAIN` returns a stable plan-summary map through the public query API.
+`PROFILE` remains unsupported until runtime plan statistics are exposed.
 
 `NEXT` and `WHEN` execute supported segments and evaluate branches per incoming
 row. Branches must produce matching output columns when rows take different
