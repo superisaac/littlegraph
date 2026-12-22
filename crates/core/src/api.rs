@@ -2167,13 +2167,13 @@ fn is_write_statement(statement: &Statement) -> Result<bool> {
     }
 
     match statement {
-        Statement::Single(query) => query_writes(query),
+        Statement::Single(query) => Ok(!query.schema_commands.is_empty() || query_writes(query)?),
         Statement::Union { first, parts } => {
-            if query_writes(first)? {
+            if !first.schema_commands.is_empty() || query_writes(first)? {
                 return Ok(true);
             }
             for part in parts {
-                if query_writes(&part.query)? {
+                if !part.query.schema_commands.is_empty() || query_writes(&part.query)? {
                     return Ok(true);
                 }
             }
@@ -3115,15 +3115,26 @@ mod transaction_option_tests {
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:Movie {name: 'Alien'})", Params::new())
+            .expect("seed schema tokens");
         let schema = graph
             .query(
                 "CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)",
                 Params::new(),
             )
-            .expect_err("schema backend is not implemented");
-        assert!(schema
-            .to_string()
-            .contains("Neo4j schema mutation is not implemented"));
+            .expect("schema backend writes a range index");
+        assert!(schema.columns.is_empty());
+        drop(graph);
+        let mut graph = Graph::open_neo4j_writable(&database).expect("reopen schema store");
+        let indexes = graph
+            .query("CYPHER 25 SHOW INDEXES", Params::new())
+            .expect("schema metadata after index creation");
+        assert!(indexes.rows.iter().any(|row| {
+            row.values
+                .iter()
+                .any(|value| value == &Value::String("movie_name".to_owned()))
+        }));
         let admin = graph
             .query("CYPHER 25 SHOW DATABASES", Params::new())
             .expect("SHOW DATABASES backend");
@@ -3196,7 +3207,7 @@ mod transaction_option_tests {
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();
-        assert_eq!(result.rows[0].values[0], Value::Integer(0));
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]

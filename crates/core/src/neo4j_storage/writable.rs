@@ -422,6 +422,119 @@ fn reusable_token_ids_still_match(
 }
 
 impl Neo4jWritableStorage {
+    fn create_range_index_record(
+        &mut self,
+        mutation: crate::storage_interface::RangeIndexMutation,
+    ) -> Result<()> {
+        let schema_path = self
+            .storage
+            .database_directory()
+            .join(super::schema::SCHEMA_STORE);
+        let schema_layout = PageLayout::new(&schema_path, self.storage.format(), 8)?;
+        let mut schema_reader = RecordReader::open(&schema_path, "schema", schema_layout)?;
+        let schema_id = (1..schema_reader.record_count())
+            .find(|record_id| {
+                schema_reader
+                    .read(*record_id)
+                    .map(|bytes| bytes[0] & 0x01 == 0)
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| {
+                Error::UnsupportedWriteQuery("schema store has no reusable record".to_owned())
+            })?;
+        if self.storage.schema_metadata().is_some_and(|metadata| {
+            !metadata.indexes.is_empty() || !metadata.constraints.is_empty()
+        }) {
+            return Err(Error::UnsupportedWriteQuery(
+                "schema mutation currently supports only an empty schema store".to_owned(),
+            ));
+        }
+
+        let entity_ids = match mutation.entity_type {
+            crate::storage_interface::SchemaEntityType::Node => self
+                .storage
+                .existing_labels(std::slice::from_ref(&mutation.entity_token))?,
+            crate::storage_interface::SchemaEntityType::Relationship => self
+                .storage
+                .relationship_type_tokens()
+                .iter()
+                .find_map(|(id, name)| {
+                    (name == &mutation.entity_token).then_some((*id, name.clone()))
+                })
+                .into_iter()
+                .collect(),
+        };
+        let entity_id = entity_ids.first().map(|(id, _)| *id).ok_or_else(|| {
+            Error::Validation(format!(
+                "schema entity token `{}` does not exist",
+                mutation.entity_token
+            ))
+        })?;
+        for property_key in &mutation.property_keys {
+            self.ensure_property_key_token(property_key)?;
+        }
+        let property_ids = mutation
+            .property_keys
+            .iter()
+            .map(|key| self.storage.property_key_id(key))
+            .collect::<Result<Vec<_>>>()?;
+        let properties = super::schema::range_index_properties(
+            &mutation.name,
+            mutation.entity_type,
+            entity_id,
+            &property_ids,
+        )?;
+        for key in properties.keys() {
+            self.ensure_property_key_token(key)?;
+        }
+
+        let mut catalog = super::property::PropertyCatalog::default();
+        let mut first_property = None;
+        for (key, value) in properties {
+            let key_id = self.storage.property_key_id(&key)?;
+            let (allocation_id, reused_candidate) = self.property_allocation_candidate()?;
+            let dynamic_string = self.prepare_dynamic_string(&value, None)?;
+            let dynamic_string_id = dynamic_string.as_ref().map(|update| update.first_id);
+            let update = super::property::apply_fixed_size_update(
+                &mut catalog,
+                first_property,
+                key_id,
+                &value,
+                allocation_id,
+                dynamic_string_id,
+                None,
+            )
+            .map_err(Error::UnsupportedWriteQuery)?;
+            if let Some(new_head) = update.new_head {
+                first_property = Some(new_head);
+                let transaction = self.active_transaction_mut()?;
+                if reused_candidate {
+                    transaction.reused_property_records.push(new_head);
+                } else {
+                    transaction.allocated_property_records = transaction
+                        .allocated_property_records
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::UnsupportedWriteQuery("property allocation overflow".to_owned())
+                        })?;
+                }
+            }
+            let transaction = self.active_transaction_mut()?;
+            for (record_id, bytes) in update.records {
+                transaction.property_records.insert(record_id, bytes);
+            }
+            self.collect_dynamic_string(dynamic_string)?;
+        }
+        let property_head = first_property.ok_or_else(|| {
+            Error::UnsupportedWriteQuery("schema rule property chain is empty".to_owned())
+        })?;
+        let bytes = super::schema::encode_schema_record(true, Some(property_head))?;
+        self.active_transaction_mut()?
+            .schema_records
+            .insert(schema_id, bytes);
+        self.finish_mutation(())
+    }
+
     pub(crate) fn refresh_read_view(&mut self) -> Result<()> {
         if self.transaction.is_some() {
             return Ok(());
@@ -3972,6 +4085,13 @@ impl TransactionalStorage for Neo4jWritableStorage {
 }
 
 impl WritableStorage for Neo4jWritableStorage {
+    fn create_range_index(
+        &mut self,
+        mutation: crate::storage_interface::RangeIndexMutation,
+    ) -> Result<()> {
+        self.create_range_index_record(mutation)
+    }
+
     fn ensure_label_token(&mut self, label: &str) -> Result<()> {
         Neo4jWritableStorage::ensure_label_token(self, label)?;
         self.finish_mutation(())

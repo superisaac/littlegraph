@@ -513,12 +513,10 @@ pub(super) fn validate_writable(database_directory: &Path, format: Neo4jStoreFor
 
     for record_id in 0..reader.record_count() {
         let bytes = reader.read(record_id)?;
-        if bytes[0] & IN_USE != 0 {
+        if bytes[0] & IN_USE != 0 && bytes[0] & HAS_PROPERTY == 0 {
             return Err(Neo4jStoreError::UnsupportedWritableStore {
                 path,
-                message: format!(
-                    "schema record {record_id} is in use; indexes and constraints are not maintained"
-                ),
+                message: format!("schema record {record_id} is in use without a property chain"),
             }
             .into());
         }
@@ -550,14 +548,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_any_active_schema_rule() {
+    fn rejects_active_schema_rule_without_a_property_chain() {
         let directory = tempfile::tempdir().unwrap();
         let mut records = [[0_u8; SCHEMA_RECORD_SIZE]; 3];
         records[2][0] = IN_USE;
         fs::write(directory.path().join(SCHEMA_STORE), records.concat()).unwrap();
 
         let error = validate_writable(directory.path(), Neo4jStoreFormat::StandardV5_0)
-            .expect_err("active schema must prevent writable access");
+            .expect_err("active schema without properties must prevent writable access");
         assert!(matches!(
             error,
             crate::Error::Neo4jStore(Neo4jStoreError::UnsupportedWritableStore {
