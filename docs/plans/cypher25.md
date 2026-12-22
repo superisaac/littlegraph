@@ -341,6 +341,8 @@ The repository currently has the following completed checkpoints.
   per input row when scheduling read batches.
 - Neo4j node property-existence constraint maps have deterministic codec
   coverage, while constraint dispatch and physical mutation remain pending.
+- Concurrent transaction status rows are column-aligned across all worker
+  batches, and retry applies inside each concurrent worker.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 
