@@ -440,6 +440,21 @@ impl Neo4jWritableStorage {
                 existing.name
             )));
         }
+        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
+            metadata.indexes.iter().find(|index| {
+                index.schema.entity_type == mutation.entity_type
+                    && index.schema.entity_tokens == [mutation.entity_token.clone()]
+                    && index.schema.property_keys == mutation.property_keys
+            })
+        }) {
+            if mutation.if_not_exists {
+                return self.finish_mutation(());
+            }
+            return Err(Error::Validation(format!(
+                "schema index `{}` has the same schema",
+                existing.name
+            )));
+        }
         let schema_path = self
             .storage
             .database_directory()

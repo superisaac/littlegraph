@@ -3196,6 +3196,12 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .is_err());
+        assert!(graph
+            .query(
+                "CYPHER 25 CREATE INDEX movie_name_alias FOR (m:Movie) ON (m.name)",
+                Params::new(),
+            )
+            .is_err());
         graph
             .query(
                 "CYPHER 25 CREATE INDEX movie_year FOR (m:Movie) ON (m.year)",
