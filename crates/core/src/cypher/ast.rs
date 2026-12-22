@@ -160,6 +160,7 @@ pub enum AdminCommand {
     ShowAliases,
     ShowUsers,
     ShowRoles,
+    ShowSettings,
     Unsupported(String),
 }
 
