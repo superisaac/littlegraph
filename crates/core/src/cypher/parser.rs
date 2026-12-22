@@ -297,7 +297,9 @@ fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
         cypher_rs_zk::AdminCommand::ShowRoles => AdminCommand::ShowRoles,
         cypher_rs_zk::AdminCommand::ShowSettings => AdminCommand::ShowSettings,
         cypher_rs_zk::AdminCommand::ShowPrivileges => AdminCommand::ShowPrivileges,
-        other => AdminCommand::Unsupported(format!("{other:?}")),
+        _ => AdminCommand::Unsupported(
+            "administration command requires an embedded backend capability".to_owned(),
+        ),
     }
 }
 
