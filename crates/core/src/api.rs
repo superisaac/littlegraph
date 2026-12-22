@@ -1068,6 +1068,12 @@ impl Graph {
                     ],
                 }],
             }),
+            AdminCommand::ShowCurrentUser => Ok(QueryResult {
+                columns: vec!["user".to_owned()],
+                rows: vec![Record {
+                    values: vec![Value::String("anonymous".to_owned())],
+                }],
+            }),
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -3069,6 +3075,13 @@ mod transaction_option_tests {
         assert_eq!(
             servers.rows[0].values[0],
             Value::String("embedded".to_owned())
+        );
+        let current_user = graph
+            .query("CYPHER 25 SHOW CURRENT USER", Params::new())
+            .expect("SHOW CURRENT USER backend");
+        assert_eq!(
+            current_user.rows[0].values[0],
+            Value::String("anonymous".to_owned())
         );
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())

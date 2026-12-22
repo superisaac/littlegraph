@@ -261,6 +261,7 @@ fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
             AdminCommand::ShowSupportedPrivileges
         }
         cypher_rs_zk::AdminCommand::ShowServers => AdminCommand::ShowServers,
+        cypher_rs_zk::AdminCommand::ShowCurrentUser => AdminCommand::ShowCurrentUser,
         other => AdminCommand::Unsupported(format!("{other:?}")),
     }
 }

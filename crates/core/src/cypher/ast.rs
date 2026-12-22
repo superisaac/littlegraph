@@ -155,6 +155,7 @@ pub enum AdminCommand {
     ShowFunctions,
     ShowSupportedPrivileges,
     ShowServers,
+    ShowCurrentUser,
     Unsupported(String),
 }
 
