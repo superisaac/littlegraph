@@ -18,6 +18,32 @@ const HAS_PROPERTY: u8 = 0x02;
 const PROPERTY_REFERENCE_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 const PREFIX: &str = "__org.neo4j.SchemaRule.";
 
+#[allow(dead_code)]
+pub(super) fn encode_schema_record(
+    in_use: bool,
+    property_head: Option<u64>,
+) -> Result<[u8; SCHEMA_RECORD_SIZE]> {
+    let Some(property_head) = property_head else {
+        if in_use {
+            return Err(crate::Error::Validation(
+                "active schema record requires a property chain".to_owned(),
+            ));
+        }
+        return Ok([0; SCHEMA_RECORD_SIZE]);
+    };
+    if property_head > PROPERTY_REFERENCE_MASK {
+        return Err(crate::Error::Validation(
+            "schema property reference exceeds 56 bits".to_owned(),
+        ));
+    }
+    let mut value = property_head;
+    if in_use {
+        value |= (IN_USE as u64) << 56;
+        value |= (HAS_PROPERTY as u64) << 56;
+    }
+    Ok(value.to_be_bytes())
+}
+
 /// Build the canonical Neo4j property map for a non-unique node range index.
 ///
 /// The map is kept separate from record allocation so the physical writer can
@@ -824,5 +850,19 @@ mod tests {
         );
         assert!(range_index_properties("", SchemaEntityType::Node, 3, &[7]).is_err());
         assert!(range_index_properties("idx", SchemaEntityType::Node, 3, &[]).is_err());
+    }
+
+    #[test]
+    fn encodes_schema_record_property_reference_and_unused_record() {
+        assert_eq!(
+            encode_schema_record(true, Some(42)).unwrap(),
+            0x0300_0000_0000_002a_u64.to_be_bytes()
+        );
+        assert_eq!(
+            encode_schema_record(false, None).unwrap(),
+            [0; SCHEMA_RECORD_SIZE]
+        );
+        assert!(encode_schema_record(true, None).is_err());
+        assert!(encode_schema_record(true, Some(PROPERTY_REFERENCE_MASK + 1)).is_err());
     }
 }
