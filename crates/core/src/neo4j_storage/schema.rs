@@ -100,6 +100,47 @@ pub(super) fn range_index_properties(
     Ok(properties)
 }
 
+#[allow(dead_code)]
+pub(super) fn node_existence_constraint_properties(
+    name: &str,
+    label_id: u32,
+    property_key_id: u32,
+) -> Result<Properties> {
+    if name.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema constraint name must not be empty".to_owned(),
+        ));
+    }
+    let mut properties = Properties::new();
+    properties.insert(key("name"), Value::String(name.to_owned()));
+    properties.insert(key("schemaEntityType"), Value::String("NODE".to_owned()));
+    properties.insert(
+        key("schemaPropertySchemaType"),
+        Value::String("COMPLETE_ALL_TOKENS".to_owned()),
+    );
+    properties.insert(
+        key("schemaEntityIds"),
+        Value::List(vec![Value::Integer(i64::from(label_id))]),
+    );
+    properties.insert(
+        key("schemaPropertyIds"),
+        Value::List(vec![Value::Integer(i64::from(property_key_id))]),
+    );
+    properties.insert(
+        key("schemaRuleType"),
+        Value::String("CONSTRAINT".to_owned()),
+    );
+    properties.insert(
+        key("constraintRuleType"),
+        Value::String("EXISTS".to_owned()),
+    );
+    properties.insert(
+        key("graphTypeDependence"),
+        Value::String("INDEPENDENT".to_owned()),
+    );
+    Ok(properties)
+}
+
 pub(super) fn load(
     database_directory: &Path,
     format: Neo4jStoreFormat,
@@ -862,5 +903,19 @@ mod tests {
         );
         assert!(encode_schema_record(true, None).is_err());
         assert!(encode_schema_record(true, Some(PROPERTY_REFERENCE_MASK + 1)).is_err());
+    }
+
+    #[test]
+    fn encodes_a_node_property_existence_constraint_rule_map() {
+        let properties = node_existence_constraint_properties("movie_name_exists", 3, 7)
+            .expect("existence constraint map");
+        assert_eq!(
+            properties.get(&key("constraintRuleType")),
+            Some(&Value::String("EXISTS".to_owned()))
+        );
+        assert_eq!(
+            properties.get(&key("schemaPropertyIds")),
+            Some(&Value::List(vec![Value::Integer(7)]))
+        );
     }
 }
