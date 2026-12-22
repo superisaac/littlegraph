@@ -343,6 +343,8 @@ The repository currently has the following completed checkpoints.
   coverage, while constraint dispatch and physical mutation remain pending.
 - Concurrent transaction status rows are column-aligned across all worker
   batches, and retry applies inside each concurrent worker.
+- Specialized index, administration, START, and HTTPS `LOAD CSV` boundaries
+  now expose stable capability diagnostics with regression coverage.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 
