@@ -60,6 +60,11 @@ pub(super) fn range_index_properties(
             "schema index name must not be empty".to_owned(),
         ));
     }
+    if name.chars().any(char::is_control) {
+        return Err(crate::Error::Validation(
+            "schema index name must not contain control characters".to_owned(),
+        ));
+    }
     if property_key_ids.is_empty() {
         return Err(crate::Error::Validation(
             "schema range index requires at least one property key".to_owned(),
@@ -899,6 +904,7 @@ mod tests {
         assert!(range_index_properties("", SchemaEntityType::Node, 3, &[7]).is_err());
         assert!(range_index_properties("idx", SchemaEntityType::Node, 3, &[]).is_err());
         assert!(range_index_properties("idx", SchemaEntityType::Node, 3, &[7, 7]).is_err());
+        assert!(range_index_properties("idx\n", SchemaEntityType::Node, 3, &[7]).is_err());
     }
 
     #[test]
