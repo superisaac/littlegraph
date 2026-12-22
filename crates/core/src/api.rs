@@ -493,9 +493,17 @@ impl Graph {
         match statement {
             Statement::Single(query) => {
                 let plan = plan(query)?;
-                if plan.options.explain || plan.options.profile {
+                if plan.options.explain {
+                    return Ok(QueryResult {
+                        columns: vec!["plan".to_owned()],
+                        rows: vec![Record {
+                            values: vec![Value::Map(plan_summary(&plan))],
+                        }],
+                    });
+                }
+                if plan.options.profile {
                     return Err(Error::UnsupportedQueryFeature(
-                        "EXPLAIN/PROFILE result execution".to_owned(),
+                        "PROFILE result execution requires runtime plan statistics".to_owned(),
                     ));
                 }
                 self.execute_plan(plan, params)
@@ -2714,14 +2722,15 @@ mod transaction_option_tests {
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
-        let error = graph
+        let explain = graph
             .query("EXPLAIN RETURN 1 AS value", Params::new())
-            .expect_err("EXPLAIN execution is not implemented");
-        assert!(error.to_string().contains("EXPLAIN/PROFILE"));
+            .expect("EXPLAIN returns a plan summary");
+        assert_eq!(explain.columns, ["plan"]);
+        assert!(matches!(explain.rows[0].values[0], Value::Map(_)));
         let profile = graph
             .query("PROFILE RETURN 1 AS value", Params::new())
-            .expect_err("PROFILE execution is not implemented");
-        assert!(profile.to_string().contains("EXPLAIN/PROFILE"));
+            .expect_err("PROFILE requires runtime statistics");
+        assert!(profile.to_string().contains("runtime plan statistics"));
     }
 
     #[test]
@@ -8549,6 +8558,50 @@ fn transaction_status_value(committed: bool, error_message: Option<String>) -> V
             error_message.map_or(Value::Null, Value::String),
         ),
     ]))
+}
+
+fn plan_summary(plan: &crate::cypher::planner::Plan) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        (
+            "boundVariables".to_owned(),
+            Value::List(
+                plan.bound_variables
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        ),
+        (
+            "returnColumns".to_owned(),
+            Value::List(
+                plan.returns
+                    .iter()
+                    .map(|item| Value::String(format!("{:?}", item.alias)))
+                    .collect(),
+            ),
+        ),
+        (
+            "matchCount".to_owned(),
+            Value::Integer(plan.extra_matches.len() as i64),
+        ),
+        (
+            "unwindCount".to_owned(),
+            Value::Integer(plan.unwinds.len() as i64),
+        ),
+        (
+            "procedureCallCount".to_owned(),
+            Value::Integer(plan.procedure_calls.len() as i64),
+        ),
+        (
+            "nextSegmentCount".to_owned(),
+            Value::Integer(plan.next_segments.len() as i64),
+        ),
+        (
+            "transactionSubqueryCount".to_owned(),
+            Value::Integer(plan.transaction_subqueries.len() as i64),
+        ),
+    ])
 }
 
 fn set_entity_id(ids: &BTreeMap<String, EntityId>, variable: &str) -> Result<EntityId> {
