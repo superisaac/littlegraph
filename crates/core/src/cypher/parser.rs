@@ -256,6 +256,12 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
         Command::DropNamedIndex {
             name, if_exists, ..
         } => SchemaCommand::DropIndex { name, if_exists },
+        Command::CreateNamedNodeConstraint { .. }
+        | Command::CreateNamedRelationshipConstraint { .. }
+        | Command::CreateNodeConstraint { .. }
+        | Command::CreateRelationshipConstraint { .. } => SchemaCommand::Unsupported(
+            "schema constraints require a backend constraint writer".to_owned(),
+        ),
         other => SchemaCommand::Unsupported(format!("{other:?}")),
     }
 }
@@ -2500,7 +2506,8 @@ fn empty_match_clause() -> MatchClause {
 mod tests {
     use super::{parse_query, parse_statement};
     use crate::cypher::ast::{
-        Expression, Operand, Predicate, ReturnExpression, ReturnProjection, Statement,
+        Expression, Operand, Predicate, ReturnExpression, ReturnProjection, SchemaCommand,
+        Statement,
     };
 
     fn return_items(query: &crate::cypher::ast::Query) -> &[crate::cypher::ast::ReturnItem] {
@@ -3288,6 +3295,20 @@ mod tests {
             ),
             Err(crate::Error::UnsupportedQueryFeature(message))
                 if message.contains("procedure CALL after a post-procedure")
+        ));
+    }
+
+    #[test]
+    fn retains_a_stable_constraint_backend_boundary() {
+        let Statement::Single(query) = parse_statement(
+            "CYPHER 25 CREATE CONSTRAINT movie_name FOR (m:Movie) REQUIRE m.name IS NOT NULL",
+        )
+        .expect("parse constraint boundary") else {
+            panic!("expected query statement");
+        };
+        assert!(matches!(
+            query.schema_commands.as_slice(),
+            [SchemaCommand::Unsupported(message)] if message.contains("constraint writer")
         ));
     }
 }
