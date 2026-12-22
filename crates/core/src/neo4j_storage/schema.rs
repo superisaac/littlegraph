@@ -18,6 +18,62 @@ const HAS_PROPERTY: u8 = 0x02;
 const PROPERTY_REFERENCE_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 const PREFIX: &str = "__org.neo4j.SchemaRule.";
 
+/// Build the canonical Neo4j property map for a non-unique node range index.
+///
+/// The map is kept separate from record allocation so the physical writer can
+/// validate and encode the rule without duplicating SchemaRuleMapifier's keys.
+#[allow(dead_code)]
+pub(super) fn range_index_properties(
+    name: &str,
+    entity_type: SchemaEntityType,
+    entity_token_id: u32,
+    property_key_ids: &[u32],
+) -> Result<Properties> {
+    if name.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema index name must not be empty".to_owned(),
+        ));
+    }
+    if property_key_ids.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema range index requires at least one property key".to_owned(),
+        ));
+    }
+    let entity_type_name = match entity_type {
+        SchemaEntityType::Node => "NODE",
+        SchemaEntityType::Relationship => "RELATIONSHIP",
+    };
+    let mut properties = Properties::new();
+    properties.insert(key("name"), Value::String(name.to_owned()));
+    properties.insert(
+        key("schemaEntityType"),
+        Value::String(entity_type_name.to_owned()),
+    );
+    properties.insert(
+        key("schemaPropertySchemaType"),
+        Value::String("COMPLETE_ALL_TOKENS".to_owned()),
+    );
+    properties.insert(
+        key("schemaEntityIds"),
+        Value::List(vec![Value::Integer(i64::from(entity_token_id))]),
+    );
+    properties.insert(
+        key("schemaPropertyIds"),
+        Value::List(
+            property_key_ids
+                .iter()
+                .map(|id| Value::Integer(i64::from(*id)))
+                .collect(),
+        ),
+    );
+    properties.insert(key("schemaRuleType"), Value::String("INDEX".to_owned()));
+    properties.insert(key("indexRuleType"), Value::String("NON_UNIQUE".to_owned()));
+    properties.insert(key("indexType"), Value::String("RANGE".to_owned()));
+    properties.insert(key("indexProviderName"), Value::String("range".to_owned()));
+    properties.insert(key("indexProviderVersion"), Value::String("1.0".to_owned()));
+    Ok(properties)
+}
+
 pub(super) fn load(
     database_directory: &Path,
     format: Neo4jStoreFormat,
@@ -748,5 +804,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("unknown entity token ID 3"));
+    }
+
+    #[test]
+    fn encodes_a_non_unique_range_index_rule_map() {
+        let properties = range_index_properties("person_name", SchemaEntityType::Node, 3, &[7, 8])
+            .expect("range index map");
+        assert_eq!(
+            properties.get(&key("schemaEntityIds")),
+            Some(&Value::List(vec![Value::Integer(3)]))
+        );
+        assert_eq!(
+            properties.get(&key("schemaPropertyIds")),
+            Some(&Value::List(vec![Value::Integer(7), Value::Integer(8)]))
+        );
+        assert_eq!(
+            properties.get(&key("indexProviderName")),
+            Some(&Value::String("range".to_owned()))
+        );
+        assert!(range_index_properties("", SchemaEntityType::Node, 3, &[7]).is_err());
+        assert!(range_index_properties("idx", SchemaEntityType::Node, 3, &[]).is_err());
     }
 }
