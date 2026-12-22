@@ -31,7 +31,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `REPLACE` | yes | yes | create-like materialization | create backend | executable subset | replace API tests |
 | multiple write clauses | parse boundary | no | no | none | unsupported | stable unsupported-write diagnostic |
 | schema index syntax | yes | yes | named range indexes with existence modifiers | schema mutation hook | executable subset | schema dispatch and reopen tests |
-| schema physical mutation | yes | yes | one non-unique range index in an empty schema store | Neo4j record schema writer | executable subset | schema command reopen test |
+| schema physical mutation | yes | yes | non-unique range indexes in an empty schema store; existence constraint map codec only | Neo4j record schema writer | executable subset | schema command reopen test and schema codec tests |
 | `SHOW DATABASES` | yes | yes | yes | database metadata | executable subset | administration API test |
 | `SHOW INDEXES` / `SHOW CONSTRAINTS` | yes | yes | yes | schema metadata | executable subset | administration API test |
 | `SHOW PROCEDURES` | yes | yes | yes | procedure catalog | executable subset | administration API test |

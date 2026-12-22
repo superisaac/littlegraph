@@ -339,6 +339,8 @@ The repository currently has the following completed checkpoints.
 - `START` supports node and relationship `ALL` and numeric ID lookups.
 - Concurrent transaction subqueries evaluate explicit `DISJOINT BY` expressions
   per input row when scheduling read batches.
+- Neo4j node property-existence constraint maps have deterministic codec
+  coverage, while constraint dispatch and physical mutation remain pending.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 
