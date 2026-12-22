@@ -625,6 +625,15 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn accepts_an_active_schema_record_with_a_property_chain_reference() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut records = [[0_u8; SCHEMA_RECORD_SIZE]; 3];
+        records[2] = encode_schema_record(true, Some(1)).unwrap();
+        fs::write(directory.path().join(SCHEMA_STORE), records.concat()).unwrap();
+        validate_writable(directory.path(), Neo4jStoreFormat::StandardV5_0).unwrap();
+    }
+
     fn schema_properties(rule_type: &str) -> Properties {
         Properties::from([
             (key("schemaRuleType"), Value::String(rule_type.to_owned())),
