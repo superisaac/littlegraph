@@ -76,6 +76,22 @@ pub(super) fn load_schema_properties(
         .collect()
 }
 
+pub(super) fn load_chain_catalog(
+    database_directory: &Path,
+    format: Neo4jStoreFormat,
+    property_key_tokens: &BTreeMap<u32, String>,
+    first_property: u64,
+) -> Result<PropertyCatalog> {
+    let mut loader = PropertyLoader::open(database_directory, format, property_key_tokens)?;
+    let loaded = loader.load_chain(Some(first_property), "schema rule property chain")?;
+    let mut catalog = PropertyCatalog::default();
+    catalog
+        .dynamic_array_item_types
+        .extend(loaded.dynamic_array_item_types);
+    catalog.insert_chain(loaded.records)?;
+    Ok(catalog)
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PropertyCatalog {
     records: BTreeMap<u64, PropertyRecord>,

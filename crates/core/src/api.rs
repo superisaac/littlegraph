@@ -3135,6 +3135,19 @@ mod transaction_option_tests {
                 .iter()
                 .any(|value| value == &Value::String("movie_name".to_owned()))
         }));
+        graph
+            .query("CYPHER 25 DROP INDEX movie_name", Params::new())
+            .expect("drop persisted range index");
+        drop(graph);
+        let mut graph = Graph::open_neo4j_writable(&database).expect("reopen after index drop");
+        let indexes = graph
+            .query("CYPHER 25 SHOW INDEXES", Params::new())
+            .expect("schema metadata after index drop");
+        assert!(!indexes.rows.iter().any(|row| {
+            row.values
+                .iter()
+                .any(|value| value == &Value::String("movie_name".to_owned()))
+        }));
         let admin = graph
             .query("CYPHER 25 SHOW DATABASES", Params::new())
             .expect("SHOW DATABASES backend");

@@ -535,6 +535,63 @@ impl Neo4jWritableStorage {
         self.finish_mutation(())
     }
 
+    fn drop_schema_index_record(&mut self, name: &str) -> Result<()> {
+        let id = self
+            .storage
+            .schema_metadata()
+            .and_then(|metadata| metadata.indexes.iter().find(|index| index.name == name))
+            .map(|index| index.id)
+            .ok_or_else(|| Error::Validation(format!("schema index `{name}` does not exist")))?;
+        let path = self
+            .storage
+            .database_directory()
+            .join(super::schema::SCHEMA_STORE);
+        let layout = PageLayout::new(&path, self.storage.format(), 8)?;
+        let mut reader = RecordReader::open(&path, "schema", layout)?;
+        let bytes = reader.read(id)?;
+        let first_property = u64::from_be_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| Error::Validation("invalid schema record size".to_owned()))?,
+        ) & 0x00ff_ffff_ffff_ffff;
+        let catalog = super::property::load_chain_catalog(
+            self.storage.database_directory(),
+            self.storage.format(),
+            self.storage.property_key_tokens(),
+            first_property,
+        )?;
+        let deletion = catalog
+            .prepare_chain_deletion(Some(first_property))
+            .map_err(Error::UnsupportedWriteQuery)?;
+        let mut strings = Vec::new();
+        for first_id in deletion.dynamic_strings {
+            strings.extend(self.prepare_workspace_dynamic_chain_deletion(
+                STRING_STORE,
+                "schema dynamic string property",
+                first_id,
+                "schema index drop",
+            )?);
+        }
+        let mut arrays = Vec::new();
+        for first_id in deletion.dynamic_arrays {
+            arrays.extend(self.prepare_workspace_dynamic_chain_deletion(
+                ARRAY_STORE,
+                "schema dynamic array property",
+                first_id,
+                "schema index drop",
+            )?);
+        }
+        self.collect_property_chain_deletion(EntityPropertyDeletion {
+            property_records: deletion.property_records,
+            strings,
+            arrays,
+        })?;
+        self.active_transaction_mut()?
+            .schema_records
+            .insert(id, super::schema::encode_schema_record(false, None)?);
+        self.finish_mutation(())
+    }
+
     pub(crate) fn refresh_read_view(&mut self) -> Result<()> {
         if self.transaction.is_some() {
             return Ok(());
@@ -4090,6 +4147,10 @@ impl WritableStorage for Neo4jWritableStorage {
         mutation: crate::storage_interface::RangeIndexMutation,
     ) -> Result<()> {
         self.create_range_index_record(mutation)
+    }
+
+    fn drop_schema_index(&mut self, name: &str) -> Result<()> {
+        self.drop_schema_index_record(name)
     }
 
     fn ensure_label_token(&mut self, label: &str) -> Result<()> {
