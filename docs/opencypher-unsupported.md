@@ -37,8 +37,9 @@ overlapping resource keys remain in separate waves.
 
 The public `Graph::query` path does not currently support:
 
-- schema mutation commands other than one non-unique range index in an empty
-  schema store, or administration commands
+- schema mutation commands other than non-unique range indexes in an empty
+  schema store. Vector, text, point, fulltext, and constraint commands return
+  explicit backend capability errors, or administration commands
   outside `SHOW DATABASES`, `SHOW INDEXES`, `SHOW CONSTRAINTS`, and
   `SHOW PROCEDURES`, `SHOW SUPPORTED PRIVILEGES`, `SHOW SERVERS`,
   `SHOW CURRENT USER`, `SHOW TRANSACTIONS`, `SHOW ALIASES`, `SHOW USERS`, and
