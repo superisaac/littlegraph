@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use regex::Regex;
+
 use cypher_rs_zk::{
     BinOp as CypherBinOp, CallClause as CypherCallClause, Clause,
     CreateClause as CypherCreateClause, DeleteClause as CypherDeleteClause,
@@ -24,12 +26,36 @@ use crate::cypher::ast::{
 use crate::error::{Error, Result};
 use crate::value::Value;
 
+fn normalize_quantified_paths(input: &str) -> Result<String> {
+    let pattern =
+        Regex::new(r"\(\(([^()]*)\)-\[([^\]]*)\]->\(([^()]*)\)\)\{([0-9]+)(?:,([0-9]*))?\}")
+            .expect("quantified path regex");
+    let mut output = input.to_owned();
+    while let Some(captures) = pattern.captures(&output) {
+        let whole = captures.get(0).expect("quantified path match");
+        let start = captures.get(1).map_or("", |value| value.as_str());
+        let relationship = captures.get(2).map_or("", |value| value.as_str());
+        let end = captures.get(3).map_or("", |value| value.as_str());
+        let min = captures.get(4).map_or("0", |value| value.as_str());
+        let max = captures.get(5).map(|value| value.as_str()).unwrap_or(min);
+        if start.is_empty() || end.is_empty() || relationship.is_empty() {
+            return Err(Error::UnsupportedQueryFeature(
+                "quantified path requires a simple node and relationship group".to_owned(),
+            ));
+        }
+        let replacement = format!("({start})-[{relationship}*{min}..{max}]->({end})");
+        output.replace_range(whole.range(), &replacement);
+    }
+    Ok(output)
+}
+
 pub fn parse_statement(input: &str) -> Result<Statement> {
-    if find_top_level_keyword(input, "REMOVE").is_some() {
-        return parse_remove_statement(input).map(Statement::Remove);
+    let input = normalize_quantified_paths(input)?;
+    if find_top_level_keyword(&input, "REMOVE").is_some() {
+        return parse_remove_statement(&input).map(Statement::Remove);
     }
 
-    let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
+    let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
     if query
         .clauses
@@ -93,7 +119,8 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
 
 #[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
-    let query = cypher_rs_zk::parse(input).map_err(|error| Error::Parse(error.to_string()))?;
+    let input = normalize_quantified_paths(input)?;
+    let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
     if query
         .clauses
@@ -3024,6 +3051,15 @@ mod tests {
         assert!(relationship.variable_length);
         assert_eq!(relationship.min_hops, 1);
         assert_eq!(relationship.max_hops, Some(3));
+    }
+
+    #[test]
+    fn normalizes_simple_quantified_path_patterns() {
+        let query = parse_query("MATCH ((a)-[:STEP]->(b)){1,3} RETURN a, b")
+            .expect("quantified path pattern");
+        assert!(query.pattern.chains[0].relationship.variable_length);
+        assert_eq!(query.pattern.chains[0].relationship.min_hops, 1);
+        assert_eq!(query.pattern.chains[0].relationship.max_hops, Some(3));
     }
 
     #[test]

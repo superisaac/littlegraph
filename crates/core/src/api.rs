@@ -2747,6 +2747,41 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn quantified_path_pattern_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for id in 1..=3 {
+            graph
+                .query(&format!("CREATE (:Quantified {{id: {id}}})"), Params::new())
+                .unwrap();
+        }
+        graph
+            .query(
+                "MATCH (a:Quantified {id: 1}), (b:Quantified {id: 2}) CREATE (a)-[:STEP]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:Quantified {id: 2}), (b:Quantified {id: 3}) CREATE (a)-[:STEP]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH ((a:Quantified)-[:STEP]->(b:Quantified)){1,2} RETURN a.id AS start_id, b.id AS end_id",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(result
+            .rows
+            .iter()
+            .any(|row| { row.values == [Value::Integer(1), Value::Integer(2)] }));
+    }
+
+    #[test]
     fn optional_call_subquery_preserves_outer_rows() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

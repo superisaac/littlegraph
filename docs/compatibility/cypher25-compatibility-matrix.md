@@ -21,7 +21,8 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `LOAD CSV` local file | yes | yes | list rows and header maps | filesystem reader | executable | `load_csv_reads_rows_and_headers_through_public_api` |
 | `LOAD CSV` remote URL | yes | yes | no | none | unsupported | stable unsupported diagnostic |
 | `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |
-| quantified paths / repeatable elements | partial | no | no | none | unsupported | unsupported-feature boundary |
+| simple quantified relationship groups | yes | yes | normalized to variable-length matcher | record matcher | executable subset | quantified path parser/API tests |
+| repeatable elements with independent bindings | partial | no | no | none | unsupported | stable unsupported-feature boundary |
 | variable-length paths | yes | yes | supported forms | record matcher | partial | parser/executor path tests |
 | pattern predicates | yes | yes | multi-hop and supported variable-length forms | shared record matcher | executable subset | pattern predicate API tests |
 | scalar/collection expressions | yes | yes | supported subset, including map-bound map projections | value executor | partial | expression parser/executor tests |

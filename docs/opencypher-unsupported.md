@@ -44,16 +44,20 @@ The public `Graph::query` path does not currently support:
 
 ## Patterns
 
-The following pattern features remain outside the complete public execution
-surface:
+The following pattern features remain outside the public execution surface:
 
-- quantified path patterns and repeatable elements;
+- repeatable elements with independent per-iteration bindings;
 - pattern predicates requiring semantics outside the shared pattern matcher;
 - path forms that require planner/executor semantics beyond the current
   variable-length and shortest-path implementation.
 
 Relationships are therefore matched as fixed, single-hop segments, although a
 pattern may contain multiple such segments.
+
+Simple quantified relationship groups such as
+`((a)-[:R]->(b)){1,3}` are normalized to the existing variable-length path
+matcher. Complex quantified groups and repeatable-element binding semantics
+remain unsupported.
 
 ## Expressions And Projection
 

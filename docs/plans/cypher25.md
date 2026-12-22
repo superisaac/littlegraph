@@ -341,5 +341,6 @@ The repository currently has the following completed checkpoints.
 
 The remaining implementation work is concentrated in advanced conditional
 branch semantics, expression-level transaction disjoint-key extraction,
-replacement-specific storage semantics, quantified path patterns,
+replacement-specific storage semantics, complex quantified path and repeatable
+element semantics,
 unsupported function/write combinations, and Neo4j conformance coverage.
