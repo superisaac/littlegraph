@@ -28,6 +28,8 @@ supported match-only subquery form.
 `LOAD CSV` supports local files and HTTP URLs with list rows or header maps.
 HTTPS URLs require a TLS HTTP client backend. `START` supports node and
 relationship `ALL` and numeric ID lookups.
+Other `START` lookup forms return an explicit embedded record lookup
+capability error.
 
 Transaction subqueries support sequential batching, parameterized batch sizes,
 the concurrent syntax, `ON ERROR CONTINUE`/`BREAK`/`RETRY`, `REPORT STATUS`,
