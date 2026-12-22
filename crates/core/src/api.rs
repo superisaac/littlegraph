@@ -988,10 +988,22 @@ impl Graph {
             }
             AdminCommand::ShowProcedures | AdminCommand::ShowFunctions => {
                 let functions = matches!(commands[0], AdminCommand::ShowFunctions);
-                let rows = if functions {
-                    Vec::new()
+                if functions {
+                    let rows = crate::cypher::procedure::function_catalog()
+                        .iter()
+                        .map(|(name, description)| Record {
+                            values: vec![
+                                Value::String((*name).to_owned()),
+                                Value::String((*description).to_owned()),
+                            ],
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(QueryResult {
+                        columns: vec!["name".to_owned(), "description".to_owned()],
+                        rows,
+                    })
                 } else {
-                    crate::cypher::procedure::catalog()
+                    let rows = crate::cypher::procedure::catalog()
                         .iter()
                         .map(|procedure| Record {
                             values: vec![
@@ -1001,17 +1013,17 @@ impl Graph {
                                 Value::Boolean(false),
                             ],
                         })
-                        .collect()
-                };
-                Ok(QueryResult {
-                    columns: vec![
-                        "name".to_owned(),
-                        "description".to_owned(),
-                        "mode".to_owned(),
-                        "worksOnSystem".to_owned(),
-                    ],
-                    rows,
-                })
+                        .collect();
+                    Ok(QueryResult {
+                        columns: vec![
+                            "name".to_owned(),
+                            "description".to_owned(),
+                            "mode".to_owned(),
+                            "worksOnSystem".to_owned(),
+                        ],
+                        rows,
+                    })
+                }
             }
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
@@ -2993,6 +3005,13 @@ mod transaction_option_tests {
             .rows
             .iter()
             .any(|row| { row.values.first() == Some(&Value::String("db.ping".to_owned())) }));
+        let functions = graph
+            .query("CYPHER 25 SHOW FUNCTIONS", Params::new())
+            .expect("SHOW FUNCTIONS backend");
+        assert!(functions
+            .rows
+            .iter()
+            .any(|row| { row.values.first() == Some(&Value::String("date".to_owned())) }));
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();

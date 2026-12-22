@@ -498,6 +498,35 @@ pub(crate) fn catalog() -> &'static [ProcedureSignature] {
     PROCEDURES
 }
 
+pub(crate) fn function_catalog() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("toLower", "Convert a string to lower case."),
+        ("toUpper", "Convert a string to upper case."),
+        ("toString", "Convert a value to a string."),
+        ("toInteger", "Convert a value to an integer."),
+        ("toFloat", "Convert a value to a float."),
+        ("toBoolean", "Convert a value to a boolean."),
+        ("coalesce", "Return the first non-null value."),
+        ("size", "Return the size of a collection or string."),
+        ("length", "Return the length of a path."),
+        ("head", "Return the first list element."),
+        ("last", "Return the last list element."),
+        ("tail", "Return all but the first list element."),
+        ("range", "Generate an integer range."),
+        ("substring", "Return a substring."),
+        ("replace", "Replace text in a string."),
+        ("split", "Split a string."),
+        ("trim", "Trim whitespace from a string."),
+        ("reverse", "Reverse a string or list."),
+        ("date", "Construct a temporal date value."),
+        ("datetime", "Construct a temporal datetime value."),
+        ("time", "Construct a temporal time value."),
+        ("duration", "Construct a temporal duration value."),
+        ("point", "Construct a spatial point value."),
+        ("vector", "Construct a vector value."),
+    ]
+}
+
 fn ping(_storage: &dyn StorageInterface, _arguments: &[Value]) -> Result<ProcedureRows> {
     Ok(Box::new(std::iter::once(Ok(BTreeMap::from([(
         "success".to_owned(),
