@@ -159,6 +159,7 @@ pub enum AdminCommand {
     ShowTransactions,
     ShowAliases,
     ShowUsers,
+    ShowUsersWithAuth,
     ShowRoles,
     ShowSettings,
     ShowPrivileges,

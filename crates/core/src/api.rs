@@ -1103,6 +1103,17 @@ impl Graph {
                 ],
                 rows: Vec::new(),
             }),
+            AdminCommand::ShowUsersWithAuth => Ok(QueryResult {
+                columns: vec![
+                    "user".to_owned(),
+                    "roles".to_owned(),
+                    "passwordChangeRequired".to_owned(),
+                    "home".to_owned(),
+                    "status".to_owned(),
+                    "auth".to_owned(),
+                ],
+                rows: Vec::new(),
+            }),
             AdminCommand::ShowRoles => Ok(QueryResult {
                 columns: vec!["role".to_owned(), "roles".to_owned()],
                 rows: Vec::new(),
@@ -3146,6 +3157,10 @@ mod transaction_option_tests {
             .query("CYPHER 25 SHOW USERS", Params::new())
             .expect("SHOW USERS backend");
         assert!(users.rows.is_empty());
+        let users_with_auth = graph
+            .query("CYPHER 25 SHOW USERS WITH AUTH", Params::new())
+            .expect("SHOW USERS WITH AUTH backend");
+        assert!(users_with_auth.rows.is_empty());
         let roles = graph
             .query("CYPHER 25 SHOW ROLES", Params::new())
             .expect("SHOW ROLES backend");

@@ -41,6 +41,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `SHOW TRANSACTIONS` | yes | yes | empty embedded transaction registry | no transaction registry | executable subset | administration API test |
 | `SHOW ALIASES` | yes | yes | empty embedded alias registry | alias manager unavailable | executable subset | administration API test |
 | `SHOW USERS` / `SHOW ROLES` | yes | yes | empty embedded security registry | security manager unavailable | executable subset | administration API test |
+| `SHOW USERS WITH AUTH` | yes | yes | empty embedded authentication registry | authentication manager unavailable | executable subset | administration API test |
 | `SHOW SETTINGS` | yes | yes | empty embedded settings registry | DBMS settings registry unavailable | executable subset | administration API test |
 | `SHOW PRIVILEGES` | yes | yes | empty embedded privilege registry | authorization manager unavailable | executable subset | administration API test |
 | other administration commands | yes | boundary | no | none | unsupported | stable administration capability error |
