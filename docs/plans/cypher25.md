@@ -14,7 +14,7 @@ scope rules, and execution where the embedded database has an implementation.
 
 The current baseline has these properties.
 
-- `crates/core/Cargo.toml` pins `cypher-rs-zk = "1.1.0"`.
+- `crates/core/Cargo.toml` pins `cypher-rs-zk = "2.0.3"`.
 - `crates/core/src/cypher/parser.rs` converts the dependency AST into
   littlegraph's AST. The adapter currently handles a restricted query and
   update surface, with explicit errors for unsupported shapes.
@@ -32,6 +32,12 @@ The implementation must record the final Neo4j submodule commit and version in
 the completed plan and in compatibility-test metadata. A version update is a
 submodule pointer change plus a source and fixture audit, not a copy of Neo4j
 code into littlegraph.
+
+The current compatibility records are [the version manifest](../compatibility/cypher25-version-manifest.toml)
+and [the Cypher 25 compatibility matrix](../compatibility/cypher25-compatibility-matrix.md).
+The manifest records the checked-out Neo4j commit and fixture state. The matrix
+classifies each tracked construct by parser, planning, execution, and backend
+status.
 
 The initial source map is `vendors/neo4j/community/cypher/front-end/parser/v25`
 for the Cypher 25 grammar and AST factory,
@@ -125,9 +131,9 @@ semantic layer may be complete before a corresponding embedded backend exists.
    recording the target release. Audit record formats, token behavior,
    procedure signatures, management result columns, and Cypher 25 tests for
    changes that affect littlegraph.
-4. Add a small version manifest for compatibility tests containing the
-   `cypher-rs-zk` version, Neo4j commit, Neo4j distribution version, and fixture
-   generation date.
+4. Keep [the version manifest](../compatibility/cypher25-version-manifest.toml)
+   current with the `cypher-rs-zk` version, Neo4j commit, Neo4j distribution
+   version, and fixture generation state.
 
 ### Version and options model
 
@@ -324,13 +330,16 @@ The repository currently has the following completed checkpoints.
   together.
 - Capability errors for unimplemented Cypher 25 backends are covered by public
   API tests that verify storage state remains unchanged.
-- Node and relationship `INSERT` use the existing create backends, while node
-  and relationship `REPLACE` retain distinct statement variants and report
-  explicit backend capability errors.
-- `COUNT { ... }` remains a parser boundary with no executable subquery
-  expression backend.
-- Its dedicated capability diagnostic is verified through the public API.
+- Node and relationship `INSERT` use the existing create backends. Node and
+  relationship `REPLACE` retain distinct statement variants and currently use
+  the same graph-pattern materialization backend.
+- `COUNT { ... }` executes in row context and is covered by public API tests.
+- `LOAD CSV` supports local files with list rows and header maps.
+- `START` supports node and relationship `ALL` and numeric ID lookups.
+- `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
+  the administration result backend.
 
-The remaining implementation work is concentrated in multi-segment `NEXT`
-execution, conditional branch execution, transaction-subquery scheduling,
-`COUNT { ... }` expression execution, and schema/admin backend dispatch.
+The remaining implementation work is concentrated in advanced conditional
+branch semantics, expression-level transaction disjoint-key extraction,
+replacement-specific storage semantics, quantified path patterns,
+unsupported function/write combinations, and Neo4j conformance coverage.

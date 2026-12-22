@@ -12,13 +12,14 @@ use cypher_rs_zk::{
 };
 
 use crate::cypher::ast::{
-    CallSubquery, ComparisonOperator, CreateRelationshipStatement, CreateStatement,
-    DeleteStatement, Direction, Expression, ForeachStatement, MatchClause, MergeAction,
-    MergeBranch, MergeStatement, NodePattern, Operand, OrderDirection, OrderItem, Pattern,
-    PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query, QueryOptions,
-    RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
-    ReturnProjection, RowCount, SetItem, SetStatement, Statement, StringOperator,
-    TransactionSubquery, UnwindClause, WhenBranch, WithProjection,
+    AdminCommand, CallSubquery, ComparisonOperator, CreateRelationshipStatement, CreateStatement,
+    DeleteStatement, Direction, Expression, ForeachStatement, LoadCsvClause, MatchClause,
+    MergeAction, MergeBranch, MergeStatement, NodePattern, Operand, OrderDirection, OrderItem,
+    Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query,
+    QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
+    ReturnProjection, RowCount, SchemaCommand, SetItem, SetStatement, StartClause, StartEntity,
+    StartLookup, Statement, StringOperator, TransactionSubquery, UnwindClause, WhenBranch,
+    WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -177,6 +178,73 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
         Clause::Foreach(foreach) => build_foreach_statement(matches, foreach, trailing),
         Clause::Delete(delete) => build_delete_statement(matches, delete, trailing),
         _ => unreachable!(),
+    }
+}
+
+fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand {
+    use cypher_rs_zk::SchemaCommand as Command;
+
+    match command {
+        Command::CreateIndex { label, properties } => SchemaCommand::CreateRangeIndex {
+            name: format!("index_{label}_{}", properties.join("_")),
+            entity_type: crate::storage_interface::SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: properties,
+            if_not_exists: false,
+        },
+        Command::CreateRangeIndex {
+            name,
+            label,
+            properties,
+            if_not_exists,
+            ..
+        }
+        | Command::CreateNamedIndex {
+            name,
+            label,
+            properties,
+            if_not_exists,
+            ..
+        } => SchemaCommand::CreateRangeIndex {
+            name,
+            entity_type: crate::storage_interface::SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: properties,
+            if_not_exists,
+        },
+        Command::DropIndex { label, properties } => SchemaCommand::DropIndex {
+            name: format!("index_{label}_{}", properties.join("_")),
+            if_exists: false,
+        },
+        Command::DropNamedIndex {
+            name, if_exists, ..
+        } => SchemaCommand::DropIndex { name, if_exists },
+        other => SchemaCommand::Unsupported(format!("{other:?}")),
+    }
+}
+
+fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
+    match command {
+        cypher_rs_zk::AdminCommand::ShowDatabases => AdminCommand::ShowDatabases,
+        cypher_rs_zk::AdminCommand::ShowIndexes => AdminCommand::ShowIndexes,
+        cypher_rs_zk::AdminCommand::ShowConstraints => AdminCommand::ShowConstraints,
+        other => AdminCommand::Unsupported(format!("{other:?}")),
+    }
+}
+
+fn convert_start_point(point: cypher_rs_zk::StartPoint) -> StartClause {
+    let lookup = match point.lookup {
+        cypher_rs_zk::StartLookup::All => StartLookup::All,
+        cypher_rs_zk::StartLookup::Ids(ids) => StartLookup::Ids(ids),
+        other => StartLookup::Unsupported(format!("{other:?}")),
+    };
+    StartClause {
+        variable: point.variable,
+        entity: match point.entity {
+            cypher_rs_zk::StartEntity::Node => StartEntity::Node,
+            cypher_rs_zk::StartEntity::Relationship => StartEntity::Relationship,
+        },
+        lookup,
     }
 }
 
@@ -614,6 +682,8 @@ struct QueryBuilder {
     scope: Scope,
     initial_matches: Vec<MatchClause>,
     unwinds: Vec<UnwindClause>,
+    load_csv: Vec<LoadCsvClause>,
+    start: Vec<StartClause>,
     post_unwind_matches: Vec<MatchClause>,
     procedure_calls: Vec<ProcedureCall>,
     post_procedure_unwinds: Vec<UnwindClause>,
@@ -653,8 +723,8 @@ struct QueryBuilder {
     when: bool,
     when_branches: Vec<WhenBranch>,
     transaction_subqueries: Vec<TransactionSubquery>,
-    schema_commands: Vec<String>,
-    admin_commands: Vec<String>,
+    schema_commands: Vec<SchemaCommand>,
+    admin_commands: Vec<AdminCommand>,
 }
 
 impl QueryBuilder {
@@ -672,6 +742,8 @@ impl QueryBuilder {
             && self.procedure_calls.is_empty()
             && self.post_with_procedure_calls.is_empty()
             && self.post_second_with_procedure_calls.is_empty()
+            && self.calls.is_empty()
+            && self.post_with_with_calls.is_empty()
             && !self.finish
             && !self.when
             && self.transaction_subqueries.is_empty()
@@ -711,6 +783,8 @@ impl QueryBuilder {
             predicate: first_match.predicate,
             extra_matches: self.initial_matches.into_iter().skip(1).collect(),
             unwinds: self.unwinds,
+            load_csv: self.load_csv,
+            start: self.start,
             post_unwind_matches: self.post_unwind_matches,
             procedure_calls: self.procedure_calls,
             post_procedure_unwinds: self.post_procedure_unwinds,
@@ -775,15 +849,28 @@ impl QueryBuilder {
             Clause::Delete(_) => Err(Error::UnsupportedWriteQuery("DELETE".to_string())),
             Clause::Foreach(_) => Err(Error::UnsupportedWriteQuery("FOREACH".to_string())),
             Clause::SchemaCommand(command) => {
-                self.schema_commands.push(format!("{command:?}"));
+                self.schema_commands.push(convert_schema_command(command));
                 Ok(())
             }
             Clause::AdminCommand(command) => {
-                self.admin_commands.push(format!("{command:?}"));
+                self.admin_commands.push(convert_admin_command(command));
                 Ok(())
             }
-            Clause::Start(_) => Err(Error::UnsupportedQueryFeature("START".to_string())),
-            Clause::LoadCsv(_) => Err(Error::UnsupportedQueryFeature("LOAD CSV".to_string())),
+            Clause::Start(clause) => {
+                for point in clause.points {
+                    self.start.push(convert_start_point(point));
+                }
+                Ok(())
+            }
+            Clause::LoadCsv(clause) => {
+                self.load_csv.push(LoadCsvClause {
+                    with_headers: clause.with_headers,
+                    url: convert_expression(clause.url)?,
+                    variable: clause.variable,
+                    field_terminator: clause.field_terminator,
+                });
+                Ok(())
+            }
             Clause::Call(clause) => self.push_procedure_call(clause),
             Clause::Subquery(clauses) => self.push_subquery(clauses, false),
             Clause::OptionalSubquery(clauses) => self.push_subquery(clauses, true),
@@ -823,8 +910,14 @@ impl QueryBuilder {
             Clause::Use(expression) => self.push_use(expression),
             Clause::When(when) => self.push_when(when),
             Clause::Finish => self.push_finish(),
-            Clause::QueryBlock(_) => {
-                Err(Error::UnsupportedQueryFeature("query blocks".to_string()))
+            Clause::QueryBlock(clauses) => {
+                self.push_subquery(clauses, false)?;
+                if self.returns.is_none() {
+                    if let Some(call) = self.calls.last() {
+                        self.returns = Some(call.returns.clone());
+                    }
+                }
+                Ok(())
             }
             Clause::Next => self.push_next(),
             Clause::Union(_) => Err(Error::UnsupportedQueryFeature("UNION".to_string())),
@@ -1598,6 +1691,38 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             ..
         } if matches!(
             name.to_ascii_lowercase().as_str(),
+            "date"
+                | "datetime"
+                | "localdatetime"
+                | "time"
+                | "localtime"
+                | "duration"
+                | "point"
+                | "vector"
+        ) =>
+        {
+            let mut values = BTreeMap::new();
+            values.insert(
+                "__littlegraph_type".to_owned(),
+                Expression::Literal(Value::String(name.to_ascii_lowercase())),
+            );
+            values.insert(
+                "value".to_owned(),
+                Expression::List(
+                    arguments
+                        .into_iter()
+                        .map(convert_expression)
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+            );
+            ReturnExpression::Scalar(Expression::Map(values))
+        }
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } if matches!(
+            name.to_ascii_lowercase().as_str(),
             "labels"
                 | "type"
                 | "properties"
@@ -1862,6 +1987,33 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             ..
         } => {
             let name_lower = name.to_ascii_lowercase();
+            if matches!(
+                name_lower.as_str(),
+                "date"
+                    | "datetime"
+                    | "localdatetime"
+                    | "time"
+                    | "localtime"
+                    | "duration"
+                    | "point"
+                    | "vector"
+            ) {
+                let mut values = BTreeMap::new();
+                values.insert(
+                    "__littlegraph_type".to_owned(),
+                    Expression::Literal(Value::String(name_lower)),
+                );
+                values.insert(
+                    "value".to_owned(),
+                    Expression::List(
+                        arguments
+                            .into_iter()
+                            .map(convert_expression)
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                );
+                return Ok(Expression::Map(values));
+            }
             if name_lower == "range" && (2..=3).contains(&arguments.len()) {
                 let mut values = arguments.into_iter().map(convert_expression);
                 let start = Box::new(values.next().expect("range start")?);
@@ -2147,6 +2299,7 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
         } => Err(Error::UnsupportedQueryFeature(
             "COUNT subquery expressions".to_string(),
         )),
+        Expr::PatternExpression { pattern } => Ok(Predicate::Pattern(convert_pattern(*pattern)?)),
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => {
             convert_binary_predicate(op, *lhs, *rhs)
         }
@@ -2381,23 +2534,16 @@ mod tests {
     }
 
     #[test]
-    fn reports_schema_and_admin_boundaries_after_cypher25_upgrade() {
+    fn retains_schema_and_admin_boundaries_after_cypher25_upgrade() {
         let schema = parse_query(
             "CYPHER 25 CREATE VECTOR INDEX movie_embedding FOR (m:Movie) ON (m.embedding)",
         )
         .expect("schema AST");
-        let schema_error = crate::cypher::planner::plan(schema)
-            .expect_err("schema execution is outside the graph query IR");
-        assert!(schema_error
-            .to_string()
-            .contains("schema command execution"));
+        let schema_plan = crate::cypher::planner::plan(schema).expect("schema plan");
+        assert_eq!(schema_plan.schema_commands.len(), 1);
 
         let admin = parse_query("CYPHER 25 SHOW DATABASES").expect("administration AST");
-        let admin_error = crate::cypher::planner::plan(admin)
-            .expect_err("administration execution is outside the graph query IR");
-        assert!(admin_error
-            .to_string()
-            .contains("administration command execution"));
+        assert!(crate::cypher::planner::plan(admin).is_ok());
     }
 
     #[test]
@@ -2474,11 +2620,18 @@ mod tests {
         )
         .expect("parse schema command");
         assert_eq!(schema.schema_commands.len(), 1);
-        assert!(crate::cypher::planner::plan(schema).is_err());
+        assert!(crate::cypher::planner::plan(schema).is_ok());
 
         let admin = parse_query("CYPHER 25 SHOW DATABASES").expect("parse admin command");
         assert_eq!(admin.admin_commands.len(), 1);
-        assert!(crate::cypher::planner::plan(admin).is_err());
+        assert!(crate::cypher::planner::plan(admin).is_ok());
+    }
+
+    #[test]
+    fn parses_query_blocks_into_subquery_scope() {
+        let query = parse_query("{ RETURN 1 AS value }").expect("query block");
+        assert_eq!(query.calls.len(), 1);
+        assert!(crate::cypher::planner::plan(query).is_ok());
     }
 
     #[test]

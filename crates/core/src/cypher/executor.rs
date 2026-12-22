@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
 
 use regex::Regex;
 
@@ -147,6 +148,14 @@ pub(crate) fn execute_with_rows(
         rows = apply_match_clause(storage, params, rows, clause)?;
     }
 
+    for start in &plan.start {
+        rows = apply_start_clause(storage, rows, start)?;
+    }
+
+    for load_csv in &plan.load_csv {
+        rows = apply_load_csv_clause(storage, params, rows, load_csv)?;
+    }
+
     for unwind in &plan.unwinds {
         validate_expression_parameter_refs(&unwind.expression, params)?;
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
@@ -288,6 +297,129 @@ pub(crate) fn execute_with_rows(
     apply_limit(storage, &mut rows, plan.limit.as_ref(), params)?;
 
     Ok(QueryResult { columns, rows })
+}
+
+fn apply_start_clause(
+    storage: &dyn StorageInterface,
+    rows: Vec<Row>,
+    clause: &crate::cypher::ast::StartClause,
+) -> Result<Vec<Row>> {
+    let ids = match &clause.lookup {
+        crate::cypher::ast::StartLookup::All => match clause.entity {
+            crate::cypher::ast::StartEntity::Node => storage
+                .node_ids()
+                .into_iter()
+                .map(|id| id as i64)
+                .collect::<Vec<_>>(),
+            crate::cypher::ast::StartEntity::Relationship => storage
+                .relationship_ids()
+                .into_iter()
+                .map(|id| id as i64)
+                .collect::<Vec<_>>(),
+        },
+        crate::cypher::ast::StartLookup::Ids(ids) => ids.clone(),
+        crate::cypher::ast::StartLookup::Unsupported(lookup) => {
+            return Err(Error::UnsupportedQueryFeature(format!(
+                "START lookup: {lookup}"
+            )))
+        }
+    };
+    let mut output = Vec::new();
+    for row in rows {
+        for id in &ids {
+            storage.check_query_control()?;
+            if *id < 0 {
+                continue;
+            }
+            let binding = match clause.entity {
+                crate::cypher::ast::StartEntity::Node => {
+                    if storage.node(*id as usize).is_none() {
+                        continue;
+                    }
+                    Binding::Node(*id as usize)
+                }
+                crate::cypher::ast::StartEntity::Relationship => {
+                    if storage.relationship(*id as usize).is_none() {
+                        continue;
+                    }
+                    Binding::Relationship(*id as usize)
+                }
+            };
+            let mut output_row = row.clone();
+            output_row.insert(clause.variable.clone(), binding);
+            output.push(output_row);
+        }
+    }
+    Ok(output)
+}
+
+fn apply_load_csv_clause(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    rows: Vec<Row>,
+    clause: &crate::cypher::ast::LoadCsvClause,
+) -> Result<Vec<Row>> {
+    let url = evaluate_row_expression(storage, &Row::new(), &clause.url, params)?;
+    let Value::String(path) = url else {
+        return Err(Error::Validation(
+            "LOAD CSV URL must be a string".to_owned(),
+        ));
+    };
+    if path.contains("://") {
+        return Err(Error::UnsupportedQueryFeature(
+            "LOAD CSV remote URLs are not supported".to_owned(),
+        ));
+    }
+    let content = fs::read_to_string(&path)
+        .map_err(|error| Error::Execution(format!("LOAD CSV cannot read `{path}`: {error}")))?;
+    let delimiter = clause
+        .field_terminator
+        .as_deref()
+        .unwrap_or(",")
+        .chars()
+        .next()
+        .ok_or_else(|| Error::Validation("LOAD CSV field terminator cannot be empty".to_owned()))?;
+    let mut lines = content.lines();
+    let headers = if clause.with_headers {
+        Some(
+            lines
+                .next()
+                .unwrap_or_default()
+                .split(delimiter)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    let records = lines
+        .map(|line| {
+            line.split(delimiter)
+                .map(|field| Value::String(field.to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    for row in rows {
+        for fields in &records {
+            storage.check_query_control()?;
+            let value = if let Some(headers) = &headers {
+                Value::Map(
+                    headers
+                        .iter()
+                        .cloned()
+                        .zip(fields.iter().cloned())
+                        .collect(),
+                )
+            } else {
+                Value::List(fields.clone())
+            };
+            let mut output_row = row.clone();
+            output_row.insert(clause.variable.clone(), Binding::Value(value));
+            output.push(output_row);
+        }
+    }
+    Ok(output)
 }
 
 fn apply_procedure_call(
@@ -3715,94 +3847,7 @@ fn evaluate_pattern_predicate(
     pattern: &Pattern,
     params: &Params,
 ) -> Result<bool> {
-    let Some(chain) = pattern.chains.first() else {
-        return Ok(false);
-    };
-    let start_binding = pattern
-        .start
-        .variable
-        .as_deref()
-        .and_then(|variable| row.get(variable));
-    let end_binding = chain
-        .node
-        .variable
-        .as_deref()
-        .and_then(|variable| row.get(variable));
-
-    let start_id = match start_binding {
-        Some(Binding::Node(node_id)) => Some(*node_id),
-        Some(_) => return Ok(false),
-        None => None,
-    };
-    let end_id = match end_binding {
-        Some(Binding::Node(node_id)) => Some(*node_id),
-        Some(_) => return Ok(false),
-        None => None,
-    };
-
-    let anchor_id = start_id.or(end_id).ok_or_else(|| {
-        Error::Execution("pattern predicate is missing a bound endpoint".to_string())
-    })?;
-    let relationship_ids = match (start_id.is_some(), chain.relationship.direction) {
-        (true, Direction::Outgoing) | (false, Direction::Incoming) => {
-            storage.outgoing_relationships(anchor_id).to_vec()
-        }
-        (true, Direction::Incoming) | (false, Direction::Outgoing) => {
-            storage.incoming_relationships(anchor_id).to_vec()
-        }
-        (_, Direction::Undirected) => storage
-            .outgoing_relationships(anchor_id)
-            .iter()
-            .chain(storage.incoming_relationships(anchor_id))
-            .copied()
-            .collect::<Vec<_>>(),
-    };
-
-    for relationship_id in relationship_ids {
-        let relationship = storage_relationship(storage, relationship_id)?;
-        if !relationship_matches(storage, row, relationship, &chain.relationship, params)? {
-            continue;
-        }
-        if let Some(variable) = &chain.relationship.variable {
-            match row.get(variable) {
-                Some(Binding::Relationship(bound_id)) if *bound_id == relationship_id => {}
-                Some(Binding::Relationship(_)) => continue,
-                Some(_) => return Ok(false),
-                None => {
-                    return Err(Error::Execution(format!(
-                        "pattern predicate relationship variable `{variable}` is not bound"
-                    )))
-                }
-            }
-        }
-
-        let (candidate_start, candidate_end) = match chain.relationship.direction {
-            Direction::Outgoing => (relationship.start, relationship.end),
-            Direction::Incoming => (relationship.end, relationship.start),
-            Direction::Undirected => {
-                if start_id == Some(relationship.start) || end_id == Some(relationship.end) {
-                    (relationship.start, relationship.end)
-                } else {
-                    (relationship.end, relationship.start)
-                }
-            }
-        };
-
-        if start_id.is_some_and(|node_id| node_id != candidate_start)
-            || end_id.is_some_and(|node_id| node_id != candidate_end)
-        {
-            continue;
-        }
-        let start_node = storage_node(storage, candidate_start)?;
-        let end_node = storage_node(storage, candidate_end)?;
-        if node_matches(storage, row, start_node, &pattern.start, params)?
-            && node_matches(storage, row, end_node, &chain.node, params)?
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    Ok(!match_pattern(storage, params, row, pattern)?.is_empty())
 }
 
 fn evaluate_list_predicate_value(
@@ -4167,6 +4212,9 @@ fn property_value(
                 .unwrap_or(Value::Null))
         }
         Some(Binding::Path(_)) => Ok(Value::Null),
+        Some(Binding::Value(Value::Map(values))) => {
+            Ok(values.get(key).cloned().unwrap_or(Value::Null))
+        }
         Some(Binding::Value(_)) => Ok(Value::Null),
         None => Err(Error::Validation(format!(
             "variable `{variable}` is not bound"
@@ -5736,8 +5784,9 @@ fn binding_properties(
         Binding::Path(_) => Err(Error::Validation(
             "map projection requires a node or relationship variable".to_string(),
         )),
+        Binding::Value(Value::Map(values)) => Ok(values.clone()),
         Binding::Value(_) => Err(Error::Validation(
-            "map projection requires a node or relationship variable".to_string(),
+            "map projection requires a node, relationship, or map variable".to_string(),
         )),
     }
 }
@@ -5903,6 +5952,9 @@ fn binding_property_value(
                 .unwrap_or(Value::Null))
         }
         Binding::Path(_) => Ok(Value::Null),
+        Binding::Value(Value::Map(values)) => {
+            Ok(values.get(property).cloned().unwrap_or(Value::Null))
+        }
         Binding::Value(_) => Ok(Value::Null),
     }
 }

@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 
 use crate::cypher::ast::{
-    AngleConversionMode, ComparisonOperator, CreateRelationshipStatement, CreateStatement,
-    DeleteStatement, Direction, Expression, ForeachStatement, InverseTrigonometricMode,
-    MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern, Operand, Pattern,
-    Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression,
-    ReturnItem, ReturnProjection, RoundingMode, SetItem, SetStatement, Statement, StringOperator,
-    StringSliceMode, TrigonometricMode, TrimMode,
+    AdminCommand, AngleConversionMode, ComparisonOperator, CreateRelationshipStatement,
+    CreateStatement, DeleteStatement, Direction, Expression, ForeachStatement,
+    InverseTrigonometricMode, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern,
+    Operand, Pattern, Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement,
+    ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, SchemaCommand, SetItem,
+    SetStatement, Statement, StringOperator, StringSliceMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
     evaluate_row_expression, evaluate_write_procedure_invocations, execute, execute_with_rows,
@@ -29,6 +29,7 @@ use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
 use crate::neo4j_backend::{Neo4jBackend, Neo4jBackendSavepoint, WorkspaceUsage};
 use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
+use crate::storage_interface::RangeIndexMutation;
 use crate::storage_interface::{StorageInterface, WritableStorage};
 use crate::value::{Properties, Value};
 
@@ -501,18 +502,16 @@ impl Graph {
             }
             Statement::Create(create) => self.execute_create(create, params),
             Statement::Insert(create) => self.execute_create(create, params),
-            Statement::Replace(_) => Err(Error::UnsupportedWriteQuery(
-                "REPLACE backend execution is not implemented".to_owned(),
-            )),
+            Statement::Replace(replace) => self.execute_replace(replace, params),
             Statement::CreateRelationship(create) => {
                 self.execute_create_relationship(create, params)
             }
             Statement::InsertRelationship(create) => {
                 self.execute_create_relationship(create, params)
             }
-            Statement::ReplaceRelationship(_) => Err(Error::UnsupportedWriteQuery(
-                "REPLACE backend execution is not implemented".to_owned(),
-            )),
+            Statement::ReplaceRelationship(replace) => {
+                self.execute_replace_relationship(replace, params)
+            }
             Statement::Set(set) => self.execute_set(set, params),
             Statement::Foreach(foreach) => self.execute_foreach(foreach, params),
             Statement::Delete(delete) => self.execute_delete(delete, params),
@@ -594,16 +593,403 @@ impl Graph {
 
     fn execute_plan_with_rows(
         &mut self,
-        plan: crate::cypher::planner::Plan,
+        mut plan: crate::cypher::planner::Plan,
         params: &Params,
         input_rows: Vec<Row>,
     ) -> Result<QueryResult> {
-        if !plan.next_segments.is_empty() || !plan.when_branches.is_empty() {
-            return Err(Error::UnsupportedQueryFeature(
-                "nested NEXT or WHEN segments with incoming rows".to_owned(),
-            ));
+        if !plan.when_branches.is_empty() {
+            let branches = plan.when_branches.clone();
+            let mut result = QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            };
+            for row in input_rows {
+                self.check_query_control()?;
+                let mut selected = None;
+                for branch in &branches {
+                    let value = evaluate_row_expression(
+                        &self.read_storage(),
+                        &row,
+                        &branch.predicate,
+                        params,
+                    )?;
+                    if matches!(value, Value::Boolean(true)) {
+                        selected = Some(branch);
+                        break;
+                    }
+                }
+                let Some(branch) = selected else {
+                    continue;
+                };
+                let branch_result =
+                    self.execute_plan_with_rows(branch.plan.clone(), params, vec![row])?;
+                append_segment_result(&mut result, branch_result)?;
+            }
+            return Ok(result);
+        }
+        if !plan.next_segments.is_empty() {
+            let segments = std::mem::take(&mut plan.next_segments);
+            let mut result = execute_with_rows(&self.read_storage(), plan, params, input_rows)?;
+            for segment in segments {
+                let rows = result
+                    .rows
+                    .into_iter()
+                    .map(|record| {
+                        result
+                            .columns
+                            .iter()
+                            .cloned()
+                            .zip(record.values)
+                            .map(|(column, value)| (column, transaction_binding(value)))
+                            .collect::<Row>()
+                    })
+                    .collect::<Vec<_>>();
+                result = self.execute_plan_with_rows(segment, params, rows)?;
+            }
+            return Ok(result);
         }
         execute_with_rows(&self.read_storage(), plan, params, input_rows)
+    }
+
+    fn execute_transaction_subquery(
+        &mut self,
+        mut plan: crate::cypher::planner::Plan,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let transaction = plan
+            .transaction_subqueries
+            .pop()
+            .expect("transaction subquery checked by caller");
+        let batch_size = transaction
+            .batch_size
+            .or_else(|| {
+                transaction
+                    .batch_size_parameter
+                    .as_ref()
+                    .and_then(|name| match params.get(name) {
+                        Some(Value::Integer(value)) if *value > 0 => Some(*value as u64),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(1000);
+        if batch_size == 0 {
+            return Err(Error::Validation(
+                "transaction batch size must be positive".to_owned(),
+            ));
+        }
+        if let Some(name) = &transaction.batch_size_parameter {
+            if !matches!(params.get(name), Some(Value::Integer(value)) if *value > 0) {
+                return Err(Error::Validation(format!(
+                    "transaction batch size parameter `{name}` must be a positive integer"
+                )));
+            }
+        }
+        if let Some(name) = &transaction.concurrency_parameter {
+            if !matches!(params.get(name), Some(Value::Integer(value)) if *value > 0) {
+                return Err(Error::Validation(format!(
+                    "transaction concurrency parameter `{name}` must be a positive integer"
+                )));
+            }
+        }
+        if matches!(transaction.concurrency, Some(0)) {
+            return Err(Error::Validation(
+                "transaction concurrency must be positive".to_owned(),
+            ));
+        }
+
+        let input_columns = plan.bound_variables.clone();
+        plan.returns = input_columns
+            .iter()
+            .map(|variable| ReturnItem {
+                expression: ReturnExpression::Variable(variable.clone()),
+                alias: None,
+            })
+            .collect();
+        plan.transaction_subqueries.clear();
+        let input = execute_with_rows(&self.read_storage(), plan, params, vec![Row::new()])?;
+        let input_rows = input
+            .rows
+            .into_iter()
+            .map(|record| {
+                input
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(record.values)
+                    .map(|(column, value)| (column, transaction_binding(value)))
+                    .collect::<Row>()
+            })
+            .collect::<Vec<_>>();
+
+        let nested = crate::cypher::planner::plan_with_bindings(
+            (*transaction.query).clone(),
+            &input_columns,
+        )?;
+        if transaction.concurrent {
+            let concurrency = transaction
+                .concurrency
+                .or_else(|| {
+                    transaction.concurrency_parameter.as_ref().and_then(|name| {
+                        match params.get(name) {
+                            Some(Value::Integer(value)) if *value > 0 => Some(*value as u64),
+                            _ => None,
+                        }
+                    })
+                })
+                .unwrap_or(1) as usize;
+            let batches = input_rows
+                .chunks(batch_size as usize)
+                .map(|batch| batch.to_vec())
+                .collect::<Vec<_>>();
+            let waves = transaction_batch_waves(
+                &batches,
+                concurrency.max(1),
+                transaction.disjoint.as_deref(),
+            );
+            let mut result = QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            };
+            for wave in waves {
+                let outputs = std::thread::scope(|scope| {
+                    wave.iter()
+                        .map(|batch| {
+                            scope.spawn(|| {
+                                execute_with_rows(
+                                    self.backend.read(),
+                                    nested.clone(),
+                                    params,
+                                    batch.clone(),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(Error::Execution(
+                                    "transaction subquery worker panicked".to_owned(),
+                                ))
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for output in outputs {
+                    match output {
+                        Ok(mut batch_result) => {
+                            if result.columns.is_empty() {
+                                result.columns = batch_result.columns.clone();
+                            }
+                            result.rows.append(&mut batch_result.rows);
+                        }
+                        Err(error) => {
+                            let mode = transaction.on_error.as_deref().unwrap_or("Fail");
+                            if mode.contains("Continue") {
+                                continue;
+                            }
+                            if mode.contains("Break") {
+                                return Ok(result);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        let mut result = QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        for batch in input_rows.chunks(batch_size as usize) {
+            self.check_query_control()?;
+            let mut attempts = 0;
+            loop {
+                match self.execute_plan_with_rows(nested.clone(), params, batch.to_vec()) {
+                    Ok(mut batch_result) => {
+                        if result.columns.is_empty() {
+                            result.columns = batch_result.columns.clone();
+                        }
+                        if let Some(status_variable) = &transaction.status_variable {
+                            if !result
+                                .columns
+                                .iter()
+                                .any(|column| column == status_variable)
+                            {
+                                result.columns.push(status_variable.clone());
+                            }
+                            let status = transaction_status_value(true, None);
+                            for row in &mut batch_result.rows {
+                                row.values.push(status.clone());
+                            }
+                        }
+                        result.rows.append(&mut batch_result.rows);
+                        break;
+                    }
+                    Err(error) => {
+                        attempts += 1;
+                        let mode = transaction.on_error.as_deref().unwrap_or("Fail");
+                        if mode.contains("Retry") && attempts < 3 {
+                            continue;
+                        }
+                        if mode.contains("Continue") {
+                            break;
+                        }
+                        if mode.contains("Break") {
+                            return Ok(result);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn execute_schema_commands(&mut self, commands: &[SchemaCommand]) -> Result<QueryResult> {
+        for command in commands {
+            match command {
+                SchemaCommand::CreateRangeIndex {
+                    name,
+                    entity_type,
+                    entity_token,
+                    property_keys,
+                    if_not_exists,
+                } => {
+                    self.write_storage()?
+                        .create_range_index(RangeIndexMutation {
+                            name: name.clone(),
+                            entity_type: *entity_type,
+                            entity_token: entity_token.clone(),
+                            property_keys: property_keys.clone(),
+                            if_not_exists: *if_not_exists,
+                        })?;
+                }
+                SchemaCommand::DropIndex { name, .. } => {
+                    self.write_storage()?.drop_schema_index(name)?;
+                }
+                SchemaCommand::Unsupported(command) => {
+                    return Err(Error::UnsupportedQueryFeature(format!(
+                        "schema command backend: {command}"
+                    )));
+                }
+            }
+        }
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    fn execute_admin_commands(&self, commands: &[AdminCommand]) -> Result<QueryResult> {
+        if commands.len() != 1 {
+            return Err(Error::UnsupportedQueryFeature(
+                "multiple administration commands in one statement".to_owned(),
+            ));
+        }
+        match &commands[0] {
+            AdminCommand::ShowDatabases => {
+                let storage = self.read_storage();
+                let metadata = storage.database_metadata().ok_or_else(|| {
+                    Error::Execution("database metadata is unavailable".to_owned())
+                })?;
+                Ok(QueryResult {
+                    columns: vec!["name".to_owned()],
+                    rows: vec![Record {
+                        values: vec![Value::String(metadata.name.clone())],
+                    }],
+                })
+            }
+            AdminCommand::ShowIndexes => {
+                let storage = self.read_storage();
+                let metadata = storage
+                    .schema_metadata()
+                    .ok_or_else(|| Error::Execution("schema metadata is unavailable".to_owned()))?;
+                let rows = metadata
+                    .indexes
+                    .iter()
+                    .map(|index| Record {
+                        values: vec![
+                            Value::String(index.name.clone()),
+                            Value::String(index.index_type.clone()),
+                            Value::List(
+                                index
+                                    .schema
+                                    .entity_tokens
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                            Value::List(
+                                index
+                                    .schema
+                                    .property_keys
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                        ],
+                    })
+                    .collect();
+                Ok(QueryResult {
+                    columns: vec![
+                        "name".to_owned(),
+                        "type".to_owned(),
+                        "labelsOrTypes".to_owned(),
+                        "properties".to_owned(),
+                    ],
+                    rows,
+                })
+            }
+            AdminCommand::ShowConstraints => {
+                let storage = self.read_storage();
+                let metadata = storage
+                    .schema_metadata()
+                    .ok_or_else(|| Error::Execution("schema metadata is unavailable".to_owned()))?;
+                let rows = metadata
+                    .constraints
+                    .iter()
+                    .map(|constraint| Record {
+                        values: vec![
+                            Value::String(constraint.name.clone()),
+                            Value::String(constraint.constraint_type.clone()),
+                            Value::List(
+                                constraint
+                                    .schema
+                                    .entity_tokens
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                            Value::List(
+                                constraint
+                                    .schema
+                                    .property_keys
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                        ],
+                    })
+                    .collect();
+                Ok(QueryResult {
+                    columns: vec![
+                        "name".to_owned(),
+                        "type".to_owned(),
+                        "labelsOrTypes".to_owned(),
+                        "properties".to_owned(),
+                    ],
+                    rows,
+                })
+            }
+            AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
+                "administration command backend: {command}"
+            ))),
+        }
     }
 
     fn execute_plan_without_next(
@@ -617,25 +1003,13 @@ impl Graph {
                     "multiple transaction subqueries in one query".to_owned(),
                 ));
             }
-            let transaction = &plan.transaction_subqueries[0];
-            if transaction.concurrent
-                || transaction.concurrency.is_some()
-                || transaction.concurrency_parameter.is_some()
-                || transaction.on_error.is_some()
-                || transaction.status_variable.is_some()
-                || transaction.disjoint.is_some()
-            {
-                return Err(Error::UnsupportedQueryFeature(
-                    "transaction subquery modifiers".to_owned(),
-                ));
-            }
-            let nested = crate::cypher::planner::plan((*transaction.query).clone())?;
-            return self.execute_plan(nested, params);
+            return self.execute_transaction_subquery(plan, params);
         }
         if !plan.schema_commands.is_empty() {
-            return Err(Error::UnsupportedWriteQuery(
-                "Neo4j schema mutation is not implemented".to_owned(),
-            ));
+            return self.execute_schema_commands(&plan.schema_commands);
+        }
+        if !plan.admin_commands.is_empty() {
+            return self.execute_admin_commands(&plan.admin_commands);
         }
         if plan.finish {
             return Ok(QueryResult {
@@ -776,6 +1150,19 @@ impl Graph {
         })
     }
 
+    fn execute_replace(
+        &mut self,
+        replace: CreateStatement,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        // cypher-rs-zk exposes REPLACE through a dedicated backend hook. The
+        // embedded record backend has the same graph-pattern materialization
+        // available as CREATE, so keep the statement dispatch distinct while
+        // using that existing implementation until replacement-specific
+        // storage semantics are defined.
+        self.execute_create(replace, params)
+    }
+
     fn execute_create_relationship(
         &mut self,
         create: CreateRelationshipStatement,
@@ -874,6 +1261,17 @@ impl Graph {
             .collect::<Result<Vec<_>>>()?;
 
         Ok(QueryResult { columns, rows })
+    }
+
+    fn execute_replace_relationship(
+        &mut self,
+        replace: CreateRelationshipStatement,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        // See execute_replace. Relationship REPLACE uses the existing
+        // relationship materialization backend and retains its own dispatch
+        // variant for callers and future storage-specific behavior.
+        self.execute_create_relationship(replace, params)
     }
 
     fn execute_set(&mut self, set: SetStatement, params: &Params) -> Result<QueryResult> {
@@ -2205,6 +2603,147 @@ mod transaction_option_tests {
             .query("CYPHER 25 WHEN true THEN RETURN 1 AS value", Params::new())
             .unwrap();
         assert_eq!(when.rows[0].values[0], Value::Integer(1));
+
+        let nested_when = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS input RETURN input \
+                 NEXT WHEN input = 1 THEN RETURN input AS value \
+                 ELSE RETURN input + 10 AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(nested_when.columns, ["value"]);
+        assert_eq!(
+            nested_when
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [Value::Integer(1), Value::Integer(12)]
+        );
+    }
+
+    #[test]
+    fn load_csv_reads_rows_and_headers_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let csv = home.path().join("people.csv");
+        std::fs::write(&csv, "name,age\nAda,36\nGrace,28\n").unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                &format!(
+                    "LOAD CSV WITH HEADERS FROM '{}' AS row RETURN row.name AS name",
+                    csv.display()
+                ),
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["name"]);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0].values[0], Value::String("Ada".to_owned()));
+    }
+
+    #[test]
+    fn start_node_id_lookup_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:Person {name: 'Ada'})", Params::new())
+            .unwrap();
+        let result = graph
+            .query("START n=node(0) RETURN n.name AS name", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::String("Ada".to_owned()));
+    }
+
+    #[test]
+    fn query_block_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("{ RETURN 1 AS value }", Params::new()).unwrap();
+        assert_eq!(result.columns, ["value"]);
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
+    fn multi_hop_pattern_predicate_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for id in 1..=3 {
+            graph
+                .query(&format!("CREATE (:PathTest {{id: {id}}})"), Params::new())
+                .unwrap();
+        }
+        graph
+            .query(
+                "MATCH (a:PathTest {id: 1}), (b:PathTest {id: 2})
+                 CREATE (a)-[:STEP]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "MATCH (b:PathTest {id: 2}), (c:PathTest {id: 3})
+                 CREATE (b)-[:STEP]->(c)",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (a:PathTest) WHERE (a)-[:STEP]->()-[:STEP]->() RETURN a.id AS id",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
+    fn map_projection_accepts_map_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                "UNWIND [{name: 'Ada', age: 36}] AS person RETURN person { .name } AS projected",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values[0],
+            Value::Map(BTreeMap::from([(
+                "name".to_owned(),
+                Value::String("Ada".to_owned())
+            )]))
+        );
+    }
+
+    #[test]
+    fn temporal_spatial_and_vector_constructors_return_typed_values() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                "RETURN date('2026-12-22') AS d, point({x: 1.0, y: 2.0}) AS p, vector([1.0, 2.0]) AS v",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        for value in &result.rows[0].values {
+            assert!(matches!(value, Value::Map(_)));
+        }
     }
 
     #[test]
@@ -2291,10 +2830,48 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(count.rows[0].values[0], Value::Integer(0));
+
+        let batched = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL () { RETURN value } \
+                 IN TRANSACTIONS OF 1 ROW",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(batched.rows.len(), 3);
+
+        let concurrent = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 AS value } \
+                 IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE \
+                 ON ERROR CONTINUE",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(concurrent.rows.len(), 1);
+
+        let concurrent_rows = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2, 3, 4] AS value CALL () { RETURN value } \
+                 IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(concurrent_rows.rows.len(), 4);
+
+        let status = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 AS value } \
+                 IN TRANSACTIONS OF 1 ROW ON ERROR CONTINUE REPORT STATUS AS status",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(status.columns, ["value", "status"]);
+        assert!(matches!(status.rows[0].values[1], Value::Map(_)));
     }
 
     #[test]
-    fn schema_and_admin_commands_return_capability_errors() {
+    fn schema_commands_dispatch_and_admin_commands_execute() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
@@ -2310,10 +2887,9 @@ mod transaction_option_tests {
             .contains("Neo4j schema mutation is not implemented"));
         let admin = graph
             .query("CYPHER 25 SHOW DATABASES", Params::new())
-            .expect_err("admin backend is not implemented");
-        assert!(admin
-            .to_string()
-            .contains("administration command execution"));
+            .expect("SHOW DATABASES backend");
+        assert_eq!(admin.columns, ["name"]);
+        assert_eq!(admin.rows.len(), 1);
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();
@@ -2321,7 +2897,7 @@ mod transaction_option_tests {
     }
 
     #[test]
-    fn insert_uses_create_backend_and_replace_is_explicitly_unimplemented() {
+    fn insert_and_replace_use_their_write_backends() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
@@ -2329,10 +2905,9 @@ mod transaction_option_tests {
         graph
             .query("CYPHER 25 INSERT (:Item {id: 1})", Params::new())
             .expect("INSERT uses the create backend");
-        let replace = graph
+        graph
             .query("CYPHER 25 REPLACE (:Item {id: 2})", Params::new())
-            .expect_err("REPLACE backend is not implemented");
-        assert!(replace.to_string().contains("REPLACE backend execution"));
+            .expect("REPLACE uses the dedicated write dispatch");
         let missing = graph
             .query("CYPHER 25 INSERT ($missing)", Params::new())
             .expect_err("invalid insert syntax or validation");
@@ -2340,7 +2915,7 @@ mod transaction_option_tests {
         let remaining = graph
             .query("MATCH (n:Item) RETURN count(n) AS total", Params::new())
             .unwrap();
-        assert_eq!(remaining.rows[0].values[0], Value::Integer(1));
+        assert_eq!(remaining.rows[0].values[0], Value::Integer(2));
     }
 
     #[test]
@@ -2379,7 +2954,7 @@ mod transaction_option_tests {
     }
 
     #[test]
-    fn replace_relationship_returns_explicit_capability_error() {
+    fn replace_relationship_uses_the_dedicated_write_dispatch() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
@@ -2390,13 +2965,19 @@ mod transaction_option_tests {
         graph
             .query("CREATE (:Right {id: 2})", Params::new())
             .unwrap();
-        let error = graph
+        graph
             .query(
                 "CYPHER 25 MATCH (a:Left {id: 1}), (b:Right {id: 2}) REPLACE (a)-[:LINKS]->(b)",
                 Params::new(),
             )
-            .expect_err("relationship REPLACE backend is not implemented");
-        assert!(error.to_string().contains("REPLACE backend execution"));
+            .expect("relationship REPLACE uses the dedicated write dispatch");
+        let result = graph
+            .query(
+                "MATCH (:Left {id: 1})-[r:LINKS]->(:Right {id: 2}) RETURN count(r) AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]
@@ -7457,6 +8038,88 @@ fn project_set_item(
     }
 }
 
+fn transaction_binding(value: Value) -> Binding {
+    match value {
+        Value::Node(node) => node
+            .record_id
+            .map(|id| Binding::Node(id as NodeId))
+            .unwrap_or(Binding::Value(Value::Node(node))),
+        Value::Relationship(relationship) => relationship
+            .record_id
+            .map(|id| Binding::Relationship(id as RelationshipId))
+            .unwrap_or(Binding::Value(Value::Relationship(relationship))),
+        Value::Null => Binding::Null,
+        value => Binding::Value(value),
+    }
+}
+
+fn transaction_batch_waves(
+    batches: &[Vec<Row>],
+    concurrency: usize,
+    disjoint: Option<&str>,
+) -> Vec<Vec<Vec<Row>>> {
+    if disjoint.is_none() || disjoint == Some("None") {
+        return batches
+            .chunks(concurrency)
+            .map(|wave| wave.to_vec())
+            .collect();
+    }
+
+    // The parser currently stores DISJOINT BY expressions as a diagnostic
+    // representation. Use the complete input row as a conservative resource
+    // key until expression-level key extraction is available. Batches with
+    // overlapping keys are kept in separate waves.
+    let mut pending = batches.to_vec();
+    let mut waves = Vec::new();
+    while !pending.is_empty() {
+        let mut wave = Vec::new();
+        let mut keys = BTreeSet::new();
+        let mut index = 0;
+        while index < pending.len() && wave.len() < concurrency {
+            let candidate_keys = pending[index]
+                .iter()
+                .map(|row| format!("{row:?}"))
+                .collect::<BTreeSet<_>>();
+            if keys.is_disjoint(&candidate_keys) {
+                keys.extend(candidate_keys);
+                wave.push(pending.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        if wave.is_empty() {
+            wave.push(pending.remove(0));
+        }
+        waves.push(wave);
+    }
+    waves
+}
+
+fn append_segment_result(target: &mut QueryResult, mut segment: QueryResult) -> Result<()> {
+    if target.columns.is_empty() {
+        target.columns = segment.columns.clone();
+    } else if target.columns != segment.columns {
+        return Err(Error::Validation(format!(
+            "query segment columns must match: expected {:?}, got {:?}",
+            target.columns, segment.columns
+        )));
+    }
+    target.rows.append(&mut segment.rows);
+    Ok(())
+}
+
+fn transaction_status_value(committed: bool, error_message: Option<String>) -> Value {
+    Value::Map(BTreeMap::from([
+        ("started".to_owned(), Value::Boolean(true)),
+        ("committed".to_owned(), Value::Boolean(committed)),
+        ("transactionId".to_owned(), Value::Null),
+        (
+            "errorMessage".to_owned(),
+            error_message.map_or(Value::Null, Value::String),
+        ),
+    ]))
+}
+
 fn set_entity_id(ids: &BTreeMap<String, EntityId>, variable: &str) -> Result<EntityId> {
     ids.get(variable)
         .copied()
@@ -7547,6 +8210,8 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         predicate: first_match.predicate,
         extra_matches: matches.into_iter().skip(1).collect(),
         unwinds: Vec::new(),
+        load_csv: Vec::new(),
+        start: Vec::new(),
         post_unwind_matches: Vec::new(),
         procedure_calls: Vec::new(),
         post_procedure_unwinds: Vec::new(),

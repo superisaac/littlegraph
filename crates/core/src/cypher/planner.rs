@@ -17,7 +17,8 @@ pub struct Plan {
     pub when_branches: Vec<PlannedWhenBranch>,
     pub next_segments: Vec<Plan>,
     pub transaction_subqueries: Vec<crate::cypher::ast::TransactionSubquery>,
-    pub schema_commands: Vec<String>,
+    pub schema_commands: Vec<crate::cypher::ast::SchemaCommand>,
+    pub admin_commands: Vec<crate::cypher::ast::AdminCommand>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -25,6 +26,8 @@ pub struct Plan {
     pub predicate: Option<Predicate>,
     pub extra_matches: Vec<MatchClause>,
     pub unwinds: Vec<UnwindClause>,
+    pub load_csv: Vec<crate::cypher::ast::LoadCsvClause>,
+    pub start: Vec<crate::cypher::ast::StartClause>,
     pub post_unwind_matches: Vec<MatchClause>,
     pub procedure_calls: Vec<PlannedProcedureCall>,
     pub post_procedure_unwinds: Vec<UnwindClause>,
@@ -142,16 +145,13 @@ mod procedure_planner_tests {
     }
 
     #[test]
-    fn reports_schema_mutation_capability_boundary() {
-        let error = plan(
+    fn retains_schema_mutation_for_backend_dispatch() {
+        let planned = plan(
             parse_query("CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)")
                 .expect("parse schema command"),
         )
-        .expect_err("schema mutation is not executable");
-
-        assert!(error
-            .to_string()
-            .contains("Neo4j schema mutation is not implemented"));
+        .expect("schema mutation reaches the backend dispatch");
+        assert_eq!(planned.schema_commands.len(), 1);
     }
 }
 
@@ -207,17 +207,11 @@ pub fn plan(query: Query) -> Result<Plan> {
     plan_with_external_bindings(query, &[])
 }
 
+pub(crate) fn plan_with_bindings(query: Query, bindings: &[String]) -> Result<Plan> {
+    plan_with_external_bindings(query, bindings)
+}
+
 fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Result<Plan> {
-    if !query.schema_commands.is_empty() {
-        return Err(Error::UnsupportedQueryFeature(
-            "schema command execution: Neo4j schema mutation is not implemented".to_string(),
-        ));
-    }
-    if !query.admin_commands.is_empty() {
-        return Err(Error::UnsupportedQueryFeature(
-            "administration command execution".to_string(),
-        ));
-    }
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
     let mut match_bound_variables = external_bindings.to_vec();
     match_bound_variables.extend(collect_match_bound_variables(&pre_with_match_clauses)?);
@@ -308,10 +302,16 @@ fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Re
         &query.post_call_with_unwinds,
         &post_call_with_bound_variables,
     )?;
-    let bound_variables = collect_match_bound_variables_from(
+    let mut bound_variables = collect_match_bound_variables_from(
         &query.post_call_with_matches,
         post_call_with_unwind_bound_variables.clone(),
     )?;
+    for load_csv in &query.load_csv {
+        bound_variables.push(load_csv.variable.clone());
+    }
+    for start in &query.start {
+        bound_variables.push(start.variable.clone());
+    }
     validate_match_predicates_from(
         &pre_with_match_clauses,
         external_bindings.to_vec(),
@@ -413,6 +413,7 @@ fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Re
             .collect::<Result<Vec<_>>>()?,
         transaction_subqueries: query.transaction_subqueries,
         schema_commands: query.schema_commands,
+        admin_commands: query.admin_commands,
         has_initial_match: query.has_initial_match,
         optional_match: query.optional_match,
         pattern: query.pattern,
@@ -420,6 +421,8 @@ fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Re
         predicate: query.predicate,
         extra_matches: query.extra_matches,
         unwinds: query.unwinds,
+        load_csv: query.load_csv,
+        start: query.start,
         post_unwind_matches: query.post_unwind_matches,
         procedure_calls,
         post_procedure_unwinds: query.post_procedure_unwinds,
@@ -1982,36 +1985,15 @@ fn validate_exists_subquery(matches: &[MatchClause], bound_variables: &[String])
 }
 
 fn validate_pattern_predicate(pattern: &Pattern, bound_variables: &[String]) -> Result<()> {
-    if pattern.variable.is_some() || pattern.shortest_path.is_some() || pattern.chains.len() != 1 {
-        return Err(Error::UnsupportedQueryFeature(
-            "WHERE pattern predicates currently support a single relationship pattern".to_string(),
-        ));
-    }
-    let chain = &pattern.chains[0];
-    if chain.relationship.variable_length {
-        return Err(Error::UnsupportedQueryFeature(
-            "WHERE pattern predicates currently support typed single-hop relationships".to_string(),
-        ));
-    }
-    for property in &chain.relationship.properties {
+    for property in &pattern.start.properties {
         validate_expression(&property.expression, bound_variables)?;
     }
-
-    let variables = [
-        pattern.start.variable.as_deref(),
-        chain.relationship.variable.as_deref(),
-        chain.node.variable.as_deref(),
-    ];
-    if variables.iter().all(|variable| variable.is_none()) {
-        return Err(Error::Validation(
-            "WHERE pattern predicate must contain at least one bound endpoint variable".to_string(),
-        ));
-    }
-    for variable in variables.into_iter().flatten() {
-        if !bound_variables.iter().any(|bound| bound == variable) {
-            return Err(Error::Validation(format!(
-                "WHERE pattern predicate variable `{variable}` is not bound by the MATCH pattern"
-            )));
+    for chain in &pattern.chains {
+        for property in &chain.relationship.properties {
+            validate_expression(&property.expression, bound_variables)?;
+        }
+        for property in &chain.node.properties {
+            validate_expression(&property.expression, bound_variables)?;
         }
     }
 

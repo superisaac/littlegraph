@@ -5,40 +5,52 @@ is provided by the `cypher-rs-zk` version pinned in `Cargo.toml`, followed by a
 littlegraph-specific AST adapter. Parser acceptance alone does not imply that
 a feature is executable.
 
+The detailed boundary record is maintained in the [Cypher 25 compatibility
+matrix](compatibility/cypher25-compatibility-matrix.md), with pinned inputs in
+the [version manifest](compatibility/cypher25-version-manifest.toml).
+
 ## Query Composition
 
 `EXPLAIN` and `PROFILE` options are parsed and preserved in the plan. The
 public execution API currently returns an explicit capability error for these
 result-producing modes until plan/result serialization is exposed.
 
-`NEXT` and `WHEN` are parsed and represented in the plan. Their public
-execution entry points currently return explicit capability errors until query
-segment and branch row semantics are implemented.
+`NEXT` and `WHEN` execute supported segments and evaluate branches per incoming
+row. Branches must produce matching output columns when rows take different
+paths.
 
 `USE 'neo4j'` is executable for the embedded database. Other graph names and
 dynamic graph expressions return explicit validation or capability errors.
 
-`COUNT { ... }` subquery expressions remain outside the executable surface.
-The parser returns a dedicated capability diagnostic until a scoped subquery
-expression IR and executor are available.
+`COUNT { ... }` subquery expressions execute against the current row for the
+supported match-only subquery form.
+
+`LOAD CSV` supports local files with list rows or header maps. `START` supports
+node and relationship `ALL` and numeric ID lookups.
+
+Transaction subqueries support sequential batching, parameterized batch sizes,
+the concurrent syntax, `ON ERROR CONTINUE`/`BREAK`/`RETRY`, `REPORT STATUS`,
+and `DISJOINT BY`. Concurrent read batches use scoped worker threads. Disjoint
+policies conservatively isolate batches by complete input-row keys until
+expression-level resource key extraction is available.
 
 The public `Graph::query` path does not currently support:
 
-- `UNION` or `UNION ALL`;
-- `CALL { ... }` subqueries;
-- `LOAD CSV`, `START`, or schema commands;
+- schema mutation commands, or administration commands
+  outside `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS`;
 - more than two `WITH` clauses; or
 - arbitrary interleaving of `MATCH`, `UNWIND`, and `WITH` beyond the scopes
   described in [Cypher Syntax Support](unimplemented-syntax-features.md).
 
 ## Patterns
 
-The following pattern features are not translated by the public parser
-adapter:
+The following pattern features remain outside the complete public execution
+surface:
 
 - quantified path patterns and repeatable elements;
-- `shortestPath()` execution for path expressions; and
-- pattern predicates and pattern comprehensions.
+- pattern predicates requiring semantics outside the shared pattern matcher;
+- path forms that require planner/executor semantics beyond the current
+  variable-length and shortest-path implementation.
 
 Relationships are therefore matched as fixed, single-hop segments, although a
 pattern may contain multiple such segments.
@@ -48,8 +60,18 @@ pattern may contain multiple such segments.
 The current adapter still does not expose every function or aggregate
 expression. `count()`, `collect()`, common numeric/string/list functions,
 `CASE`, list and pattern comprehensions, map projections, and dynamic property
-access now have parser and IR coverage. Property wildcards and several
-Neo4j-specific functions remain outside the public surface.
+access have parser and partial executor coverage. Several Neo4j-specific
+functions and expressions requiring a matched row remain outside the public
+surface.
+
+Map projections now also accept map-valued row bindings. Property-map write
+expressions and expressions requiring graph-specific value types remain
+restricted.
+
+Temporal, spatial, and vector constructors (`date`, `datetime`, `time`,
+`duration`, `point`, and `vector`) now produce tagged value maps through the
+query API. Arithmetic, ordering, Bolt-native encoding, and record-store
+property persistence for these values remain outside the current boundary.
 
 The executor and planner contain implementations for some items in this list.
 They remain unsupported until the parser adapter can construct the
@@ -71,13 +93,12 @@ error.
 
 ## Writes
 
-`INSERT` is currently routed through the existing `CREATE` backend. `REPLACE`
-is parsed as a distinct statement and returns an explicit unsupported backend
-error until replacement semantics are implemented.
+`INSERT` and `REPLACE` retain distinct statement dispatch. Both currently use
+the existing graph-pattern materialization backend because littlegraph has no
+replacement-specific storage operation.
 
-Relationship `INSERT` also uses the existing relationship-create backend.
-Relationship `REPLACE` retains its own statement variant and returns the same
-explicit backend capability error.
+Relationship `INSERT` and `REPLACE` use the existing relationship-create
+backend while retaining separate statement variants.
 
 The following write forms are unsupported:
 

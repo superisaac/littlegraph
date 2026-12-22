@@ -1,0 +1,48 @@
+# Cypher 25 Compatibility Matrix
+
+This matrix is the boundary record for the Cypher 25 implementation. `status`
+records the highest verified layer. `backend` identifies the littlegraph
+backend boundary, and `reference` points to the local compatibility oracle or
+test coverage.
+
+The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-version-manifest.toml).
+
+| Construct | Parser | Semantic/plan | Execution | Backend | Status | Reference |
+| --- | --- | --- | --- | --- | --- | --- |
+| `LET` | yes | yes | yes for supported expressions | record backend | executable | core parser/API tests |
+| `USE` | yes | yes | embedded `neo4j` only | graph selection | partial | `api::transaction_option_tests::use_embedded_graph_executes_through_public_api` |
+| `WHEN` / `ELSE` | yes | yes | per-row branches | row executor | partial | `next_and_when_return_explicit_execution_boundaries` |
+| `NEXT` | yes | yes | row propagation | row executor | partial | `next_and_when_return_explicit_execution_boundaries` |
+| `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
+| `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
+| `CALL { ... }` | yes | yes | ordinary and optional scopes | procedure/query executor | partial | `optional_call_subquery_preserves_outer_rows` |
+| `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, error/status syntax | transaction executor | partial | `transaction_subquery_executes_supported_read_body` |
+| `COUNT { ... }` | yes | yes | supported match-only form | row executor | partial | count public API tests |
+| `LOAD CSV` local file | yes | yes | list rows and header maps | filesystem reader | executable | `load_csv_reads_rows_and_headers_through_public_api` |
+| `LOAD CSV` remote URL | yes | yes | no | none | unsupported | stable unsupported diagnostic |
+| `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |
+| quantified paths / repeatable elements | partial | no | no | none | unsupported | unsupported-feature boundary |
+| variable-length paths | yes | yes | supported forms | record matcher | partial | parser/executor path tests |
+| pattern predicates | yes | yes | multi-hop and supported variable-length forms | shared record matcher | executable subset | pattern predicate API tests |
+| scalar/collection expressions | yes | yes | supported subset, including map-bound map projections | value executor | partial | expression parser/executor tests |
+| temporal/spatial/vector constructors | yes | yes | tagged value-map construction | query value executor | executable subset | temporal/spatial/vector API test |
+| `INSERT` | yes | yes | create-like materialization | create backend | executable subset | insert API tests |
+| `REPLACE` | yes | yes | create-like materialization | create backend | executable subset | replace API tests |
+| multiple write clauses | parse boundary | no | no | none | unsupported | stable unsupported-write diagnostic |
+| schema index syntax | yes | yes | dispatch only | schema mutation hook | partial | schema dispatch tests |
+| schema physical mutation | yes | yes | no | Neo4j record schema writer | unsupported | storage capability error |
+| `SHOW DATABASES` | yes | yes | yes | database metadata | executable subset | administration API test |
+| `SHOW INDEXES` / `SHOW CONSTRAINTS` | yes | yes | yes | schema metadata | executable subset | administration API test |
+| other administration commands | yes | boundary | no | none | unsupported | stable administration capability error |
+| query blocks | yes | yes | supported standalone block form | row/query executor | executable subset | query block parser/API tests |
+
+## Status vocabulary
+
+- `executable` means parser, plan, executor, backend, and public API coverage exist for the listed boundary.
+- `executable subset` means the listed form executes, while related syntax remains outside the boundary.
+- `partial` means the construct is represented and some execution paths are covered.
+- `unsupported` means the construct has an explicit parser, planner, or backend diagnostic.
+
+Rows must be updated together with tests and the support documents. A feature
+must not be promoted to `executable` when its Neo4j fixture comparison is still
+missing for a backend-sensitive behavior.

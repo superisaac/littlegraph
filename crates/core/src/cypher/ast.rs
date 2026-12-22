@@ -131,6 +131,30 @@ pub struct UnionPart {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum SchemaCommand {
+    CreateRangeIndex {
+        name: String,
+        entity_type: crate::storage_interface::SchemaEntityType,
+        entity_token: String,
+        property_keys: Vec<String>,
+        if_not_exists: bool,
+    },
+    DropIndex {
+        name: String,
+        if_exists: bool,
+    },
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdminCommand {
+    ShowDatabases,
+    ShowIndexes,
+    ShowConstraints,
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub options: QueryOptions,
     pub graph_selection: Option<Expression>,
@@ -140,8 +164,8 @@ pub struct Query {
     pub when: bool,
     pub when_branches: Vec<WhenBranch>,
     pub transaction_subqueries: Vec<TransactionSubquery>,
-    pub schema_commands: Vec<String>,
-    pub admin_commands: Vec<String>,
+    pub schema_commands: Vec<SchemaCommand>,
+    pub admin_commands: Vec<AdminCommand>,
     pub has_initial_match: bool,
     pub optional_match: bool,
     pub pattern: Pattern,
@@ -149,6 +173,8 @@ pub struct Query {
     pub predicate: Option<Predicate>,
     pub extra_matches: Vec<MatchClause>,
     pub unwinds: Vec<UnwindClause>,
+    pub load_csv: Vec<LoadCsvClause>,
+    pub start: Vec<StartClause>,
     pub post_unwind_matches: Vec<MatchClause>,
     pub procedure_calls: Vec<ProcedureCall>,
     pub post_procedure_unwinds: Vec<UnwindClause>,
@@ -190,6 +216,34 @@ pub struct Query {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadCsvClause {
+    pub with_headers: bool,
+    pub url: Expression,
+    pub variable: String,
+    pub field_terminator: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartClause {
+    pub variable: String,
+    pub entity: StartEntity,
+    pub lookup: StartLookup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartEntity {
+    Node,
+    Relationship,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartLookup {
+    All,
+    Ids(Vec<i64>),
+    Unsupported(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]

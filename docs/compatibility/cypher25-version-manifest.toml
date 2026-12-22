@@ -1,0 +1,15 @@
+# Compatibility inputs for the Cypher 25 support matrix.
+# Update this file whenever either compatibility oracle changes.
+manifest_version = 1
+cypher_rs_zk_version = "2.0.3"
+neo4j_distribution_version = "2026.11.0"
+neo4j_submodule_commit = "60ecacb5367523cd13217e86342047e25c557632"
+matrix_revision = "2026-12-21"
+fixture_generation_date = ""
+fixture_status = "not_generated"
+fixture_generator = "tools/neo4j-fixture-generator"
+
+[tests]
+workspace_command = "cargo test --workspace"
+core_command = "cargo test -p littlegraph-core"
+neo4j_interop_fixture_required = true

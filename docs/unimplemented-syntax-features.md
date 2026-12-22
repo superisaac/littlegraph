@@ -1,6 +1,6 @@
 # Cypher Syntax Support
 
-littlegraph parses Cypher with `cypher-rs-zk` 1.1.0 and translates the resulting
+littlegraph parses Cypher with `cypher-rs-zk` 2.0.3 and translates the resulting
 AST into its own execution IR. A construct is part of the public query surface
 only when both steps support it. The internal IR contains additional operators
 that are not currently reachable through `Graph::query`.
@@ -20,6 +20,8 @@ The public parser adapter supports:
   or `LIMIT`;
 - `WITH *` wildcard projection;
 - `UNWIND` before a match or within a supported `WITH` scope;
+- `LOAD CSV` from local files, with list rows or header maps;
+- legacy `START` node and relationship `ALL` and numeric ID lookups;
 - `RETURN`, aliases, `DISTINCT`, `ORDER BY`, `SKIP`, and `LIMIT`; and
 - `RETURN *` wildcard projection with planner expansion; and
 - wildcard projection is also expanded for node and relationship `INSERT`
@@ -28,6 +30,9 @@ The public parser adapter supports:
   arithmetic, list and pattern comprehensions, collection predicates,
   `CASE`, dynamic property access, aggregate projections, graph metadata
   functions, string and numeric functions, and `elementId(node_or_relationship)`.
+
+`START` index lookups, remote `LOAD CSV` URLs, quantified path patterns, and
+complex pattern predicates remain outside the public surface.
 
 `SKIP` and `LIMIT` accept integer literals, parameters, and supported scalar
 expressions. Invalid or negative values are rejected during validation or
