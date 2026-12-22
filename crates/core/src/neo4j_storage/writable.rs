@@ -590,6 +590,11 @@ impl Neo4jWritableStorage {
                 "schema index name must not be empty".to_owned(),
             ));
         }
+        if name.chars().any(char::is_control) {
+            return Err(Error::Validation(
+                "schema index name must not contain control characters".to_owned(),
+            ));
+        }
         let id = self
             .storage
             .schema_metadata()
