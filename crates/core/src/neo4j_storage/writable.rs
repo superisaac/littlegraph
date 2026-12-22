@@ -89,6 +89,7 @@ struct TransactionWorkspace {
     spill_threshold_bytes: Option<usize>,
     max_journal_bytes: Option<u64>,
     base_snapshot: Neo4jStorage,
+    schema_records: SpillMap<[u8; 8]>,
     property_records: SpillMap<[u8; PROPERTY_RECORD_SIZE]>,
     node_records: SpillMap<[u8; NODE_RECORD_SIZE]>,
     node_label_records: SpillMap<Vec<u8>>,
@@ -597,6 +598,7 @@ impl Neo4jWritableStorage {
 
     fn fixed_store_spec(&self, store: FixedStore) -> (&'static str, usize, &'static str) {
         match store {
+            FixedStore::Schema => (super::schema::SCHEMA_STORE, 8, "schema"),
             FixedStore::Property => (PROPERTY_STORE, PROPERTY_RECORD_SIZE, "property"),
             FixedStore::Node => (NODE_STORE, NODE_RECORD_SIZE, "node"),
             FixedStore::NodeLabel => (
@@ -2571,6 +2573,7 @@ impl TransactionWorkspace {
                 }
             };
         }
+        fixed_records!(schema_records, FixedStore::Schema);
         fixed_records!(property_records, FixedStore::Property);
         fixed_records!(node_records, FixedStore::Node);
         fixed_records!(node_label_records, FixedStore::NodeLabel);
@@ -2864,6 +2867,7 @@ impl TransactionWorkspace {
             };
         }
 
+        fixed_map!(schema_records, 8);
         fixed_map!(property_records, PROPERTY_RECORD_SIZE);
         fixed_map!(node_records, NODE_RECORD_SIZE);
         fixed_map!(relationship_records, RELATIONSHIP_RECORD_SIZE);
@@ -3155,6 +3159,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
             spill_threshold_bytes,
             max_journal_bytes,
             base_snapshot: self.storage.clone(),
+            schema_records: SpillMap::new(0, spill.clone()),
             property_records: SpillMap::new(1, spill.clone()),
             node_records: SpillMap::new(2, spill.clone()),
             node_label_records: SpillMap::new(3, spill.clone()),
@@ -3319,6 +3324,14 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     let offset =
                         relationship_group_layout.offset(record_id, &relationship_group_path)?;
                     change_set.overwrite(RELATIONSHIP_GROUP_STORE, offset, bytes.to_vec())
+                })?;
+            let schema_path = database_directory.join(super::schema::SCHEMA_STORE);
+            let schema_layout = PageLayout::new(&schema_path, self.storage.format(), 8)?;
+            transaction
+                .schema_records
+                .drain_try_for_each(|record_id, bytes| {
+                    let offset = schema_layout.offset(record_id, &schema_path)?;
+                    change_set.overwrite(super::schema::SCHEMA_STORE, offset, bytes.to_vec())
                 })?;
             let string_path = database_directory.join(STRING_STORE);
             let string_layout = PageLayout::new(

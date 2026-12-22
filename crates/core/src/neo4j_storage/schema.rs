@@ -11,7 +11,7 @@ use crate::value::{Properties, Value};
 use super::page::{PageLayout, RecordReader};
 use super::Neo4jStoreFormat;
 
-const SCHEMA_STORE: &str = "neostore.schemastore.db";
+pub(super) const SCHEMA_STORE: &str = "neostore.schemastore.db";
 const SCHEMA_RECORD_SIZE: usize = 8;
 const IN_USE: u8 = 0x01;
 const HAS_PROPERTY: u8 = 0x02;
