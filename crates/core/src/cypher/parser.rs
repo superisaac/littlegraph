@@ -220,10 +220,19 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             if_not_exists: false,
         },
         Command::CreateRangeIndex {
+            options: Some(_), ..
+        }
+        | Command::CreateNamedIndex {
+            options: Some(_), ..
+        } => SchemaCommand::Unsupported(
+            "range index OPTIONS are not implemented by the record backend".to_owned(),
+        ),
+        Command::CreateRangeIndex {
             name,
             label,
             properties,
             if_not_exists,
+            options: None,
             ..
         }
         | Command::CreateNamedIndex {
@@ -231,6 +240,7 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             label,
             properties,
             if_not_exists,
+            options: None,
             ..
         } => SchemaCommand::CreateRangeIndex {
             name,
