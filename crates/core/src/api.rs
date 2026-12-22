@@ -2868,6 +2868,21 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn load_csv_https_reports_a_tls_capability_error() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let error = graph
+            .query(
+                "LOAD CSV FROM 'https://example.com/people.csv' AS row RETURN row",
+                Params::new(),
+            )
+            .expect_err("HTTPS requires a TLS backend");
+        assert!(error.to_string().contains("TLS HTTP client backend"));
+    }
+
+    #[test]
     fn start_node_id_lookup_executes_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
