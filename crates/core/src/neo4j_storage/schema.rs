@@ -927,5 +927,7 @@ mod tests {
             properties.get(&key("schemaPropertyIds")),
             Some(&Value::List(vec![Value::Integer(7)]))
         );
+        let keys = properties.keys().collect::<Vec<_>>();
+        assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }
