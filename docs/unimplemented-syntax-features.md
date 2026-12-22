@@ -31,8 +31,11 @@ The public parser adapter supports:
   `CASE`, dynamic property access, aggregate projections, graph metadata
   functions, string and numeric functions, and `elementId(node_or_relationship)`.
 
-`START` index lookups, remote `LOAD CSV` URLs, quantified path patterns, and
-complex pattern predicates remain outside the public surface.
+`START` index lookups, remote `LOAD CSV` URLs, and quantified path patterns
+have explicit support boundaries. Pattern predicates use the shared matcher,
+including multi-hop and supported variable-length forms. Pattern
+comprehensions in write expressions remain limited to fixed single-hop
+relationships.
 
 `SKIP` and `LIMIT` accept integer literals, parameters, and supported scalar
 expressions. Invalid or negative values are rejected during validation or

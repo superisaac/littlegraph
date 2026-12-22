@@ -1346,6 +1346,15 @@ fn match_pattern(
     Ok(rows)
 }
 
+pub(crate) fn pattern_matches(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    pattern: &Pattern,
+    params: &Params,
+) -> Result<bool> {
+    Ok(!match_pattern(storage, params, row, pattern)?.is_empty())
+}
+
 fn evaluate_pattern_comprehension_value(
     storage: &dyn StorageInterface,
     row: &Row,

@@ -55,8 +55,9 @@ The following pattern features remain outside the public execution surface:
 - path forms that require planner/executor semantics beyond the current
   variable-length and shortest-path implementation.
 
-Relationships are therefore matched as fixed, single-hop segments, although a
-pattern may contain multiple such segments.
+Pattern predicates use the shared multi-segment matcher, including supported
+variable-length segments. Pattern comprehensions in write expressions remain
+limited to fixed, single-hop relationships.
 
 Simple quantified relationship groups such as
 `((a)-[:R]->(b)){1,3}` are normalized to the existing variable-length path

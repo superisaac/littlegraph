@@ -20,7 +20,7 @@ use crate::cypher::ast::{
 };
 use crate::cypher::executor::{
     evaluate_row_expression, evaluate_write_procedure_invocations, execute, execute_with_rows,
-    Binding, Row, WriteProcedureStage,
+    pattern_matches, Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::plan;
@@ -6569,87 +6569,17 @@ fn evaluate_write_pattern_predicate(
     pattern: &Pattern,
     params: &Params,
 ) -> Result<bool> {
-    let Some(chain) = pattern.chains.first() else {
-        return Ok(false);
-    };
-
-    let start_id = write_pattern_node_binding(ids, pattern.start.variable.as_deref())?;
-    let end_id = write_pattern_node_binding(ids, chain.node.variable.as_deref())?;
-    let anchor_id = start_id.or(end_id).ok_or_else(|| {
-        Error::Execution("pattern predicate is missing a bound endpoint".to_string())
-    })?;
-
-    storage.check_query_control()?;
-    let relationship_ids = match (start_id.is_some(), chain.relationship.direction) {
-        (true, Direction::Outgoing) | (false, Direction::Incoming) => {
-            storage.outgoing_relationships(anchor_id).to_vec()
-        }
-        (true, Direction::Incoming) | (false, Direction::Outgoing) => {
-            storage.incoming_relationships(anchor_id).to_vec()
-        }
-        (_, Direction::Undirected) => storage
-            .outgoing_relationships(anchor_id)
-            .iter()
-            .chain(storage.incoming_relationships(anchor_id))
-            .copied()
-            .collect::<Vec<_>>(),
-    };
-
-    for (index, relationship_id) in relationship_ids.into_iter().enumerate() {
-        if index % QUERY_CONTROL_COMPARISON_BATCH == 0 {
-            storage.check_query_control()?;
-        }
-        let relationship = storage.relationship(relationship_id).ok_or_else(|| {
-            Error::Execution(format!("relationship id {relationship_id} does not exist"))
-        })?;
-        if !write_relationship_matches(storage, ids, relationship, &chain.relationship, params)? {
-            continue;
-        }
-        if let Some(variable) = &chain.relationship.variable {
-            match ids.get(variable) {
-                Some(EntityId::Relationship(bound_id)) if *bound_id == relationship_id => {}
-                Some(EntityId::Relationship(_)) => continue,
-                Some(EntityId::Node(_)) => return Ok(false),
-                None => {
-                    return Err(Error::Execution(format!(
-                        "pattern predicate relationship variable `{variable}` is not bound"
-                    )))
-                }
-            }
-        }
-
-        let (candidate_start, candidate_end) = match chain.relationship.direction {
-            Direction::Outgoing => (relationship.start, relationship.end),
-            Direction::Incoming => (relationship.end, relationship.start),
-            Direction::Undirected => {
-                if start_id == Some(relationship.start) || end_id == Some(relationship.end) {
-                    (relationship.start, relationship.end)
-                } else {
-                    (relationship.end, relationship.start)
-                }
-            }
-        };
-
-        if start_id.is_some_and(|node_id| node_id != candidate_start)
-            || end_id.is_some_and(|node_id| node_id != candidate_end)
-        {
-            continue;
-        }
-
-        let start_node = storage
-            .node(candidate_start)
-            .ok_or_else(|| Error::Execution(format!("node id {candidate_start} does not exist")))?;
-        let end_node = storage
-            .node(candidate_end)
-            .ok_or_else(|| Error::Execution(format!("node id {candidate_end} does not exist")))?;
-        if write_node_matches(storage, ids, start_node, &pattern.start, params)?
-            && write_node_matches(storage, ids, end_node, &chain.node, params)?
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    let row = ids
+        .iter()
+        .map(|(variable, entity)| {
+            let binding = match entity {
+                EntityId::Node(id) => Binding::Node(*id),
+                EntityId::Relationship(id) => Binding::Relationship(*id),
+            };
+            (variable.clone(), binding)
+        })
+        .collect::<Row>();
+    pattern_matches(storage, &row, pattern, params)
 }
 
 fn evaluate_write_exists_subquery(
@@ -6682,23 +6612,6 @@ fn evaluate_write_exists_subquery(
     }
 
     Ok(!matches.is_empty())
-}
-
-fn write_pattern_node_binding(
-    ids: &BTreeMap<String, EntityId>,
-    variable: Option<&str>,
-) -> Result<Option<NodeId>> {
-    let Some(variable) = variable else {
-        return Ok(None);
-    };
-
-    match ids.get(variable) {
-        Some(EntityId::Node(node_id)) => Ok(Some(*node_id)),
-        Some(EntityId::Relationship(_)) => Ok(None),
-        None => Err(Error::Validation(format!(
-            "variable `{variable}` is not bound"
-        ))),
-    }
 }
 
 fn write_optional_node_binding(
