@@ -777,6 +777,23 @@ impl Graph {
                 for output in outputs {
                     match output {
                         Ok(mut batch_result) => {
+                            if let Some(status_variable) = &transaction.status_variable {
+                                if !result
+                                    .columns
+                                    .iter()
+                                    .any(|column| column == status_variable)
+                                    && !batch_result
+                                        .columns
+                                        .iter()
+                                        .any(|column| column == status_variable)
+                                {
+                                    batch_result.columns.push(status_variable.clone());
+                                }
+                                let status = transaction_status_value(true, None);
+                                for row in &mut batch_result.rows {
+                                    row.values.push(status.clone());
+                                }
+                            }
                             if result.columns.is_empty() {
                                 result.columns = batch_result.columns.clone();
                             }
