@@ -256,6 +256,18 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
         Command::DropNamedIndex {
             name, if_exists, ..
         } => SchemaCommand::DropIndex { name, if_exists },
+        Command::CreateVectorIndex { .. } => {
+            SchemaCommand::Unsupported("vector indexes require a vector index backend".to_owned())
+        }
+        Command::CreateTextIndex { .. } => {
+            SchemaCommand::Unsupported("text indexes require a text index backend".to_owned())
+        }
+        Command::CreatePointIndex { .. } => {
+            SchemaCommand::Unsupported("point indexes require a point index backend".to_owned())
+        }
+        Command::CreateFulltextIndex { .. } => SchemaCommand::Unsupported(
+            "fulltext indexes require a fulltext index backend".to_owned(),
+        ),
         Command::CreateNamedNodeConstraint { .. }
         | Command::CreateNamedRelationshipConstraint { .. }
         | Command::CreateNodeConstraint { .. }
