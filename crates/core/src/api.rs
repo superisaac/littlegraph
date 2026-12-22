@@ -3226,6 +3226,9 @@ mod transaction_option_tests {
         graph
             .query("CYPHER 25 DROP INDEX movie_name IF EXISTS", Params::new())
             .expect("IF EXISTS accepts an absent index");
+        assert!(graph
+            .query("CYPHER 25 DROP INDEX movie_name", Params::new())
+            .is_err());
         drop(graph);
         let mut graph = Graph::open_neo4j_writable(&database).expect("reopen after index drop");
         let indexes = graph
