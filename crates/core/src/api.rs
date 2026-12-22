@@ -745,7 +745,10 @@ impl Graph {
                 &batches,
                 concurrency.max(1),
                 transaction.disjoint.as_deref(),
-            );
+                &transaction.disjoint_expressions,
+                self.backend.read(),
+                params,
+            )?;
             let mut result = QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -8270,18 +8273,20 @@ fn transaction_batch_waves(
     batches: &[Vec<Row>],
     concurrency: usize,
     disjoint: Option<&str>,
-) -> Vec<Vec<Vec<Row>>> {
+    expressions: &[Expression],
+    storage: &dyn StorageInterface,
+    params: &Params,
+) -> Result<Vec<Vec<Vec<Row>>>> {
     if disjoint.is_none() || disjoint == Some("None") {
-        return batches
+        return Ok(batches
             .chunks(concurrency)
             .map(|wave| wave.to_vec())
-            .collect();
+            .collect());
     }
 
-    // The parser currently stores DISJOINT BY expressions as a diagnostic
-    // representation. Use the complete input row as a conservative resource
-    // key until expression-level key extraction is available. Batches with
-    // overlapping keys are kept in separate waves.
+    // Batches with overlapping evaluated keys are kept in separate waves.
+    // Policies without explicit expressions conservatively use the complete
+    // input row as their resource key.
     let mut pending = batches.to_vec();
     let mut waves = Vec::new();
     while !pending.is_empty() {
@@ -8291,8 +8296,20 @@ fn transaction_batch_waves(
         while index < pending.len() && wave.len() < concurrency {
             let candidate_keys = pending[index]
                 .iter()
-                .map(|row| format!("{row:?}"))
-                .collect::<BTreeSet<_>>();
+                .map(|row| {
+                    if expressions.is_empty() {
+                        Ok(format!("{row:?}"))
+                    } else {
+                        expressions
+                            .iter()
+                            .map(|expression| {
+                                evaluate_row_expression(storage, row, expression, params)
+                            })
+                            .collect::<Result<Vec<_>>>()
+                            .map(|values| format!("{values:?}"))
+                    }
+                })
+                .collect::<Result<BTreeSet<_>>>()?;
             if keys.is_disjoint(&candidate_keys) {
                 keys.extend(candidate_keys);
                 wave.push(pending.remove(index));
@@ -8305,7 +8322,7 @@ fn transaction_batch_waves(
         }
         waves.push(wave);
     }
-    waves
+    Ok(waves)
 }
 
 fn append_segment_result(target: &mut QueryResult, mut segment: QueryResult) -> Result<()> {

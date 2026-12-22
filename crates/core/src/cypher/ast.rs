@@ -275,6 +275,7 @@ pub struct TransactionSubquery {
     pub on_error: Option<String>,
     pub status_variable: Option<String>,
     pub disjoint: Option<String>,
+    pub disjoint_expressions: Vec<Expression>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

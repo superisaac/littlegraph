@@ -935,6 +935,17 @@ impl QueryBuilder {
                     _ => clauses,
                 };
                 let nested = QueryBuilder::default().build(nested_clauses)?;
+                let (disjoint, disjoint_expressions) = match disjoint {
+                    Some(cypher_rs_zk::ast::TransactionDisjoint::Expressions(expressions)) => (
+                        Some(format!("{expressions:?}")),
+                        expressions
+                            .into_iter()
+                            .map(convert_expression)
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                    Some(policy) => (Some(format!("{policy:?}")), Vec::new()),
+                    None => (None, Vec::new()),
+                };
                 self.transaction_subqueries.push(TransactionSubquery {
                     query: Box::new(nested),
                     concurrent,
@@ -944,7 +955,8 @@ impl QueryBuilder {
                     concurrency_parameter,
                     on_error: on_error.map(|value| format!("{value:?}")),
                     status_variable,
-                    disjoint: disjoint.map(|value| format!("{value:?}")),
+                    disjoint,
+                    disjoint_expressions,
                 });
                 Ok(())
             }

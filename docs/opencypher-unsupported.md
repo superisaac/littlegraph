@@ -32,8 +32,8 @@ relationship `ALL` and numeric ID lookups.
 Transaction subqueries support sequential batching, parameterized batch sizes,
 the concurrent syntax, `ON ERROR CONTINUE`/`BREAK`/`RETRY`, `REPORT STATUS`,
 and `DISJOINT BY`. Concurrent read batches use scoped worker threads. Disjoint
-policies conservatively isolate batches by complete input-row keys until
-expression-level resource key extraction is available.
+explicit `DISJOINT BY` expressions are evaluated per input row so batches with
+overlapping resource keys remain in separate waves.
 
 The public `Graph::query` path does not currently support:
 
