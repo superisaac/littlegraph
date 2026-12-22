@@ -1074,6 +1074,15 @@ impl Graph {
                     values: vec![Value::String("anonymous".to_owned())],
                 }],
             }),
+            AdminCommand::ShowTransactions => Ok(QueryResult {
+                columns: vec![
+                    "transactionId".to_owned(),
+                    "status".to_owned(),
+                    "database".to_owned(),
+                    "currentQuery".to_owned(),
+                ],
+                rows: Vec::new(),
+            }),
             AdminCommand::Unsupported(command) => Err(Error::UnsupportedQueryFeature(format!(
                 "administration command backend: {command}"
             ))),
@@ -3083,6 +3092,10 @@ mod transaction_option_tests {
             current_user.rows[0].values[0],
             Value::String("anonymous".to_owned())
         );
+        let transactions = graph
+            .query("CYPHER 25 SHOW TRANSACTIONS", Params::new())
+            .expect("SHOW TRANSACTIONS backend");
+        assert!(transactions.rows.is_empty());
         let result = graph
             .query("MATCH (n) RETURN count(n) AS total", Params::new())
             .unwrap();

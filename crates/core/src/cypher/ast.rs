@@ -156,6 +156,7 @@ pub enum AdminCommand {
     ShowSupportedPrivileges,
     ShowServers,
     ShowCurrentUser,
+    ShowTransactions,
     Unsupported(String),
 }
 
