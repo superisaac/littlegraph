@@ -307,7 +307,9 @@ fn convert_start_point(point: cypher_rs_zk::StartPoint) -> StartClause {
     let lookup = match point.lookup {
         cypher_rs_zk::StartLookup::All => StartLookup::All,
         cypher_rs_zk::StartLookup::Ids(ids) => StartLookup::Ids(ids),
-        other => StartLookup::Unsupported(format!("{other:?}")),
+        _ => StartLookup::Unsupported(
+            "START lookup requires a supported embedded record lookup".to_owned(),
+        ),
     };
     StartClause {
         variable: point.variable,
