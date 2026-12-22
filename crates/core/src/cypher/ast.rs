@@ -158,6 +158,8 @@ pub enum AdminCommand {
     ShowCurrentUser,
     ShowTransactions,
     ShowAliases,
+    ShowUsers,
+    ShowRoles,
     Unsupported(String),
 }
 
