@@ -885,8 +885,16 @@ impl Graph {
                             if_not_exists: *if_not_exists,
                         })?;
                 }
-                SchemaCommand::DropIndex { name, .. } => {
-                    self.write_storage()?.drop_schema_index(name)?;
+                SchemaCommand::DropIndex { name, if_exists } => {
+                    let exists = self
+                        .read_storage()
+                        .schema_metadata()
+                        .is_some_and(|metadata| {
+                            metadata.indexes.iter().any(|index| index.name == *name)
+                        });
+                    if exists || !if_exists {
+                        self.write_storage()?.drop_schema_index(name)?;
+                    }
                 }
                 SchemaCommand::Unsupported(command) => {
                     return Err(Error::UnsupportedQueryFeature(format!(
@@ -3136,8 +3144,23 @@ mod transaction_option_tests {
                 .any(|value| value == &Value::String("movie_name".to_owned()))
         }));
         graph
+            .query(
+                "CYPHER 25 CREATE INDEX movie_name IF NOT EXISTS FOR (m:Movie) ON (m.name)",
+                Params::new(),
+            )
+            .expect("IF NOT EXISTS keeps an existing index");
+        assert!(graph
+            .query(
+                "CYPHER 25 CREATE INDEX movie_name FOR (m:Movie) ON (m.name)",
+                Params::new(),
+            )
+            .is_err());
+        graph
             .query("CYPHER 25 DROP INDEX movie_name", Params::new())
             .expect("drop persisted range index");
+        graph
+            .query("CYPHER 25 DROP INDEX movie_name IF EXISTS", Params::new())
+            .expect("IF EXISTS accepts an absent index");
         drop(graph);
         let mut graph = Graph::open_neo4j_writable(&database).expect("reopen after index drop");
         let indexes = graph

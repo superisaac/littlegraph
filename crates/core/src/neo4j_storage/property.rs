@@ -99,6 +99,10 @@ pub(super) struct PropertyCatalog {
 }
 
 impl PropertyCatalog {
+    pub(super) fn highest_record_id(&self) -> Option<u64> {
+        self.records.keys().next_back().copied()
+    }
+
     pub(super) fn estimated_heap_bytes(&self) -> Option<usize> {
         let mut bytes = self
             .dynamic_array_item_types

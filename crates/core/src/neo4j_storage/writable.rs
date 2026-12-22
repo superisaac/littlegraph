@@ -426,6 +426,20 @@ impl Neo4jWritableStorage {
         &mut self,
         mutation: crate::storage_interface::RangeIndexMutation,
     ) -> Result<()> {
+        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
+            metadata
+                .indexes
+                .iter()
+                .find(|index| index.name == mutation.name)
+        }) {
+            if mutation.if_not_exists {
+                return self.finish_mutation(());
+            }
+            return Err(Error::Validation(format!(
+                "schema index `{}` already exists",
+                existing.name
+            )));
+        }
         let schema_path = self
             .storage
             .database_directory()
@@ -486,6 +500,15 @@ impl Neo4jWritableStorage {
         )?;
         for key in properties.keys() {
             self.ensure_property_key_token(key)?;
+        }
+
+        if let Some(highest_property_id) = self.storage.properties.highest_record_id() {
+            let next_property_id = highest_property_id.checked_add(1).ok_or_else(|| {
+                Error::UnsupportedWriteQuery("property record ID overflow".to_owned())
+            })?;
+            if self.property_id_header.high_id < next_property_id {
+                self.property_id_header.high_id = next_property_id;
+            }
         }
 
         let mut catalog = super::property::PropertyCatalog::default();
@@ -549,6 +572,9 @@ impl Neo4jWritableStorage {
         let layout = PageLayout::new(&path, self.storage.format(), 8)?;
         let mut reader = RecordReader::open(&path, "schema", layout)?;
         let bytes = reader.read(id)?;
+        if bytes[0] & 0x01 == 0 {
+            return self.finish_mutation(());
+        }
         let first_property = u64::from_be_bytes(
             bytes
                 .try_into()
