@@ -31,7 +31,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `INSERT` | yes | yes | create-like materialization | create backend | executable subset | insert API tests |
 | `REPLACE` | yes | yes | create-like materialization as a parser extension | create backend | executable subset | replace API tests; the Neo4j 2026.11.0 Cypher 25 grammar has no graph-pattern `REPLACE` clause |
 | `REMOVE` | yes | yes | matched properties and labels, including quoted identifiers | record writer | executable subset | `parses_remove_targets_using_the_dependency_ast`, storage write tests |
-| multiple write clauses | parse boundary | no | no | none | unsupported | stable unsupported-write diagnostic |
+| multiple standalone write clauses | yes | yes | ordered atomic execution for independent `CREATE`, `INSERT`, `REPLACE`, `SET`, `REMOVE`, `DELETE`, and `FOREACH` statements | record writer transaction | executable subset | `consecutive_create_writes_are_atomic` |
 | schema index syntax | yes | yes | named range indexes with existence modifiers | schema mutation hook | executable subset | schema dispatch and reopen tests |
 | schema physical mutation | yes | yes | non-unique range indexes with create/drop, rollback, and same-transaction metadata visibility; existence constraint map codec and stable parser boundary | Neo4j record schema writer | executable subset | schema command reopen, rollback, visibility, and schema codec/parser tests |
 | `SHOW DATABASES` / `SHOW DATABASE` | yes | yes | embedded database selection and projection | database metadata | executable subset | administration API test |

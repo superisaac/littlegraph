@@ -151,7 +151,8 @@ backend while retaining separate statement variants.
 The following write forms are unsupported:
 
 - `FOREACH` forms other than the supported `SET` item form;
-- multiple write clauses in one query;
+- complex multiple-write clauses that depend on the output scope of a prior
+  write;
 - multiple patterns in one `CREATE` clause;
 - a standalone relationship `CREATE` or relationship `MERGE` without a
   preceding `MATCH` that binds its endpoints;

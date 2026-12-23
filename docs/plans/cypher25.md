@@ -348,6 +348,9 @@ The repository currently has the following completed checkpoints.
   enclosing transaction.
 - Conditional branches can apply one property-map, property, or label `SET`
   item to a bound node or relationship per selected row.
+- Independent consecutive write clauses execute in order inside the same public
+  query transaction. A later validation or storage failure rolls back all
+  earlier writes in that sequence.
 - `NEXT` segments plan and execute as chained column scopes, with conditional
   segments exporting only their branch output columns.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
