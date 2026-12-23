@@ -511,6 +511,16 @@ impl Graph {
         }
         match statement {
             Statement::Single(query) => self.execute_plan(plan(query)?, params),
+            Statement::WriteSequence(statements) => {
+                let mut result = QueryResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                };
+                for statement in statements {
+                    result = self.execute_statement(statement, options, params)?;
+                }
+                Ok(result)
+            }
             Statement::Create(create) => self.execute_create(create, params),
             Statement::Insert(create) => self.execute_create(create, params),
             Statement::Replace(replace) => self.execute_replace(replace, params),
@@ -2985,7 +2995,7 @@ mod transaction_option_tests {
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         let result = graph.query("CYPHER 25 FINISH", Params::new()).unwrap();
         assert!(result.columns.is_empty());
-        assert!(result.rows.is_empty());
+        assert_eq!(result.rows.len(), 1);
         let after = graph
             .query("CYPHER 25 FINISH RETURN 1 AS value", Params::new())
             .expect_err("FINISH must terminate the query");
@@ -3442,7 +3452,7 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .unwrap();
-        assert!(result.rows.is_empty());
+        assert_eq!(result.rows.len(), 1);
         let count = graph
             .query(
                 "MATCH (n:BranchDelete) RETURN count(n) AS count",
@@ -3487,6 +3497,36 @@ mod transaction_option_tests {
             .query("MATCH (n:BranchSet) RETURN n.value AS value", Params::new())
             .unwrap();
         assert_eq!(value.rows[0].values, [Value::Integer(3)]);
+    }
+
+    #[test]
+    fn consecutive_create_writes_are_atomic() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 CREATE (:Sequence {id: 1}) CREATE (:Sequence {id: 2})",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        let count = graph
+            .query("MATCH (n:Sequence) RETURN count(n) AS count", Params::new())
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(2)]);
+
+        let failed = graph.query(
+            "CYPHER 25 CREATE (:Sequence {id: 3}) CREATE (:Sequence {id: 4}) \
+             CREATE (n:Sequence {id: $missing})",
+            Params::new(),
+        );
+        assert!(failed.is_err());
+        let count = graph
+            .query("MATCH (n:Sequence) RETURN count(n) AS count", Params::new())
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(2)]);
     }
 
     #[test]
@@ -9873,6 +9913,23 @@ fn transaction_status_value(
 fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<QueryResult> {
     let mut summary = match statement {
         Statement::Single(query) => plan_summary(&plan(query)?),
+        Statement::WriteSequence(statements) => {
+            return Ok(QueryResult {
+                columns: vec!["plan".to_owned()],
+                rows: vec![Record {
+                    values: vec![Value::Map(BTreeMap::from([
+                        (
+                            "operator".to_owned(),
+                            Value::String("WRITE_SEQUENCE".to_owned()),
+                        ),
+                        (
+                            "statementCount".to_owned(),
+                            Value::Integer(statements.len() as i64),
+                        ),
+                    ]))],
+                }],
+            });
+        }
         write => {
             let (operator, projection) = match &write {
                 Statement::Create(write) => ("CREATE", Some(&write.returns)),
@@ -9898,6 +9955,9 @@ fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<Que
                 ) => ("MERGE", Some(returns)),
                 Statement::Single(_) => {
                     unreachable!("query matched above")
+                }
+                Statement::WriteSequence(_) => {
+                    unreachable!("write sequence matched above")
                 }
             };
             let columns = match projection {

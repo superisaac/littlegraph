@@ -342,8 +342,15 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
             .map(Statement::Single);
     };
     if write_indexes.len() != 1 {
+        if write_indexes.len() == clauses.len() {
+            let statements = clauses
+                .into_iter()
+                .map(|clause| build_statement(vec![clause], options.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Statement::WriteSequence(statements));
+        }
         return Err(Error::UnsupportedWriteQuery(
-            "multiple write clauses in one query".to_string(),
+            "multiple write clauses require a supported row scope".to_string(),
         ));
     }
 
