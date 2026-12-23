@@ -23,7 +23,7 @@ use crate::cypher::executor::{
     pattern_matches, Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement;
-use crate::cypher::planner::plan;
+use crate::cypher::planner::{plan, return_column};
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureHandler, ProcedureMode};
 use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
@@ -562,6 +562,18 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.when_branches.is_empty() {
+            let columns = plan
+                .when_branches
+                .first()
+                .map(|branch| {
+                    branch
+                        .plan
+                        .returns
+                        .iter()
+                        .map(return_column)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let row = Row::new();
             for branch in plan.when_branches {
                 let value =
@@ -571,7 +583,7 @@ impl Graph {
                 }
             }
             return Ok(QueryResult {
-                columns: Vec::new(),
+                columns,
                 rows: Vec::new(),
             });
         }
@@ -607,8 +619,19 @@ impl Graph {
     ) -> Result<QueryResult> {
         if !plan.when_branches.is_empty() {
             let branches = plan.when_branches.clone();
+            let columns = branches
+                .first()
+                .map(|branch| {
+                    branch
+                        .plan
+                        .returns
+                        .iter()
+                        .map(return_column)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let mut result = QueryResult {
-                columns: Vec::new(),
+                columns,
                 rows: Vec::new(),
             };
             for row in input_rows {
@@ -2897,6 +2920,22 @@ mod transaction_option_tests {
                 .collect::<Vec<_>>(),
             [Value::Integer(1), Value::Integer(12)]
         );
+
+        let no_match = graph
+            .query("CYPHER 25 WHEN false THEN RETURN 1 AS value", Params::new())
+            .unwrap();
+        assert_eq!(no_match.columns, ["value"]);
+        assert!(no_match.rows.is_empty());
+
+        let no_row_branch = graph
+            .query(
+                "CYPHER 25 UNWIND [1] AS input RETURN input NEXT \
+                 WHEN false THEN RETURN input AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(no_row_branch.columns, ["value"]);
+        assert!(no_row_branch.rows.is_empty());
     }
 
     #[test]

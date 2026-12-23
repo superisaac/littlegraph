@@ -1492,7 +1492,7 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
     }
 }
 
-fn return_column(item: &ReturnItem) -> String {
+pub(crate) fn return_column(item: &ReturnItem) -> String {
     item.alias
         .as_ref()
         .map_or_else(|| return_expression_column(&item.expression), Clone::clone)
