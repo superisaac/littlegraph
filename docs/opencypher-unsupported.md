@@ -14,6 +14,10 @@ the [version manifest](compatibility/cypher25-version-manifest.toml).
 `EXPLAIN` returns a stable plan-summary map through the public query API.
 `PROFILE` remains unsupported until runtime plan statistics are exposed.
 
+`LET` bindings execute sequentially within a clause, preserve existing
+variables, reject duplicate or already-visible bindings, and reject aggregate
+projections.
+
 `NEXT` and `WHEN` execute supported segments and evaluate branches per incoming
 row. Branches must produce matching output columns when rows take different
 paths.

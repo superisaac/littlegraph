@@ -9,7 +9,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 
 | Construct | Parser | Semantic/plan | Execution | Backend | Status | Reference |
 | --- | --- | --- | --- | --- | --- | --- |
-| `LET` | yes | yes | yes for supported expressions | record backend | executable | core parser/API tests |
+| `LET` | yes | yes | sequential bindings with redeclaration and aggregate checks | record backend | executable | `let_bindings_enforce_cypher25_scope_rules` |
 | `USE` | yes | yes | embedded `neo4j` only | graph selection | partial | `api::transaction_option_tests::use_embedded_graph_executes_through_public_api` |
 | `WHEN` / `ELSE` | yes | yes | per-row branches | row executor | partial | `next_and_when_return_explicit_execution_boundaries` |
 | `NEXT` | yes | yes | row propagation | row executor | partial | `next_and_when_return_explicit_execution_boundaries` |

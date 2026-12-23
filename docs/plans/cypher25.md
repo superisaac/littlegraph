@@ -326,6 +326,9 @@ The repository currently has the following completed checkpoints.
 - `USE 'neo4j'`, `FINISH`, optional subquery row preservation, wildcard
   projections, and the supported scalar, collection, path, metadata, and
   aggregate expressions have public API execution coverage.
+- `LET` bindings execute sequentially within a clause, reject redeclaration
+  of visible variables, and reject aggregate projections through public API
+  tests.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
   together.
 - Capability errors for unimplemented Cypher 25 backends are covered by public
