@@ -384,8 +384,10 @@ The repository currently has the following completed checkpoints.
   now expose stable capability diagnostics with regression coverage.
 - Schema index and constraint rule codecs reject empty, control-character, and
   duplicate property identifiers before record encoding.
-- `EXPLAIN` now returns a public plan-summary map. `PROFILE` still requires
-  runtime plan statistics.
+- `EXPLAIN` returns a public summary for reads, unions, and writes without
+  executing them. The summary preserves the declared version and settings.
+  `PROFILE` and `USING PERIODIC COMMIT` return capability diagnostics before
+  execution.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend. Structured `SHOW` queries support
   projections, aliases, filtering, and pagination over the columns exposed by

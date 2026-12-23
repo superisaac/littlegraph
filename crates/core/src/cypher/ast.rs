@@ -365,7 +365,13 @@ pub struct QueryOptions {
     pub cypher_version: Option<String>,
     pub explain: bool,
     pub profile: bool,
+    pub periodic_commit: Option<PeriodicCommit>,
     pub settings: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeriodicCommit {
+    pub limit: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

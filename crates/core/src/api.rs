@@ -14,18 +14,18 @@ use crate::cypher::ast::{
     AdminCommand, AngleConversionMode, ComparisonOperator, CreateRelationshipStatement,
     CreateStatement, DeleteStatement, Direction, Expression, ForeachStatement,
     InverseTrigonometricMode, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern,
-    Operand, Pattern, Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement,
-    ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, RowUpdate, SchemaCommand,
-    SetItem, SetStatement, ShowCommand, ShowFilter, Statement, StringOperator, StringSliceMode,
-    TransactionDisjoint, TransactionErrorFallback, TransactionErrorMode, TrigonometricMode,
-    TrimMode,
+    Operand, Pattern, Predicate, Query, QueryOptions, RelationshipPattern, RemoveItem,
+    RemoveStatement, ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, RowUpdate,
+    SchemaCommand, SetItem, SetStatement, ShowCommand, ShowFilter, Statement, StringOperator,
+    StringSliceMode, TransactionDisjoint, TransactionErrorFallback, TransactionErrorMode,
+    TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
     evaluate_write_procedure_invocations, execute, execute_with_rows, pattern_matches,
     project_plan_rows, Binding, Row, WriteProcedureStage,
 };
-use crate::cypher::parser::parse_statement;
+use crate::cypher::parser::parse_statement_with_options;
 use crate::cypher::planner::{plan, plan_output_columns};
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureHandler, ProcedureMode};
 use crate::error::{Error, Result, TransactionErrorKind};
@@ -360,18 +360,19 @@ impl Graph {
     }
 
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
-        let statement = parse_statement(query)?;
-        let is_write = is_write_statement(&statement)?;
+        let (statement, options) = parse_statement_with_options(query)?;
+        let is_write = !(options.explain || options.profile || options.periodic_commit.is_some())
+            && is_write_statement(&statement)?;
         if !is_write
             || matches!(&statement, Statement::Single(query) if !query.transaction_subqueries.is_empty())
         {
             self.backend.refresh_read_view()?;
-            return self.execute_statement(statement, &params);
+            return self.execute_statement(statement, &options, &params);
         }
 
         self.backend
             .begin_transaction(None, None, None, None, None, None)?;
-        match self.execute_statement(statement, &params) {
+        match self.execute_statement(statement, &options, &params) {
             Ok(result) => {
                 self.backend.commit_transaction()?;
                 Ok(result)
@@ -483,7 +484,25 @@ impl Graph {
         }
     }
 
-    fn execute_statement(&mut self, statement: Statement, params: &Params) -> Result<QueryResult> {
+    fn execute_statement(
+        &mut self,
+        statement: Statement,
+        options: &QueryOptions,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        if options.explain {
+            return explain_statement(statement, options);
+        }
+        if options.profile {
+            return Err(Error::UnsupportedQueryFeature(
+                "PROFILE result execution requires runtime plan statistics".to_owned(),
+            ));
+        }
+        if options.periodic_commit.is_some() {
+            return Err(Error::UnsupportedQueryFeature(
+                "USING PERIODIC COMMIT requires a periodic transaction executor".to_owned(),
+            ));
+        }
         if !self.backend.is_writable()
             && !matches!(&statement, Statement::Single(_) | Statement::Union { .. })
         {
@@ -492,23 +511,7 @@ impl Graph {
             ));
         }
         match statement {
-            Statement::Single(query) => {
-                let plan = plan(query)?;
-                if plan.options.explain {
-                    return Ok(QueryResult {
-                        columns: vec!["plan".to_owned()],
-                        rows: vec![Record {
-                            values: vec![Value::Map(plan_summary(&plan))],
-                        }],
-                    });
-                }
-                if plan.options.profile {
-                    return Err(Error::UnsupportedQueryFeature(
-                        "PROFILE result execution requires runtime plan statistics".to_owned(),
-                    ));
-                }
-                self.execute_plan(plan, params)
-            }
+            Statement::Single(query) => self.execute_plan(plan(query)?, params),
             Statement::Create(create) => self.execute_create(create, params),
             Statement::Insert(create) => self.execute_create(create, params),
             Statement::Replace(replace) => self.execute_replace(replace, params),
@@ -1369,12 +1372,13 @@ impl Graph {
     fn execute_controlled_statement(
         &mut self,
         statement: Statement,
+        options: &QueryOptions,
         params: &Params,
         control: QueryControl,
     ) -> Result<QueryResult> {
         debug_assert!(self.query_control.is_none());
         self.query_control = Some(control);
-        let result = self.execute_statement(statement, params);
+        let result = self.execute_statement(statement, options, params);
         self.query_control = None;
         result
     }
@@ -2039,12 +2043,15 @@ impl Transaction<'_> {
             max_query_memory_bytes: self.max_query_memory_bytes,
             query_memory_bytes: Cell::new(0),
         };
-        let result = parse_statement(query).and_then(|statement| {
-            if self.read_only && is_write_statement(&statement)? {
+        let result = parse_statement_with_options(query).and_then(|(statement, options)| {
+            if self.read_only
+                && !(options.explain || options.profile || options.periodic_commit.is_some())
+                && is_write_statement(&statement)?
+            {
                 return Err(Error::AccessMode);
             }
             self.graph
-                .execute_controlled_statement(statement, &params, control)
+                .execute_controlled_statement(statement, &options, &params, control)
         });
         if let Err(error) = &result {
             let kind = match error {
@@ -2824,10 +2831,53 @@ mod transaction_option_tests {
             .expect("EXPLAIN returns a plan summary");
         assert_eq!(explain.columns, ["plan"]);
         assert!(matches!(explain.rows[0].values[0], Value::Map(_)));
+        let write = graph
+            .query(
+                "CYPHER 25 EXPLAIN CREATE (n:ExplainOnly) RETURN n",
+                Params::new(),
+            )
+            .unwrap();
+        let Value::Map(summary) = &write.rows[0].values[0] else {
+            panic!("expected write plan summary");
+        };
+        assert_eq!(summary["operator"], Value::String("CREATE".to_owned()));
+        assert_eq!(summary["cypherVersion"], Value::String("25".to_owned()));
+        assert_eq!(
+            summary["returnColumns"],
+            Value::List(vec![Value::String("n".to_owned())])
+        );
+        let union = graph
+            .query(
+                "EXPLAIN RETURN 1 AS n UNION ALL RETURN 2 AS n",
+                Params::new(),
+            )
+            .unwrap();
+        let Value::Map(summary) = &union.rows[0].values[0] else {
+            panic!("expected union plan summary");
+        };
+        let Value::List(branches) = &summary["branches"] else {
+            panic!("expected union branches");
+        };
+        assert_eq!(branches.len(), 2);
         let profile = graph
-            .query("PROFILE RETURN 1 AS value", Params::new())
+            .query("PROFILE CREATE (:ExplainOnly)", Params::new())
             .expect_err("PROFILE requires runtime statistics");
         assert!(profile.to_string().contains("runtime plan statistics"));
+        let stored = graph
+            .query("MATCH (n) RETURN count(n) AS n", Params::new())
+            .unwrap();
+        assert_eq!(stored.rows[0].values, [Value::Integer(0)]);
+
+        let mut transaction = graph
+            .transaction_with_options(TransactionOptions {
+                read_only: true,
+                ..TransactionOptions::default()
+            })
+            .unwrap();
+        assert!(transaction
+            .query("EXPLAIN CREATE (:ExplainOnly)", Params::new())
+            .is_ok());
+        transaction.rollback().unwrap();
     }
 
     #[test]
@@ -5166,11 +5216,12 @@ mod transaction_option_tests {
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j(&database).unwrap();
-        let statement = parse_statement("MATCH (n) RETURN n").unwrap();
+        let (statement, options) = parse_statement_with_options("MATCH (n) RETURN n").unwrap();
 
         assert!(matches!(
             graph.execute_controlled_statement(
                 statement,
+                &options,
                 &Params::new(),
                 QueryControl {
                     deadline: Some(Instant::now()),
@@ -9798,6 +9849,100 @@ fn transaction_status_value(
     ]))
 }
 
+fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<QueryResult> {
+    let mut summary = match statement {
+        Statement::Single(query) => plan_summary(&plan(query)?),
+        Statement::Union { first, parts } => {
+            let first = plan(first)?;
+            let columns = plan_output_columns(&first);
+            let mut branches = vec![Value::Map(plan_summary(&first))];
+            for part in parts {
+                let branch = plan(part.query)?;
+                let branch_columns = plan_output_columns(&branch);
+                if branch_columns != columns {
+                    return Err(Error::Validation(format!(
+                        "UNION query columns must match: expected {columns:?}, got {branch_columns:?}"
+                    )));
+                }
+                let mut branch_summary = plan_summary(&branch);
+                branch_summary.insert("unionAll".to_owned(), Value::Boolean(part.all));
+                branches.push(Value::Map(branch_summary));
+            }
+            BTreeMap::from([
+                ("operator".to_owned(), Value::String("UNION".to_owned())),
+                ("branches".to_owned(), Value::List(branches)),
+                (
+                    "returnColumns".to_owned(),
+                    Value::List(columns.into_iter().map(Value::String).collect()),
+                ),
+            ])
+        }
+        write => {
+            let (operator, projection) = match &write {
+                Statement::Create(write) => ("CREATE", Some(&write.returns)),
+                Statement::CreateRelationship(write) => ("CREATE", Some(&write.returns)),
+                Statement::Insert(write) => ("INSERT", Some(&write.returns)),
+                Statement::InsertRelationship(write) => ("INSERT", Some(&write.returns)),
+                Statement::Replace(write) => ("REPLACE", Some(&write.returns)),
+                Statement::ReplaceRelationship(write) => ("REPLACE", Some(&write.returns)),
+                Statement::Set(write) => ("SET", Some(&write.returns)),
+                Statement::Foreach(write) => ("FOREACH", Some(&write.returns)),
+                Statement::Delete(write) => (
+                    if write.detach {
+                        "DETACH DELETE"
+                    } else {
+                        "DELETE"
+                    },
+                    None,
+                ),
+                Statement::Remove(write) => ("REMOVE", Some(&write.returns)),
+                Statement::Merge(
+                    MergeStatement::Node { returns, .. }
+                    | MergeStatement::Relationship { returns, .. },
+                ) => ("MERGE", Some(returns)),
+                Statement::Single(_) | Statement::Union { .. } => {
+                    unreachable!("query matched above")
+                }
+            };
+            let columns = match projection {
+                Some(ReturnProjection::Star) => vec![Value::String("*".to_owned())],
+                Some(ReturnProjection::Items(items)) => items
+                    .iter()
+                    .map(|item| Value::String(crate::cypher::planner::return_column(item)))
+                    .collect(),
+                None => Vec::new(),
+            };
+            BTreeMap::from([
+                ("operator".to_owned(), Value::String(operator.to_owned())),
+                ("returnColumns".to_owned(), Value::List(columns)),
+            ])
+        }
+    };
+    summary.insert(
+        "cypherVersion".to_owned(),
+        options
+            .cypher_version
+            .as_ref()
+            .map_or(Value::Null, |version| Value::String(version.clone())),
+    );
+    summary.insert(
+        "settings".to_owned(),
+        Value::Map(
+            options
+                .settings
+                .iter()
+                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                .collect(),
+        ),
+    );
+    Ok(QueryResult {
+        columns: vec!["plan".to_owned()],
+        rows: vec![Record {
+            values: vec![Value::Map(summary)],
+        }],
+    })
+}
+
 fn plan_summary(plan: &crate::cypher::planner::Plan) -> BTreeMap<String, Value> {
     BTreeMap::from([
         (
@@ -9813,9 +9958,9 @@ fn plan_summary(plan: &crate::cypher::planner::Plan) -> BTreeMap<String, Value> 
         (
             "returnColumns".to_owned(),
             Value::List(
-                plan.returns
-                    .iter()
-                    .map(|item| Value::String(format!("{:?}", item.alias)))
+                plan_output_columns(plan)
+                    .into_iter()
+                    .map(Value::String)
                     .collect(),
             ),
         ),

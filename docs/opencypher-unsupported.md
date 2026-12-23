@@ -11,8 +11,10 @@ the [version manifest](compatibility/cypher25-version-manifest.toml).
 
 ## Query Composition
 
-`EXPLAIN` returns a stable plan-summary map through the public query API.
-`PROFILE` remains unsupported until runtime plan statistics are exposed.
+`EXPLAIN` returns a plan-summary map through the public query API. Write
+summaries identify the operation and projected columns. `PROFILE` requires
+runtime plan statistics, and `USING PERIODIC COMMIT` requires a separate
+periodic transaction executor. Both return capability errors before execution.
 
 `LET` bindings execute sequentially within a clause, preserve existing
 variables, reject duplicate or already-visible bindings, and reject aggregate

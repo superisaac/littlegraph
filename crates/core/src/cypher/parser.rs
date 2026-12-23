@@ -193,26 +193,31 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
     Ok(Cow::Owned(output))
 }
 
+#[cfg(test)]
 pub fn parse_statement(input: &str) -> Result<Statement> {
+    parse_statement_with_options(input).map(|(statement, _)| statement)
+}
+
+pub(crate) fn parse_statement_with_options(input: &str) -> Result<(Statement, QueryOptions)> {
     let input = normalize_quantified_paths(input)?;
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
-    if query
-        .clauses
-        .iter()
-        .any(|clause| matches!(clause, Clause::Next))
-    {
-        let built = build_query_from_clauses_with_options(query.clauses, options, false, true)?;
+    let statement = build_query_statement(query.clauses, &options)?;
+    Ok((statement, options))
+}
+
+fn build_query_statement(clauses: Vec<Clause>, options: &QueryOptions) -> Result<Statement> {
+    if clauses.iter().any(|clause| matches!(clause, Clause::Next)) {
+        let built = build_query_from_clauses_with_options(clauses, options.clone(), false, true)?;
         return Ok(Statement::Single(built));
     }
-    if query
-        .clauses
+    if clauses
         .iter()
         .any(|clause| matches!(clause, Clause::Union(_)))
     {
         let mut segments: Vec<Vec<Clause>> = vec![Vec::new()];
         let mut union_all = Vec::new();
-        for clause in query.clauses {
+        for clause in clauses {
             if let Clause::Union(union) = clause {
                 union_all.push(union.all);
                 segments.push(Vec::new());
@@ -245,7 +250,7 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
             .collect();
         return Ok(Statement::Union { first, parts });
     }
-    build_statement(query.clauses, options)
+    build_statement(clauses, options.clone())
 }
 
 #[allow(dead_code)]
@@ -1681,7 +1686,10 @@ fn convert_query_options(options: &[cypher_rs_zk::QueryOption]) -> Result<QueryO
                 converted.cypher_version = version.clone();
                 converted.settings.extend(settings.iter().cloned());
             }
-            cypher_rs_zk::QueryOption::UsingPeriodicCommit { .. } => {}
+            cypher_rs_zk::QueryOption::UsingPeriodicCommit { limit } => {
+                converted.periodic_commit =
+                    Some(crate::cypher::ast::PeriodicCommit { limit: *limit });
+            }
         }
     }
     Ok(converted)
