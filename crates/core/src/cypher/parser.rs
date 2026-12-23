@@ -112,6 +112,18 @@ pub fn parse_query(input: &str) -> Result<Query> {
 }
 
 fn build_query_from_clauses(clauses: Vec<Clause>, options: QueryOptions) -> Result<Query> {
+    build_query_from_clauses_with_options(clauses, options, false)
+}
+
+fn build_subquery_expression_query(clauses: Vec<Clause>) -> Result<Query> {
+    build_query_from_clauses_with_options(clauses, QueryOptions::default(), true)
+}
+
+fn build_query_from_clauses_with_options(
+    clauses: Vec<Clause>,
+    options: QueryOptions,
+    allow_missing_return: bool,
+) -> Result<Query> {
     if clauses.iter().any(|clause| matches!(clause, Clause::Next)) {
         let mut segments = vec![Vec::new()];
         for clause in clauses {
@@ -123,14 +135,24 @@ fn build_query_from_clauses(clauses: Vec<Clause>, options: QueryOptions) -> Resu
         }
         let mut parsed = segments
             .into_iter()
-            .map(|clauses| QueryBuilder::default().build_with_options(clauses, options.clone()))
+            .map(|clauses| {
+                let builder = QueryBuilder {
+                    allow_missing_return,
+                    ..QueryBuilder::default()
+                };
+                builder.build_with_options(clauses, options.clone())
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut first = parsed.remove(0);
         first.next = true;
         first.next_segments = parsed;
         return Ok(first);
     }
-    QueryBuilder::default().build_with_options(clauses, options)
+    let builder = QueryBuilder {
+        allow_missing_return,
+        ..QueryBuilder::default()
+    };
+    builder.build_with_options(clauses, options)
 }
 
 fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
@@ -739,6 +761,7 @@ enum PredicateTarget {
 #[derive(Default)]
 struct QueryBuilder {
     options: QueryOptions,
+    allow_missing_return: bool,
     scope: Scope,
     initial_matches: Vec<MatchClause>,
     unwinds: Vec<UnwindClause>,
@@ -796,6 +819,7 @@ impl QueryBuilder {
 
         let implicit_return = self.returns.is_none();
         if implicit_return
+            && !self.allow_missing_return
             && self.procedure_calls.is_empty()
             && self.post_with_procedure_calls.is_empty()
             && self.post_second_with_procedure_calls.is_empty()
@@ -1916,28 +1940,15 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Count,
             clauses,
-        } => {
-            let mut matches = Vec::new();
-            for clause in clauses {
-                match clause {
-                    Clause::Match(clause) => matches.push(convert_match(clause)?),
-                    Clause::Where(expression) => {
-                        let predicate = convert_predicate(expression)?;
-                        let target = matches.last_mut().ok_or_else(|| {
-                            Error::Parse("COUNT WHERE requires MATCH".to_string())
-                        })?;
-                        target.predicate = Some(predicate);
-                    }
-                    Clause::Return(_) => {}
-                    _ => {
-                        return Err(Error::UnsupportedQueryFeature(
-                            "COUNT subquery clause".to_string(),
-                        ))
-                    }
-                }
-            }
-            Ok(Expression::CountSubquery(matches))
-        }
+        } => Ok(Expression::CountSubquery(Box::new(
+            build_subquery_expression_query(clauses)?,
+        ))),
+        Expr::Subquery {
+            kind: cypher_rs_zk::SubqueryExprKind::Exists,
+            clauses,
+        } => Ok(Expression::Predicate(Box::new(Predicate::ExistsSubquery(
+            Box::new(build_subquery_expression_query(clauses)?),
+        )))),
         Expr::Variable(variable) => Ok(Expression::Operand(Operand::Variable(variable))),
         Expr::Param(parameter) => Ok(Expression::Parameter(parameter)),
         Expr::ListComprehension {
@@ -2347,27 +2358,9 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Exists,
             clauses,
-        } => {
-            let mut matches = Vec::new();
-            for clause in clauses {
-                match clause {
-                    Clause::Match(clause) => matches.push(convert_match(clause)?),
-                    Clause::Where(expression) => {
-                        let predicate = convert_predicate(expression)?;
-                        let target = matches.last_mut().ok_or_else(|| {
-                            Error::Parse("EXISTS WHERE requires MATCH".to_string())
-                        })?;
-                        target.predicate = Some(predicate);
-                    }
-                    _ => {
-                        return Err(Error::UnsupportedQueryFeature(
-                            "EXISTS subquery clause".to_string(),
-                        ))
-                    }
-                }
-            }
-            Ok(Predicate::ExistsSubquery(matches))
-        }
+        } => Ok(Predicate::ExistsSubquery(Box::new(
+            build_subquery_expression_query(clauses)?,
+        ))),
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Count,
             ..

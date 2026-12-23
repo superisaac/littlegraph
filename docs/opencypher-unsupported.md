@@ -31,8 +31,10 @@ boundary.
 `USE 'neo4j'` is executable for the embedded database. Other graph names and
 dynamic graph expressions return explicit validation or capability errors.
 
-`COUNT { ... }` subquery expressions execute against the current row for the
-supported match-only subquery form.
+`EXISTS { ... }` and `COUNT { ... }` subquery expressions execute supported
+read query bodies against the current row, including correlated outer
+bindings, `WITH`, `SKIP`, `LIMIT`, nested subquery expressions, and omitted
+final `RETURN` clauses. Inner bindings remain isolated from the outer scope.
 
 `LOAD CSV` supports local files and HTTP URLs with list rows or header maps.
 HTTPS URLs require a TLS HTTP client backend. `START` supports node and

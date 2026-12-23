@@ -12,8 +12,9 @@ use crate::api::{Params, QueryResult, Record};
 use crate::cypher::ast::{
     AngleConversionMode, ComparisonOperator, Direction, Expression, InverseTrigonometricMode,
     ListPredicateMode, MatchClause, NodePattern, Operand, OrderDirection, OrderItem, Pattern,
-    Predicate, PropertyPredicate, RelationshipPattern, ReturnExpression, ReturnItem, RoundingMode,
-    RowCount, ShortestPathMode, StringOperator, StringSliceMode, TrigonometricMode, TrimMode,
+    Predicate, PropertyPredicate, Query, RelationshipPattern, ReturnExpression, ReturnItem,
+    RoundingMode, RowCount, ShortestPathMode, StringOperator, StringSliceMode, TrigonometricMode,
+    TrimMode,
 };
 use crate::cypher::planner::Plan;
 use crate::cypher::procedure::{
@@ -1852,17 +1853,7 @@ fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> 
             validate_expression_parameter_refs(expression, params)
         }
         Predicate::Exists(operand) => validate_operand_parameter_refs(operand, params),
-        Predicate::ExistsSubquery(matches) => {
-            for clause in matches {
-                for pattern in &clause.patterns {
-                    validate_params(pattern, params)?;
-                }
-                if let Some(predicate) = &clause.predicate {
-                    validate_predicate_parameter_refs(predicate, params)?;
-                }
-            }
-            Ok(())
-        }
+        Predicate::ExistsSubquery(_) => Ok(()),
         Predicate::Boolean(expression) => validate_expression_parameter_refs(expression, params),
     }
 }
@@ -2771,12 +2762,8 @@ pub(crate) fn evaluate_row_expression(
 ) -> Result<Value> {
     storage.check_query_control()?;
     match expression {
-        Expression::CountSubquery(matches) => {
-            let mut rows = vec![row.clone()];
-            for clause in matches {
-                rows = apply_match_clause(storage, params, rows, clause)?;
-            }
-            Ok(Value::Integer(rows.len() as i64))
+        Expression::CountSubquery(query) => {
+            evaluate_count_query(storage, row, query, params).map(Value::Integer)
         }
         Expression::Literal(value) => Ok(value.clone()),
         Expression::Parameter(name) => params
@@ -3944,21 +3931,46 @@ fn evaluate_predicate(
     }
 }
 
+fn evaluate_subquery_query(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    query: &Query,
+    params: &Params,
+) -> Result<QueryResult> {
+    let bindings = row.keys().cloned().collect::<Vec<_>>();
+    let plan = crate::cypher::planner::plan_subquery_expression(query.clone(), &bindings)?;
+    execute_with_rows(storage, plan, params, vec![row.clone()])
+}
+
+pub(crate) fn evaluate_count_query(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    query: &Query,
+    params: &Params,
+) -> Result<i64> {
+    Ok(evaluate_subquery_query(storage, row, query, params)?
+        .rows
+        .len() as i64)
+}
+
+pub(crate) fn evaluate_exists_query(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    query: &Query,
+    params: &Params,
+) -> Result<bool> {
+    Ok(!evaluate_subquery_query(storage, row, query, params)?
+        .rows
+        .is_empty())
+}
+
 fn evaluate_exists_subquery(
     storage: &dyn StorageInterface,
     row: &Row,
-    matches: &[MatchClause],
+    query: &Query,
     params: &Params,
 ) -> Result<bool> {
-    let mut rows = vec![row.clone()];
-    for clause in matches {
-        rows = apply_match_clause(storage, params, rows, clause)?;
-        if rows.is_empty() {
-            return Ok(false);
-        }
-    }
-
-    Ok(!rows.is_empty())
+    evaluate_exists_query(storage, row, query, params)
 }
 
 fn evaluate_pattern_predicate(

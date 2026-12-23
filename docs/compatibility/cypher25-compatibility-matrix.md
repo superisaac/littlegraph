@@ -17,7 +17,8 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
 | `CALL { ... }` | yes | yes | ordinary and optional scopes | procedure/query executor | partial | `optional_call_subquery_preserves_outer_rows` |
 | `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, retry/error/status syntax, expression-key `DISJOINT BY` | transaction executor | partial | `transaction_subquery_executes_supported_read_body` |
-| `COUNT { ... }` | yes | yes | supported match-only form | row executor | partial | count public API tests |
+| `EXISTS { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
+| `COUNT { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `LOAD CSV` local file / HTTP URL | yes | yes | list rows and header maps | filesystem / HTTP reader | executable subset | local and HTTP API tests |
 | `LOAD CSV` HTTPS URL | yes | yes | no | TLS HTTP client unavailable | unsupported | stable capability diagnostic and API test |
 | `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |

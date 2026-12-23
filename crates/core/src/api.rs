@@ -19,8 +19,9 @@ use crate::cypher::ast::{
     SetStatement, Statement, StringOperator, StringSliceMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
-    evaluate_row_expression, evaluate_write_procedure_invocations, execute, execute_with_rows,
-    pattern_matches, Binding, Row, WriteProcedureStage,
+    evaluate_count_query, evaluate_exists_query, evaluate_row_expression,
+    evaluate_write_procedure_invocations, execute, execute_with_rows, pattern_matches, Binding,
+    Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::{plan, plan_output_columns};
@@ -3116,6 +3117,115 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn subquery_expressions_execute_supported_read_queries() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for id in 1..=3 {
+            graph
+                .query(&format!("CREATE (:ExprItem {{id: {id}}})"), Params::new())
+                .unwrap();
+        }
+
+        let exists = graph
+            .query(
+                "CYPHER 25 RETURN \
+                 EXISTS { MATCH (n:ExprItem) RETURN n } AS present, \
+                 EXISTS { MATCH (n:Missing) RETURN n } AS absent, \
+                 EXISTS { RETURN 1 } AS unit",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            exists.rows[0].values,
+            [
+                Value::Boolean(true),
+                Value::Boolean(false),
+                Value::Boolean(true)
+            ]
+        );
+
+        let count = graph
+            .query(
+                "CYPHER 25 RETURN \
+                 COUNT { MATCH (n:ExprItem) RETURN n } AS total, \
+                 COUNT { UNWIND [1, 2, 3] AS x RETURN x SKIP 1 LIMIT 1 } AS sliced, \
+                 COUNT { UNWIND [1, 2, 3] AS x WITH x WHERE x > 1 RETURN x } AS filtered",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            count.rows[0].values,
+            [Value::Integer(3), Value::Integer(1), Value::Integer(2)]
+        );
+
+        let correlated = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 4] AS seed \
+                 RETURN seed, EXISTS { \
+                     MATCH (n:ExprItem) WHERE n.id = seed RETURN n \
+                 } AS found",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(correlated.rows.len(), 2);
+        assert_eq!(
+            correlated.rows[0].values,
+            [Value::Integer(1), Value::Boolean(true)]
+        );
+        assert_eq!(
+            correlated.rows[1].values,
+            [Value::Integer(4), Value::Boolean(false)]
+        );
+
+        let missing_return = graph
+            .query(
+                "CYPHER 25 RETURN \
+                 EXISTS { MATCH (n:ExprItem) } AS present, \
+                 COUNT { MATCH (n:ExprItem) } AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            missing_return.rows[0].values,
+            [Value::Boolean(true), Value::Integer(3)]
+        );
+
+        let nested = graph
+            .query(
+                "CYPHER 25 RETURN COUNT { \
+                     MATCH (n:ExprItem) \
+                     WHERE EXISTS { \
+                         MATCH (m:ExprItem) WHERE m.id = n.id RETURN m \
+                     } \
+                     RETURN n \
+                 } AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(nested.rows[0].values, [Value::Integer(3)]);
+
+        let write_count = graph
+            .query(
+                "CYPHER 25 MATCH (n:ExprItem {id: 1}) \
+                 SET n.total = COUNT { MATCH (m:ExprItem) RETURN m } \
+                 RETURN n.total AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(write_count.rows[0].values, [Value::Integer(3)]);
+
+        let isolated = graph
+            .query(
+                "CYPHER 25 RETURN EXISTS { MATCH (inner) RETURN inner }, inner",
+                Params::new(),
+            )
+            .expect_err("subquery expression bindings must not leak");
+        assert!(isolated.to_string().contains("inner"));
+    }
+
+    #[test]
     fn load_csv_reads_rows_and_headers_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -4978,33 +5088,7 @@ fn collect_predicate_variables(predicate: &Predicate, variables: &mut BTreeSet<S
         }
         Predicate::Boolean(expression) => collect_expression_variables_inner(expression, variables),
         Predicate::Exists(operand) => collect_operand_variables(operand, variables),
-        Predicate::ExistsSubquery(matches) => {
-            for clause in matches {
-                for pattern in &clause.patterns {
-                    collect_pattern_variables(pattern, variables);
-                }
-                if let Some(predicate) = &clause.predicate {
-                    collect_predicate_variables(predicate, variables);
-                }
-            }
-        }
-    }
-}
-
-fn collect_pattern_variables(
-    pattern: &crate::cypher::ast::Pattern,
-    variables: &mut BTreeSet<String>,
-) {
-    if let Some(variable) = &pattern.start.variable {
-        variables.insert(variable.clone());
-    }
-    for chain in &pattern.chains {
-        if let Some(variable) = &chain.relationship.variable {
-            variables.insert(variable.clone());
-        }
-        if let Some(variable) = &chain.node.variable {
-            variables.insert(variable.clone());
-        }
+        Predicate::ExistsSubquery(_) => {}
     }
 }
 
@@ -6212,6 +6296,9 @@ fn evaluate_write_expression(expression: &Expression, params: &Params) -> Result
 
             evaluate_write_expression(else_expression, params)
         }
+        Expression::CountSubquery(_) => Err(Error::UnsupportedQueryFeature(
+            "COUNT subquery requires row execution context".to_string(),
+        )),
         Expression::Predicate(predicate) => {
             evaluate_contextless_write_predicate(predicate, params).map(Value::Boolean)
         }
@@ -6631,6 +6718,10 @@ fn evaluate_write_expression_with_entities(
             }
 
             evaluate_write_expression_with_entities(storage, ids, else_expression, params)
+        }
+        Expression::CountSubquery(query) => {
+            let row = write_entity_row(ids);
+            evaluate_count_query(storage, &row, query, params).map(Value::Integer)
         }
         Expression::Predicate(predicate) => {
             evaluate_write_predicate(storage, ids, predicate, params).map(Value::Boolean)
@@ -7088,14 +7179,8 @@ fn evaluate_write_predicate(
     }
 }
 
-fn evaluate_write_pattern_predicate(
-    storage: &dyn StorageInterface,
-    ids: &BTreeMap<String, EntityId>,
-    pattern: &Pattern,
-    params: &Params,
-) -> Result<bool> {
-    let row = ids
-        .iter()
+fn write_entity_row(ids: &BTreeMap<String, EntityId>) -> Row {
+    ids.iter()
         .map(|(variable, entity)| {
             let binding = match entity {
                 EntityId::Node(id) => Binding::Node(*id),
@@ -7103,40 +7188,27 @@ fn evaluate_write_pattern_predicate(
             };
             (variable.clone(), binding)
         })
-        .collect::<Row>();
+        .collect::<Row>()
+}
+
+fn evaluate_write_pattern_predicate(
+    storage: &dyn StorageInterface,
+    ids: &BTreeMap<String, EntityId>,
+    pattern: &Pattern,
+    params: &Params,
+) -> Result<bool> {
+    let row = write_entity_row(ids);
     pattern_matches(storage, &row, pattern, params)
 }
 
 fn evaluate_write_exists_subquery(
     storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
-    matches: &[MatchClause],
+    query: &Query,
     params: &Params,
 ) -> Result<bool> {
-    for clause in matches {
-        if clause.optional_match {
-            return Err(Error::UnsupportedQueryFeature(
-                "write expressions do not support OPTIONAL MATCH in EXISTS subqueries".to_string(),
-            ));
-        }
-
-        let mut patterns = Vec::with_capacity(1 + clause.patterns.len());
-        patterns.push(&clause.pattern);
-        patterns.extend(clause.patterns.iter());
-        for pattern in patterns {
-            if !evaluate_write_pattern_predicate(storage, ids, pattern, params)? {
-                return Ok(false);
-            }
-        }
-
-        if let Some(predicate) = &clause.predicate {
-            if !evaluate_write_predicate(storage, ids, predicate, params)? {
-                return Ok(false);
-            }
-        }
-    }
-
-    Ok(!matches.is_empty())
+    let row = write_entity_row(ids);
+    evaluate_exists_query(storage, &row, query, params)
 }
 
 fn write_optional_node_binding(

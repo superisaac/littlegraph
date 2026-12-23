@@ -545,7 +545,7 @@ pub enum Expression {
         else_expression: Box<Expression>,
     },
     Predicate(Box<Predicate>),
-    CountSubquery(Vec<MatchClause>),
+    CountSubquery(Box<Query>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -640,7 +640,7 @@ pub enum Predicate {
     IsNull(Expression),
     IsNotNull(Expression),
     Exists(Operand),
-    ExistsSubquery(Vec<MatchClause>),
+    ExistsSubquery(Box<Query>),
     Boolean(Expression),
 }
 

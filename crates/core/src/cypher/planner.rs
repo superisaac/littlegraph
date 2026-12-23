@@ -213,6 +213,10 @@ pub(crate) fn plan_with_bindings(query: Query, bindings: &[String]) -> Result<Pl
     plan_with_external_bindings(query, bindings, &[])
 }
 
+pub(crate) fn plan_subquery_expression(query: Query, bindings: &[String]) -> Result<Plan> {
+    plan_with_external_bindings(query, bindings, bindings)
+}
+
 fn plan_with_external_bindings(
     query: Query,
     external_bindings: &[String],
@@ -2193,18 +2197,14 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
             validate_expression(expression, bound_variables)
         }
         Predicate::Exists(operand) => validate_operand(operand, bound_variables),
-        Predicate::ExistsSubquery(matches) => validate_exists_subquery(matches, bound_variables),
+        Predicate::ExistsSubquery(query) => validate_subquery_expression(query, bound_variables),
         Predicate::Boolean(expression) => validate_expression(expression, bound_variables),
     }
 }
 
-fn validate_exists_subquery(matches: &[MatchClause], bound_variables: &[String]) -> Result<()> {
-    let bindings = bound_variables
-        .iter()
-        .cloned()
-        .map(|variable| (variable, BindingKind::Node))
-        .collect();
-    validate_match_predicates_from(matches, bound_variables.to_vec(), bindings)
+fn validate_subquery_expression(query: &Query, bound_variables: &[String]) -> Result<()> {
+    plan_subquery_expression(query.clone(), bound_variables)?;
+    Ok(())
 }
 
 fn validate_pattern_predicate(pattern: &Pattern, bound_variables: &[String]) -> Result<()> {
@@ -2497,7 +2497,10 @@ fn validate_expression(
         crate::cypher::ast::Expression::Predicate(predicate) => {
             validate_predicate(predicate, bound_variables)
         }
-        crate::cypher::ast::Expression::CountSubquery(_) => Ok(()),
+        crate::cypher::ast::Expression::CountSubquery(query) => {
+            plan_subquery_expression((**query).clone(), bound_variables)?;
+            Ok(())
+        }
     }
 }
 

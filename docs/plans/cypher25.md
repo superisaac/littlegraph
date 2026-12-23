@@ -342,7 +342,9 @@ The repository currently has the following completed checkpoints.
 - Node and relationship `INSERT` use the existing create backends. Node and
   relationship `REPLACE` retain distinct statement variants and currently use
   the same graph-pattern materialization backend.
-- `COUNT { ... }` executes in row context and is covered by public API tests.
+- `EXISTS { ... }` and `COUNT { ... }` execute supported read query bodies in
+  row context, including correlated outer bindings, `WITH`, pagination, nested
+  subquery expressions, and omitted final `RETURN` clauses.
 - `LOAD CSV` supports local files with list rows and header maps.
 - `LOAD CSV` supports local files and HTTP URLs with list rows and header maps.
 - `START` supports node and relationship `ALL` and numeric ID lookups.

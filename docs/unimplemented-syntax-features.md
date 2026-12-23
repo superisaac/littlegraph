@@ -32,7 +32,9 @@ The public parser adapter supports:
 - scalar literals, parameters, lists, maps, variable/property references,
   arithmetic, list and pattern comprehensions, collection predicates,
   `CASE`, dynamic property access, aggregate projections, graph metadata
-  functions, string and numeric functions, and `elementId(node_or_relationship)`.
+  functions, string and numeric functions, and `elementId(node_or_relationship)`;
+- `EXISTS { ... }` and `COUNT { ... }` subquery expressions over supported read
+  query bodies, including correlated outer bindings and nested subqueries.
 
 `START` index lookups, remote `LOAD CSV` URLs, and quantified path patterns
 have explicit support boundaries. Pattern predicates use the shared matcher,
