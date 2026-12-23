@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ import littlegraph
 
 
 def test_import_exports_version() -> None:
-    assert littlegraph.__version__ == "0.2.0"
+    assert littlegraph.__version__ == version("littlegraph")
     assert littlegraph.Database.__module__ == "littlegraph._littlegraph"
 
 
