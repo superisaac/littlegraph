@@ -369,7 +369,9 @@ The repository currently has the following completed checkpoints.
 - Ordinary, optional, and transaction subqueries reject duplicate named output
   columns.
 - Simple quantified path groups support bounded and open quantifiers (`+`,
-  `*`, `{n}`, `{n,m}`, `{n,}`, `{,m}`) and relationship direction.
+  `*`, `{n}`, `{n,m}`, `{n,}`, `{,m}`) and relationship direction. The adapter
+  preserves quoted text and comments when converting those groups. `REMOVE`
+  targets come from the dependency AST, including quoted properties and labels.
 - Neo4j node property-existence constraint maps have deterministic codec
   coverage, while constraint dispatch and physical mutation remain pending.
 - Concurrent transaction status rows are column-aligned across all worker

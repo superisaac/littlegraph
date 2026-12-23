@@ -22,7 +22,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `LOAD CSV` local file / HTTP URL | yes | yes | list rows and header maps | filesystem / HTTP reader | executable subset | local and HTTP API tests |
 | `LOAD CSV` HTTPS URL | yes | yes | no | TLS HTTP client unavailable | unsupported | stable capability diagnostic and API test |
 | `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |
-| simple quantified relationship groups | yes | yes | normalized variable-length matcher with bounds, `+`/`*`, and direction | record matcher | executable subset | `quantified_path_pattern_executes_through_public_api` |
+| simple quantified relationship groups | yes | yes | normalized variable-length matcher with bounds, `+`/`*`, direction, and anonymous patterns | record matcher | executable subset | `quantified_path_pattern_executes_through_public_api`, `quoted_and_commented_path_syntax_is_not_rewritten` |
 | repeatable elements with independent bindings | partial | no | no | none | unsupported | stable unsupported-feature boundary |
 | variable-length paths | yes | yes | supported forms | record matcher | partial | parser/executor path tests |
 | pattern predicates | yes | yes | multi-hop and supported variable-length forms | shared record matcher | executable subset | pattern predicate API tests |
@@ -30,6 +30,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | temporal/spatial/vector constructors | yes | yes | tagged value-map construction | query value executor | executable subset | temporal/spatial/vector API test |
 | `INSERT` | yes | yes | create-like materialization | create backend | executable subset | insert API tests |
 | `REPLACE` | yes | yes | create-like materialization as a parser extension | create backend | executable subset | replace API tests; the Neo4j 2026.11.0 Cypher 25 grammar has no graph-pattern `REPLACE` clause |
+| `REMOVE` | yes | yes | matched properties and labels, including quoted identifiers | record writer | executable subset | `parses_remove_targets_using_the_dependency_ast`, storage write tests |
 | multiple write clauses | parse boundary | no | no | none | unsupported | stable unsupported-write diagnostic |
 | schema index syntax | yes | yes | named range indexes with existence modifiers | schema mutation hook | executable subset | schema dispatch and reopen tests |
 | schema physical mutation | yes | yes | non-unique range indexes with create/drop, rollback, and same-transaction metadata visibility; existence constraint map codec and stable parser boundary | Neo4j record schema writer | executable subset | schema command reopen, rollback, visibility, and schema codec/parser tests |

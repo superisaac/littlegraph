@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -27,25 +29,85 @@ use crate::cypher::ast::{
 use crate::error::{Error, Result};
 use crate::value::Value;
 
-fn normalize_quantified_paths(input: &str) -> Result<String> {
-    let pattern = Regex::new(
-        r"\(\(([^()]*)\)\s*(<-|-)\s*\[([^\]]*)\]\s*(->|-)\s*\(([^()]*)\)\)\s*(\{[^}]*\}|[+*])",
-    )
-    .expect("quantified path regex");
-    let mut output = input.to_owned();
-    while let Some(captures) = pattern.captures(&output) {
-        let whole = captures.get(0).expect("quantified path match");
-        let start = captures.get(1).map_or("", |value| value.as_str()).trim();
-        let left = captures.get(2).map_or("", |value| value.as_str());
-        let relationship = captures.get(3).map_or("", |value| value.as_str()).trim();
-        let right = captures.get(4).map_or("", |value| value.as_str());
-        let end = captures.get(5).map_or("", |value| value.as_str()).trim();
-        let quantifier = captures.get(6).map_or("", |value| value.as_str()).trim();
-        if start.is_empty() || end.is_empty() || relationship.is_empty() {
-            return Err(Error::UnsupportedQueryFeature(
-                "quantified path requires a simple node and relationship group".to_owned(),
-            ));
+// Preserve byte offsets so captures over the mask can be copied from the input.
+fn mask_quoted_text_and_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut start = 0;
+    while let Some(&byte) = bytes.get(start) {
+        let mut end = start + 1;
+        match byte {
+            b'\'' | b'"' | b'`' => {
+                while let Some(&next) = bytes.get(end) {
+                    end += 1;
+                    if next == byte {
+                        if byte == b'`' && bytes.get(end) == Some(&b'`') {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    } else if byte != b'`' && next == b'\\' && end < bytes.len() {
+                        end += 1;
+                    }
+                }
+            }
+            b'/' if bytes.get(end) == Some(&b'/') => {
+                while bytes
+                    .get(end)
+                    .is_some_and(|next| !matches!(next, b'\n' | b'\r'))
+                {
+                    end += 1;
+                }
+            }
+            b'/' if bytes.get(end) == Some(&b'*') => {
+                let content = end + 1;
+                end = bytes[content..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| content + offset + 2);
+            }
+            _ => {
+                start = end;
+                continue;
+            }
         }
+        masked[start..end].fill(b' ');
+        start = end;
+    }
+    String::from_utf8(masked).expect("mask preserves UTF-8 byte boundaries")
+}
+
+fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
+    static QUANTIFIED_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\(\s*\(([^()]*)\)\s*(<-|-)\s*(?:\[([^\]]*)\]\s*)?(->|-)\s*\(([^()]*)\)\s*\)\s*(\{[^}]*\}|[+*])",
+        )
+        .expect("quantified path regex")
+    });
+    if !input.contains(['{', '+', '*']) {
+        return Ok(Cow::Borrowed(input));
+    }
+    let mask = mask_quoted_text_and_comments(input);
+    let mut output = String::new();
+    let mut copied_until = 0;
+    for captures in QUANTIFIED_GROUP.captures_iter(&mask) {
+        let whole = captures.get(0).expect("quantified path match");
+        let capture = |index| {
+            captures
+                .get(index)
+                .map_or("", |value| &input[value.range()])
+                .trim()
+        };
+        let start = capture(1);
+        let left = capture(2);
+        let relationship = capture(3);
+        let right = capture(4);
+        let end = capture(5);
+        let quantifier = captures
+            .get(6)
+            .expect("quantified path bounds")
+            .as_str()
+            .trim();
         let (min, max) = match quantifier {
             "+" => (Some(1), None),
             "*" => (Some(0), None),
@@ -120,17 +182,19 @@ fn normalize_quantified_paths(input: &str) -> Result<String> {
             "({start}){}[{relationship}*{range}]{}({end})",
             direction.0, direction.1
         );
-        output.replace_range(whole.range(), &replacement);
+        output.push_str(&input[copied_until..whole.start()]);
+        output.push_str(&replacement);
+        copied_until = whole.end();
     }
-    Ok(output)
+    if copied_until == 0 {
+        return Ok(Cow::Borrowed(input));
+    }
+    output.push_str(&input[copied_until..]);
+    Ok(Cow::Owned(output))
 }
 
 pub fn parse_statement(input: &str) -> Result<Statement> {
     let input = normalize_quantified_paths(input)?;
-    if find_top_level_keyword(&input, "REMOVE").is_some() {
-        return parse_remove_statement(&input).map(Statement::Remove);
-    }
-
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
     if query
@@ -251,6 +315,7 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
                     | Clause::Replace(_)
                     | Clause::Merge(_)
                     | Clause::Set(_)
+                    | Clause::Remove(_)
                     | Clause::Delete(_)
                     | Clause::Foreach(_)
             )
@@ -295,6 +360,23 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
         Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
         Clause::Set(set) => build_set_statement(matches, set, trailing),
         Clause::Foreach(foreach) => build_foreach_statement(matches, foreach, trailing),
+        Clause::Remove(remove) => {
+            if matches.is_empty() {
+                return Err(Error::UnsupportedWriteQuery(
+                    "REMOVE without MATCH".to_owned(),
+                ));
+            }
+            let items = remove
+                .items
+                .into_iter()
+                .map(convert_remove_item)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Statement::Remove(RemoveStatement {
+                matches,
+                items,
+                returns: convert_write_return(trailing)?,
+            }))
+        }
         Clause::Delete(delete) => build_delete_statement(matches, delete, trailing),
         _ => unreachable!(),
     }
@@ -832,169 +914,23 @@ fn convert_set_item(item: CypherSetItem) -> Result<SetItem> {
     }
 }
 
-fn parse_remove_statement(input: &str) -> Result<RemoveStatement> {
-    let remove_index = find_top_level_keyword(input, "REMOVE")
-        .ok_or_else(|| Error::Parse("REMOVE clause is missing".to_string()))?;
-    let prefix = input[..remove_index].trim();
-    let remove_tail = input[remove_index + "REMOVE".len()..].trim();
-    let return_index = find_top_level_keyword(remove_tail, "RETURN");
-    let (item_text, return_text) = match return_index {
-        Some(index) => (remove_tail[..index].trim(), Some(&remove_tail[index..])),
-        None => (remove_tail, None),
-    };
-    if prefix.is_empty() {
-        return Err(Error::UnsupportedWriteQuery(
-            "REMOVE without MATCH".to_string(),
-        ));
-    }
-    if item_text.is_empty() {
-        return Err(Error::Parse("REMOVE clause has no items".to_string()));
-    }
-
-    let query = cypher_rs_zk::parse(prefix).map_err(|error| Error::Parse(error.to_string()))?;
-    let matches = convert_write_prefix(query.clauses)?;
-    if matches.is_empty() {
-        return Err(Error::UnsupportedWriteQuery(
-            "REMOVE without MATCH".to_string(),
-        ));
-    }
-    let items = split_top_level(item_text, ',')
-        .into_iter()
-        .map(convert_remove_item)
-        .collect::<Result<Vec<_>>>()?;
-    let returns = match return_text {
-        Some(return_text) => {
-            let query = cypher_rs_zk::parse(return_text)
-                .map_err(|error| Error::Parse(error.to_string()))?;
-            convert_write_return(query.clauses)?
+fn convert_remove_item(item: cypher_rs_zk::ast::RemoveItem) -> Result<RemoveItem> {
+    match item {
+        cypher_rs_zk::ast::RemoveItem::Property(Expr::Property { base, key }) => {
+            let Expr::Variable(variable) = *base else {
+                return Err(Error::UnsupportedWriteQuery(
+                    "nested REMOVE property targets".to_owned(),
+                ));
+            };
+            Ok(RemoveItem::Property { variable, key })
         }
-        None => ReturnProjection::Items(Vec::new()),
-    };
-    Ok(RemoveStatement {
-        matches,
-        items,
-        returns,
-    })
-}
-
-fn convert_remove_item(item: &str) -> Result<RemoveItem> {
-    let item = item.trim();
-    if let Some((variable, key)) = item.split_once('.') {
-        if key.contains('.') {
-            return Err(Error::UnsupportedWriteQuery(
-                "nested REMOVE property targets".to_string(),
-            ));
+        cypher_rs_zk::ast::RemoveItem::Property(_) => {
+            Err(Error::Parse("REMOVE property target is invalid".to_owned()))
         }
-        return Ok(RemoveItem::Property {
-            variable: parse_remove_identifier(variable)?,
-            key: parse_remove_identifier(key)?,
-        });
-    }
-
-    let mut identifiers = item.split(':').map(parse_remove_identifier);
-    let variable = identifiers
-        .next()
-        .ok_or_else(|| Error::Parse("REMOVE item is empty".to_string()))??;
-    let labels = identifiers.collect::<Result<Vec<_>>>()?;
-    if labels.is_empty() {
-        return Err(Error::Parse(format!(
-            "REMOVE item `{item}` must be a property or label target"
-        )));
-    }
-    Ok(RemoveItem::Label { variable, labels })
-}
-
-fn parse_remove_identifier(input: &str) -> Result<String> {
-    let input = input.trim();
-    if input.starts_with('`') && input.ends_with('`') && input.len() > 2 {
-        return Ok(input[1..input.len() - 1].replace("``", "`"));
-    }
-    let mut characters = input.chars();
-    let Some(first) = characters.next() else {
-        return Err(Error::Parse("REMOVE identifier is empty".to_string()));
-    };
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-    {
-        return Err(Error::Parse(format!("invalid REMOVE identifier `{input}`")));
-    }
-    Ok(input.to_string())
-}
-
-fn split_top_level(input: &str, separator: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-
-    for (index, character) in input.char_indices() {
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == active_quote {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' | '`' => quote = Some(character),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ if character == separator && depth == 0 => {
-                parts.push(input[start..index].trim());
-                start = index + character.len_utf8();
-            }
-            _ => {}
+        cypher_rs_zk::ast::RemoveItem::Labels { variable, labels } => {
+            Ok(RemoveItem::Label { variable, labels })
         }
     }
-    parts.push(input[start..].trim());
-    parts
-}
-
-fn find_top_level_keyword(input: &str, keyword: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escaped = false;
-
-    for (index, character) in input.char_indices() {
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == active_quote {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' | '`' => quote = Some(character),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && keyword_at(input, index, keyword) => return Some(index),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn keyword_at(input: &str, index: usize, keyword: &str) -> bool {
-    let Some(candidate) = input.get(index..index + keyword.len()) else {
-        return false;
-    };
-    if !candidate.eq_ignore_ascii_case(keyword) {
-        return false;
-    }
-    let before = input[..index].chars().next_back();
-    let after = input[index + keyword.len()..].chars().next();
-    !before.is_some_and(is_identifier_continue) && !after.is_some_and(is_identifier_continue)
-}
-
-fn is_identifier_continue(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '_'
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3473,6 +3409,39 @@ mod tests {
         assert!(relationship.variable_length);
         assert_eq!(relationship.min_hops, 1);
         assert_eq!(relationship.max_hops, Some(3));
+    }
+
+    #[test]
+    fn quoted_and_commented_path_syntax_is_not_rewritten() {
+        let source = "RETURN '((a)-[r]->(b)){2}' AS literal // ((x)-[r]->(y)){9,1}";
+        let parsed = super::normalize_quantified_paths(source).unwrap();
+        assert_eq!(parsed, source);
+        let query = parse_query(source).expect("path-like quoted literal");
+        assert_eq!(return_items(&query).len(), 1);
+        assert!(parse_query("MATCH p = ( () --> () ){2} RETURN p").is_ok());
+    }
+
+    #[test]
+    fn parses_remove_targets_using_the_dependency_ast() {
+        let Statement::Remove(remove) =
+            parse_statement("MATCH (n) REMOVE n.`title.alt`, n:`Label:Alt` RETURN n").unwrap()
+        else {
+            panic!("expected REMOVE statement");
+        };
+        assert_eq!(
+            remove.items,
+            [
+                crate::cypher::ast::RemoveItem::Property {
+                    variable: "n".to_owned(),
+                    key: "title.alt".to_owned()
+                },
+                crate::cypher::ast::RemoveItem::Label {
+                    variable: "n".to_owned(),
+                    labels: vec!["Label:Alt".to_owned()]
+                },
+            ],
+        );
+        assert!(parse_statement("RETURN 1 AS value // REMOVE n.name").is_ok());
     }
 
     #[test]
