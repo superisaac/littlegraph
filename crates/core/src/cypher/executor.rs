@@ -123,17 +123,157 @@ pub fn execute(storage: &dyn StorageInterface, plan: Plan, params: &Params) -> R
 
 pub(crate) fn execute_with_rows(
     storage: &dyn StorageInterface,
-    plan: Plan,
+    mut plan: Plan,
     params: &Params,
     initial_rows: Vec<Row>,
 ) -> Result<QueryResult> {
-    if plan.update.is_some() {
+    if plan.update.is_some() || !plan.schema_commands.is_empty() {
         return Err(Error::UnsupportedWriteQuery(
-            "row updates require a writable executor".to_owned(),
+            "this query stage requires a writable executor".to_owned(),
         ));
     }
-    let rows = evaluate_plan_rows(storage, &plan, params, initial_rows)?;
-    project_plan_rows(storage, &plan, params, rows)
+    if !plan.transaction_subqueries.is_empty() || !plan.admin_commands.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "this query stage requires a standalone transaction or administration executor"
+                .to_owned(),
+        ));
+    }
+    validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+    let next_segments = std::mem::take(&mut plan.next_segments);
+    let union_parts = std::mem::take(&mut plan.union_parts);
+    let union_input = (!union_parts.is_empty()).then(|| initial_rows.clone());
+    let mut result = if !plan.when_branches.is_empty() {
+        let rows = evaluate_plan_rows(storage, &plan, params, initial_rows)?;
+        let context = project_plan_rows(storage, &plan, params, rows)?;
+        execute_read_branches(
+            storage,
+            params,
+            &plan.when_branches,
+            query_result_to_rows(context),
+            !next_segments.is_empty(),
+        )?
+    } else if plan.finish {
+        evaluate_plan_rows(storage, &plan, params, initial_rows)?;
+        QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        }
+    } else {
+        let rows = evaluate_plan_rows(storage, &plan, params, initial_rows)?;
+        project_plan_rows(storage, &plan, params, rows)?
+    };
+    if let Some(input) = union_input {
+        let distinct = !union_parts[0].all;
+        for part in union_parts {
+            let arm = execute_with_rows(storage, part.plan, params, input.clone())?;
+            result.rows.extend(
+                arm.rows
+                    .into_iter()
+                    .map(|record| reorder_record(record, &part.output_order)),
+            );
+        }
+        apply_distinct(storage, &mut result.rows, distinct)?;
+    }
+    for segment in next_segments {
+        result = execute_with_rows(storage, segment, params, query_result_to_rows(result))?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn select_when_branch<'a>(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    row: &Row,
+    branches: &'a [crate::cypher::planner::PlannedWhenBranch],
+) -> Result<Option<&'a crate::cypher::planner::PlannedWhenBranch>> {
+    for branch in branches {
+        match evaluate_row_expression(storage, row, &branch.predicate, params)? {
+            Value::Boolean(true) => return Ok(Some(branch)),
+            Value::Boolean(false) | Value::Null => {}
+            _ => {
+                return Err(Error::Validation(
+                    "WHEN predicate must evaluate to a boolean".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn execute_read_branches(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    branches: &[crate::cypher::planner::PlannedWhenBranch],
+    input: Vec<Row>,
+    has_next: bool,
+) -> Result<QueryResult> {
+    let columns = crate::cypher::planner::plan_output_columns(&branches[0].plan);
+    let mut rows = Vec::new();
+    for row in input {
+        storage.check_query_control()?;
+        if let Some(branch) = select_when_branch(storage, params, &row, branches)? {
+            let result = execute_with_rows(storage, branch.plan.clone(), params, vec![row])?;
+            if !columns.is_empty() {
+                rows.extend(
+                    result
+                        .rows
+                        .into_iter()
+                        .map(|record| reorder_record(record, &branch.output_order)),
+                );
+            }
+        }
+        if columns.is_empty() && has_next {
+            rows.push(Record { values: Vec::new() });
+        }
+    }
+    Ok(QueryResult { columns, rows })
+}
+
+pub(crate) fn reorder_record(mut record: Record, order: &[usize]) -> Record {
+    let values = order
+        .iter()
+        .map(|index| std::mem::replace(&mut record.values[*index], Value::Null))
+        .collect();
+    Record { values }
+}
+
+pub(crate) fn query_result_to_rows(result: QueryResult) -> Vec<Row> {
+    result
+        .rows
+        .into_iter()
+        .map(|record| {
+            result
+                .columns
+                .iter()
+                .cloned()
+                .zip(record.values.into_iter().map(value_binding))
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn validate_graph_selection(
+    selection: Option<&Expression>,
+    params: &Params,
+) -> Result<()> {
+    let selected = match selection {
+        None => return Ok(()),
+        Some(Expression::Literal(value)) => value,
+        Some(Expression::Parameter(name)) => params
+            .get(name)
+            .ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
+        _ => {
+            return Err(Error::UnsupportedQueryFeature(
+                "dynamic USE graph expression".to_owned(),
+            ))
+        }
+    };
+    if !matches!(selected, Value::String(name) if name == "neo4j") {
+        return Err(Error::UnsupportedQueryFeature(
+            "USE only supports the embedded neo4j graph".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn evaluate_plan_rows(
@@ -759,153 +899,36 @@ fn apply_call_subquery(
     call: &crate::cypher::planner::PlannedCallSubquery,
 ) -> Result<Vec<Row>> {
     let mut output_rows = Vec::new();
-
     for row in rows {
         storage.check_query_control()?;
-        let mut imported = Row::new();
-        if call.import_all {
-            imported = row.clone();
+        let imported = call
+            .imports
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    row.get(name).cloned().unwrap_or(Binding::Null),
+                )
+            })
+            .collect();
+        let result = execute_with_rows(storage, call.plan.clone(), params, vec![imported])?;
+        if call.output_columns.is_empty() {
+            output_rows.push(row);
+        } else if result.rows.is_empty() && call.optional {
+            let mut null_row = row;
+            for column in &call.output_columns {
+                null_row.entry(column.clone()).or_insert(Binding::Null);
+            }
+            output_rows.push(null_row);
         } else {
-            for import in &call.imports {
-                let binding = row.get(import).cloned().ok_or_else(|| {
-                    Error::Validation(format!("CALL import `{import}` is not bound"))
-                })?;
-                imported.insert(import.clone(), binding);
-            }
-        }
-
-        if let Some(predicate) = &call.predicate {
-            validate_predicate_params(Some(predicate), params)?;
-            if !evaluate_predicate(storage, &imported, predicate, params)? {
-                continue;
-            }
-        }
-
-        if !call.when_branches.is_empty() {
-            let mut selected = None;
-            for branch in &call.when_branches {
-                let value = evaluate_row_expression(storage, &imported, &branch.predicate, params)?;
-                match value {
-                    Value::Boolean(true) => {
-                        selected = Some(branch);
-                        break;
-                    }
-                    Value::Boolean(false) | Value::Null => {}
-                    _ => {
-                        return Err(Error::Validation(
-                            "WHEN predicate must evaluate to a boolean".to_owned(),
-                        ))
-                    }
-                }
-            }
-            let Some(branch) = selected else {
-                if call.optional {
-                    output_rows.push(row.clone());
-                }
-                continue;
-            };
-            let branch_result =
-                execute_with_rows(storage, branch.plan.clone(), params, vec![imported])?;
-            if branch_result.rows.is_empty() {
-                if call.optional {
-                    output_rows.push(row.clone());
-                }
-                continue;
-            }
-            for record in branch_result.rows {
+            for call_row in query_result_to_rows(result) {
                 storage.check_query_control()?;
-                let mut output_row = row.clone();
-                for (column, value) in branch_result.columns.iter().zip(record.values) {
-                    output_row.insert(column.clone(), value_binding(value));
-                }
-                output_rows.push(output_row);
+                let mut merged = row.clone();
+                merged.extend(call_row);
+                output_rows.push(merged);
             }
-            continue;
-        }
-
-        let mut call_input_rows = vec![imported];
-        for unwind in &call.unwinds {
-            validate_expression_parameter_refs(&unwind.expression, params)?;
-            call_input_rows = apply_unwind_clause(storage, params, call_input_rows, unwind)?;
-        }
-        for clause in &call.matches {
-            for pattern in &clause.patterns {
-                validate_params(pattern, params)?;
-            }
-            validate_predicate_params(clause.predicate.as_ref(), params)?;
-            call_input_rows = apply_match_clause(storage, params, call_input_rows, clause)?;
-        }
-        for unwind in &call.post_match_unwinds {
-            validate_expression_parameter_refs(&unwind.expression, params)?;
-            call_input_rows = apply_unwind_clause(storage, params, call_input_rows, unwind)?;
-        }
-        if let Some(with) = &call.with {
-            call_input_rows = apply_with_projection(storage, params, call_input_rows, with)?;
-        }
-        for unwind in &call.post_with_unwinds {
-            validate_expression_parameter_refs(&unwind.expression, params)?;
-            call_input_rows = apply_unwind_clause(storage, params, call_input_rows, unwind)?;
-        }
-        for clause in &call.post_with_matches {
-            for pattern in &clause.patterns {
-                validate_params(pattern, params)?;
-            }
-            validate_predicate_params(clause.predicate.as_ref(), params)?;
-            call_input_rows = apply_match_clause(storage, params, call_input_rows, clause)?;
-        }
-        if let Some(with) = &call.post_with_with {
-            call_input_rows = apply_with_projection(storage, params, call_input_rows, with)?;
-        }
-        for unwind in &call.post_with_with_unwinds {
-            validate_expression_parameter_refs(&unwind.expression, params)?;
-            call_input_rows = apply_unwind_clause(storage, params, call_input_rows, unwind)?;
-        }
-        for clause in &call.post_with_with_matches {
-            for pattern in &clause.patterns {
-                validate_params(pattern, params)?;
-            }
-            validate_predicate_params(clause.predicate.as_ref(), params)?;
-            call_input_rows = apply_match_clause(storage, params, call_input_rows, clause)?;
-        }
-        for nested in &call.nested_calls {
-            call_input_rows = apply_call_subquery(storage, params, call_input_rows, nested)?;
-        }
-        for nested in &call.post_with_calls {
-            call_input_rows = apply_call_subquery(storage, params, call_input_rows, nested)?;
-        }
-
-        let call_rows = apply_with_projection(
-            storage,
-            params,
-            call_input_rows,
-            &crate::cypher::planner::PlannedWithProjection {
-                distinct: false,
-                is_let: false,
-                items: call.items.clone(),
-                predicate: None,
-                order_by: Vec::new(),
-                skip: None,
-                limit: None,
-            },
-        )?;
-        let mut call_rows = call_rows;
-        apply_row_order_by(storage, params, &mut call_rows, &call.order_by)?;
-        apply_row_skip(storage, &mut call_rows, call.skip.as_ref(), params)?;
-        apply_row_limit(storage, &mut call_rows, call.limit.as_ref(), params)?;
-
-        if call.optional && call_rows.is_empty() {
-            output_rows.push(row.clone());
-        }
-        for call_row in call_rows {
-            storage.check_query_control()?;
-            let mut output_row = row.clone();
-            for (key, value) in call_row {
-                output_row.insert(key, value);
-            }
-            output_rows.push(output_row);
         }
     }
-
     Ok(output_rows)
 }
 

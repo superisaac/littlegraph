@@ -18,6 +18,7 @@ pub struct Plan {
     pub when_branches: Vec<PlannedWhenBranch>,
     pub update: Option<RowUpdate>,
     pub next_segments: Vec<Plan>,
+    pub union_parts: Vec<PlannedUnionPart>,
     pub transaction_subqueries: Vec<TransactionSubquery<Box<Plan>>>,
     pub schema_commands: Vec<crate::cypher::ast::SchemaCommand>,
     pub admin_commands: Vec<crate::cypher::ast::AdminCommand>,
@@ -77,6 +78,13 @@ pub struct Plan {
 pub struct PlannedWhenBranch {
     pub predicate: Expression,
     pub plan: Plan,
+    pub output_order: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedUnionPart {
+    pub plan: Plan,
+    pub all: bool,
     pub output_order: Vec<usize>,
 }
 
@@ -187,25 +195,9 @@ pub struct PlannedWithProjection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedCallSubquery {
     pub optional: bool,
-    pub import_all: bool,
     pub imports: Vec<String>,
-    pub predicate: Option<Predicate>,
-    pub unwinds: Vec<UnwindClause>,
-    pub matches: Vec<MatchClause>,
-    pub post_match_unwinds: Vec<UnwindClause>,
-    pub with: Option<PlannedWithProjection>,
-    pub post_with_unwinds: Vec<UnwindClause>,
-    pub post_with_matches: Vec<MatchClause>,
-    pub post_with_with: Option<PlannedWithProjection>,
-    pub post_with_with_unwinds: Vec<UnwindClause>,
-    pub post_with_with_matches: Vec<MatchClause>,
-    pub items: Vec<ReturnItem>,
-    pub order_by: Vec<OrderItem>,
-    pub skip: Option<RowCount>,
-    pub limit: Option<RowCount>,
-    pub nested_calls: Vec<PlannedCallSubquery>,
-    pub post_with_calls: Vec<PlannedCallSubquery>,
-    pub when_branches: Vec<PlannedWhenBranch>,
+    pub plan: Plan,
+    pub output_columns: Vec<String>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
@@ -470,6 +462,60 @@ fn plan_with_external_bindings(
         .first()
         .map(|branch| plan_output_columns(&branch.plan))
         .unwrap_or_else(|| returns.iter().map(return_column).collect::<Vec<_>>());
+    let has_write_procedure =
+        |calls: &[PlannedProcedureCall]| calls.iter().any(|call| call.mode == ProcedureMode::Write);
+    let mut union_parts = Vec::with_capacity(query.union_parts.len());
+    if !query.union_parts.is_empty() {
+        if [
+            &procedure_calls[..],
+            &post_with_procedure_calls,
+            &post_with_with_procedure_calls,
+        ]
+        .into_iter()
+        .any(has_write_procedure)
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "UNION branches require read procedures".to_owned(),
+            ));
+        }
+        let all = query.union_parts[0].all;
+        for part in query.union_parts {
+            if part.all != all {
+                return Err(Error::Validation(
+                    "UNION and UNION ALL cannot be mixed in a query segment".to_owned(),
+                ));
+            }
+            let plan = plan_with_external_bindings(part.query, external_bindings, preserved_outer)?;
+            if [
+                &plan.procedure_calls[..],
+                &plan.post_with_procedure_calls,
+                &plan.post_with_with_procedure_calls,
+            ]
+            .into_iter()
+            .any(has_write_procedure)
+            {
+                return Err(Error::UnsupportedWriteQuery(
+                    "UNION branches require read procedures".to_owned(),
+                ));
+            }
+            let columns = plan_output_columns(&plan);
+            let output_order = if columns.len() == next_bindings.len() {
+                align_output_columns(&next_bindings, &columns)
+            } else {
+                None
+            }
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "UNION query columns must match: expected {next_bindings:?}, got {columns:?}"
+                ))
+            })?;
+            union_parts.push(PlannedUnionPart {
+                plan,
+                all,
+                output_order,
+            });
+        }
+    }
     for variable in preserved_outer {
         if !next_bindings.iter().any(|bound| bound == variable) {
             next_bindings.push(variable.clone());
@@ -494,6 +540,7 @@ fn plan_with_external_bindings(
         when_branches,
         update: query.update,
         next_segments,
+        union_parts,
         transaction_subqueries,
         schema_commands: query.schema_commands,
         admin_commands: query.admin_commands,
@@ -668,147 +715,28 @@ fn plan_call_subqueries(
         for import in &call.imports {
             validate_return_variable(import, &outer_bound_variables)?;
         }
-
-        let call_import_variables = if call.import_all {
+        let imports = if call.import_all {
             outer_bound_variables.clone()
         } else {
             call.imports.clone()
         };
-        if let Some(predicate) = &call.predicate {
-            validate_predicate(predicate, &call_import_variables)?;
-        }
-        let call_unwind_bound_variables = plan_unwinds(&call.unwinds, &call_import_variables)?;
-        let call_match_bound_variables =
-            collect_match_bound_variables_from(&call.matches, call_unwind_bound_variables.clone())?;
-        let call_bound_variables =
-            plan_unwinds(&call.post_match_unwinds, &call_match_bound_variables)?;
-        let (call_with, call_with_bound_variables) = plan_with_projection(
-            call.with.as_ref(),
-            call.with_predicate.as_ref(),
-            &call.with_order_by,
-            call.with_skip.as_ref(),
-            call.with_limit.as_ref(),
-            &call_bound_variables,
-        )?;
-        let call_post_with_unwind_bound_variables =
-            plan_unwinds(&call.post_with_unwinds, &call_with_bound_variables)?;
-        let call_post_with_match_bound_variables = collect_match_bound_variables_from(
-            &call.post_with_matches,
-            call_post_with_unwind_bound_variables.clone(),
-        )?;
-        let (call_post_with_with, call_post_with_with_bound_variables) = plan_with_projection(
-            call.post_with_with.as_ref(),
-            call.post_with_with_predicate.as_ref(),
-            &call.post_with_with_order_by,
-            call.post_with_with_skip.as_ref(),
-            call.post_with_with_limit.as_ref(),
-            &call_post_with_match_bound_variables,
-        )?;
-        let call_post_with_with_unwind_bound_variables = plan_unwinds(
-            &call.post_with_with_unwinds,
-            &call_post_with_with_bound_variables,
-        )?;
-        let call_return_bound_variables = collect_match_bound_variables_from(
-            &call.post_with_with_matches,
-            call_post_with_with_unwind_bound_variables.clone(),
-        )?;
-        let (nested_calls, call_return_bound_variables) =
-            plan_call_subqueries(&call.nested_calls, &call_return_bound_variables)?;
-        let (post_with_calls, call_return_bound_variables) =
-            plan_call_subqueries(&call.post_with_calls, &call_return_bound_variables)?;
-        validate_match_predicates_from(
-            &call.matches,
-            call_unwind_bound_variables,
-            call_import_variables
-                .iter()
-                .cloned()
-                .map(|variable| (variable, BindingKind::Node))
-                .collect(),
-        )?;
-        validate_match_predicates_from(
-            &call.post_with_matches,
-            call_post_with_unwind_bound_variables,
-            with_bindings(call.with.as_ref(), &call_bound_variables)?,
-        )?;
-        validate_match_predicates_from(
-            &call.post_with_with_matches,
-            call_post_with_with_unwind_bound_variables,
-            with_bindings(
-                call.post_with_with.as_ref(),
-                &call_post_with_match_bound_variables,
-            )?,
-        )?;
-        let mut when_branches = call
-            .when_branches
+        let plan = plan_with_external_bindings((*call.query).clone(), &imports, &imports)?;
+        let items = plan_output_items(&plan);
+        validate_unique_subquery_outputs(items, "subquery")?;
+        let output_columns = items
             .iter()
-            .map(|branch| {
-                validate_expression(&branch.predicate, &call_import_variables)?;
-                validate_conditional_predicate(&branch.predicate)?;
-                let plan = plan_with_external_bindings(
-                    (*branch.query).clone(),
-                    &call_import_variables,
-                    &call_import_variables,
-                )?;
-                validate_conditional_branch_outputs(&plan)?;
-                Ok(PlannedWhenBranch {
-                    predicate: branch.predicate.clone(),
-                    plan,
-                    output_order: Vec::new(),
-                })
-            })
+            .map(call_output_variable)
             .collect::<Result<Vec<_>>>()?;
-        align_conditional_branch_columns(&mut when_branches)?;
-        let items = if when_branches.is_empty() {
-            let items = expand_returns(&call.returns, &call_return_bound_variables);
-            for item in &items {
-                validate_return_item(item, &call_return_bound_variables)?;
-            }
-            items
-        } else {
-            plan_output_columns(&when_branches[0].plan)
-                .into_iter()
-                .map(|column| ReturnItem {
-                    expression: ReturnExpression::Variable(column.clone()),
-                    alias: Some(column),
-                })
-                .collect()
-        };
-        validate_unique_subquery_outputs(&items, "subquery")?;
-        validate_order_by(&call.order_by, &items, &call_return_bound_variables, true)?;
-        validate_row_count("CALL WITH SKIP", call.with_skip.as_ref())?;
-        validate_row_count("CALL WITH LIMIT", call.with_limit.as_ref())?;
-        validate_row_count("CALL WITH SKIP", call.post_with_with_skip.as_ref())?;
-        validate_row_count("CALL WITH LIMIT", call.post_with_with_limit.as_ref())?;
-        validate_row_count("CALL SKIP", call.skip.as_ref())?;
-        validate_row_count("CALL LIMIT", call.limit.as_ref())?;
-        for item in &items {
-            let output = call_output_variable(item)?;
-            if !outer_bound_variables.iter().any(|bound| bound == &output) {
-                outer_bound_variables.push(output);
+        for output in &output_columns {
+            if !outer_bound_variables.contains(output) {
+                outer_bound_variables.push(output.clone());
             }
         }
-
         planned_calls.push(PlannedCallSubquery {
             optional: call.optional,
-            import_all: call.import_all,
-            imports: call.imports.clone(),
-            predicate: call.predicate.clone(),
-            unwinds: call.unwinds.clone(),
-            matches: call.matches.clone(),
-            post_match_unwinds: call.post_match_unwinds.clone(),
-            with: call_with,
-            post_with_unwinds: call.post_with_unwinds.clone(),
-            post_with_matches: call.post_with_matches.clone(),
-            post_with_with: call_post_with_with,
-            post_with_with_unwinds: call.post_with_with_unwinds.clone(),
-            post_with_with_matches: call.post_with_with_matches.clone(),
-            items,
-            order_by: call.order_by.clone(),
-            skip: call.skip.clone(),
-            limit: call.limit.clone(),
-            nested_calls,
-            post_with_calls,
-            when_branches,
+            imports,
+            plan,
+            output_columns,
         });
     }
 
@@ -1772,6 +1700,21 @@ fn validate_conditional_branch_outputs(plan: &Plan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn align_output_columns(expected: &[String], actual: &[String]) -> Option<Vec<usize>> {
+    let mut used = vec![false; actual.len()];
+    expected
+        .iter()
+        .map(|expected| {
+            let (index, _) = actual
+                .iter()
+                .enumerate()
+                .find(|(index, name)| !used[*index] && *name == expected)?;
+            used[index] = true;
+            Some(index)
+        })
+        .collect()
 }
 
 fn align_conditional_branch_columns(branches: &mut [PlannedWhenBranch]) -> Result<()> {

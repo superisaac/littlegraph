@@ -215,40 +215,7 @@ fn build_query_statement(clauses: Vec<Clause>, options: &QueryOptions) -> Result
         .iter()
         .any(|clause| matches!(clause, Clause::Union(_)))
     {
-        let mut segments: Vec<Vec<Clause>> = vec![Vec::new()];
-        let mut union_all = Vec::new();
-        for clause in clauses {
-            if let Clause::Union(union) = clause {
-                union_all.push(union.all);
-                segments.push(Vec::new());
-            } else {
-                segments.last_mut().expect("union segment").push(clause);
-            }
-        }
-        let mut queries = segments
-            .into_iter()
-            .map(|segment| {
-                let statement = build_statement(segment, options.clone())?;
-                match statement {
-                    Statement::Single(query) if query.transaction_subqueries.is_empty() => {
-                        Ok(query)
-                    }
-                    Statement::Single(_) => Err(Error::UnsupportedQueryFeature(
-                        "transaction subqueries in UNION branches".to_owned(),
-                    )),
-                    _ => Err(Error::UnsupportedQueryFeature(
-                        "UNION write branches".to_string(),
-                    )),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let first = queries.remove(0);
-        let parts = queries
-            .into_iter()
-            .zip(union_all)
-            .map(|(query, all)| crate::cypher::ast::UnionPart { all, query })
-            .collect();
-        return Ok(Statement::Union { first, parts });
+        return build_union_segment(clauses, options.clone(), false, false).map(Statement::Single);
     }
     build_statement(clauses, options.clone())
 }
@@ -287,12 +254,12 @@ fn build_query_from_clauses_with_options(
         let mut parsed = segments
             .into_iter()
             .map(|clauses| {
-                let builder = QueryBuilder {
+                build_union_segment(
+                    clauses,
+                    options.clone(),
                     allow_missing_return,
                     allow_row_updates,
-                    ..QueryBuilder::default()
-                };
-                builder.build_with_options(clauses, options.clone())
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let mut first = parsed.remove(0);
@@ -300,12 +267,53 @@ fn build_query_from_clauses_with_options(
         first.next_segments = parsed;
         return Ok(first);
     }
-    let builder = QueryBuilder {
-        allow_missing_return,
-        allow_row_updates,
-        ..QueryBuilder::default()
-    };
-    builder.build_with_options(clauses, options)
+    build_union_segment(clauses, options, allow_missing_return, allow_row_updates)
+}
+
+fn build_union_segment(
+    clauses: Vec<Clause>,
+    options: QueryOptions,
+    allow_missing_return: bool,
+    allow_row_updates: bool,
+) -> Result<Query> {
+    let mut current = Vec::new();
+    let mut arms = Vec::new();
+    let mut operators = Vec::new();
+    for clause in clauses {
+        if let Clause::Union(union) = clause {
+            arms.push(std::mem::take(&mut current));
+            operators.push(union.all);
+        } else {
+            current.push(clause);
+        }
+    }
+    arms.push(current);
+    let is_union = !operators.is_empty();
+    let mut queries = arms.into_iter().map(|clauses| {
+        let builder = QueryBuilder {
+            allow_missing_return,
+            allow_row_updates: allow_row_updates && !is_union,
+            ..QueryBuilder::default()
+        };
+        let query = builder.build_with_options(clauses, options.clone())?;
+        if is_union
+            && (query.has_row_update()
+                || !query.transaction_subqueries.is_empty()
+                || !query.schema_commands.is_empty()
+                || !query.admin_commands.is_empty())
+        {
+            return Err(Error::UnsupportedQueryFeature(
+                "UNION branches require a read query".to_owned(),
+            ));
+        }
+        Ok(query)
+    });
+    let mut first = queries.next().expect("query has one or more arms")?;
+    first.union_parts = queries
+        .zip(operators)
+        .map(|(query, all)| query.map(|query| crate::cypher::ast::UnionPart { all, query }))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(first)
 }
 
 fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
@@ -1063,6 +1071,7 @@ impl QueryBuilder {
             finish: self.finish,
             next: self.next,
             next_segments: Vec::new(),
+            union_parts: Vec::new(),
             when: self.when,
             when_branches: self.when_branches,
             update: self.update,
@@ -1269,7 +1278,7 @@ impl QueryBuilder {
                 self.push_subquery(clauses, false)?;
                 if self.returns.is_none() {
                     if let Some(call) = self.calls.last() {
-                        self.returns = Some(call.returns.clone());
+                        self.returns = Some(ReturnProjection::Star);
                     }
                 }
                 Ok(())
@@ -1719,39 +1728,7 @@ fn query_to_call_subquery(
         optional,
         import_all,
         imports,
-        predicate: None,
-        unwinds: query.unwinds,
-        matches: std::iter::once(MatchClause {
-            optional_match: query.optional_match,
-            pattern: query.pattern,
-            patterns: query.patterns,
-            predicate: query.predicate,
-        })
-        .filter(|_| query.has_initial_match)
-        .chain(query.extra_matches)
-        .collect(),
-        post_match_unwinds: Vec::new(),
-        with: query.with,
-        with_predicate: query.with_predicate,
-        with_order_by: query.with_order_by,
-        with_skip: query.with_skip,
-        with_limit: query.with_limit,
-        post_with_unwinds: query.post_with_unwinds,
-        post_with_matches: query.post_with_matches,
-        post_with_with: query.post_with_with,
-        post_with_with_predicate: query.post_with_with_predicate,
-        post_with_with_order_by: query.post_with_with_order_by,
-        post_with_with_skip: query.post_with_with_skip,
-        post_with_with_limit: query.post_with_with_limit,
-        post_with_with_unwinds: query.post_with_with_unwinds,
-        post_with_with_matches: query.post_with_with_matches,
-        returns: query.returns,
-        order_by: query.order_by,
-        skip: query.skip,
-        limit: query.limit,
-        nested_calls: query.calls,
-        post_with_calls: query.post_with_with_calls,
-        when_branches: query.when_branches,
+        query: Box::new(query),
     })
 }
 
@@ -2915,7 +2892,7 @@ mod tests {
         assert_eq!(query.calls.len(), 1);
         assert!(query.calls[0].imports.is_empty());
         assert_eq!(
-            query.calls[0].returns,
+            query.calls[0].query.returns,
             ReturnProjection::Items(vec![crate::cypher::ast::ReturnItem {
                 expression: ReturnExpression::Scalar(Expression::Literal(
                     crate::value::Value::Integer(1)
@@ -2970,11 +2947,11 @@ mod tests {
     fn parses_union_branches_into_statement_union() {
         let statement =
             parse_statement("RETURN 1 AS value UNION ALL RETURN 2 AS value").expect("parse UNION");
-        let Statement::Union { first, parts } = statement else {
+        let Statement::Single(first) = statement else {
             panic!("expected UNION statement");
         };
-        assert_eq!(parts.len(), 1);
-        assert!(parts[0].all);
+        assert_eq!(first.union_parts.len(), 1);
+        assert!(first.union_parts[0].all);
         assert_eq!(first.options, crate::cypher::ast::QueryOptions::default());
     }
 

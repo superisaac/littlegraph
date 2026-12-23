@@ -18,7 +18,6 @@ pub enum Statement {
     Delete(DeleteStatement),
     Remove(RemoveStatement),
     Merge(MergeStatement),
-    Union { first: Query, parts: Vec<UnionPart> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,6 +191,7 @@ pub struct Query {
     pub finish: bool,
     pub next: bool,
     pub next_segments: Vec<Query>,
+    pub union_parts: Vec<UnionPart>,
     pub when: bool,
     pub when_branches: Vec<WhenBranch>,
     pub update: Option<RowUpdate>,
@@ -254,6 +254,10 @@ impl Query {
     pub(crate) fn has_row_update(&self) -> bool {
         self.update.is_some()
             || self.next_segments.iter().any(Self::has_row_update)
+            || self
+                .union_parts
+                .iter()
+                .any(|part| part.query.has_row_update())
             || self
                 .when_branches
                 .iter()
@@ -420,31 +424,7 @@ pub struct CallSubquery {
     pub optional: bool,
     pub import_all: bool,
     pub imports: Vec<String>,
-    pub predicate: Option<Predicate>,
-    pub unwinds: Vec<UnwindClause>,
-    pub matches: Vec<MatchClause>,
-    pub post_match_unwinds: Vec<UnwindClause>,
-    pub with: Option<WithProjection>,
-    pub with_predicate: Option<Predicate>,
-    pub with_order_by: Vec<OrderItem>,
-    pub with_skip: Option<RowCount>,
-    pub with_limit: Option<RowCount>,
-    pub post_with_unwinds: Vec<UnwindClause>,
-    pub post_with_matches: Vec<MatchClause>,
-    pub post_with_with: Option<WithProjection>,
-    pub post_with_with_predicate: Option<Predicate>,
-    pub post_with_with_order_by: Vec<OrderItem>,
-    pub post_with_with_skip: Option<RowCount>,
-    pub post_with_with_limit: Option<RowCount>,
-    pub post_with_with_unwinds: Vec<UnwindClause>,
-    pub post_with_with_matches: Vec<MatchClause>,
-    pub returns: ReturnProjection,
-    pub order_by: Vec<OrderItem>,
-    pub skip: Option<RowCount>,
-    pub limit: Option<RowCount>,
-    pub nested_calls: Vec<CallSubquery>,
-    pub post_with_calls: Vec<CallSubquery>,
-    pub when_branches: Vec<WhenBranch>,
+    pub query: Box<Query>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

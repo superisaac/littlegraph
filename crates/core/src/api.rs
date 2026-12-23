@@ -23,7 +23,8 @@ use crate::cypher::ast::{
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
     evaluate_write_procedure_invocations, execute, execute_with_rows, pattern_matches,
-    project_plan_rows, Binding, Row, WriteProcedureStage,
+    project_plan_rows, query_result_to_rows, reorder_record, select_when_branch,
+    validate_graph_selection, Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement_with_options;
 use crate::cypher::planner::{plan, plan_output_columns};
@@ -503,9 +504,7 @@ impl Graph {
                 "USING PERIODIC COMMIT requires a periodic transaction executor".to_owned(),
             ));
         }
-        if !self.backend.is_writable()
-            && !matches!(&statement, Statement::Single(_) | Statement::Union { .. })
-        {
+        if !self.backend.is_writable() && !matches!(&statement, Statement::Single(_)) {
             return Err(Error::UnsupportedWriteQuery(
                 "Neo4j storage is read-only".to_owned(),
             ));
@@ -529,27 +528,6 @@ impl Graph {
             Statement::Delete(delete) => self.execute_delete(delete, params),
             Statement::Remove(remove) => self.execute_remove(remove, params),
             Statement::Merge(merge) => self.execute_merge(merge, params),
-            Statement::Union { first, parts } => {
-                let mut result = self.execute_plan(plan(first)?, params)?;
-                let columns = result.columns.clone();
-
-                for part in parts {
-                    let mut next = self.execute_plan(plan(part.query)?, params)?;
-                    if next.columns != columns {
-                        return Err(Error::Validation(format!(
-                            "UNION query columns must match: expected {:?}, got {:?}",
-                            columns, next.columns
-                        )));
-                    }
-
-                    result.rows.append(&mut next.rows);
-                    if !part.all {
-                        deduplicate_rows(&self.read_storage(), &mut result.rows)?;
-                    }
-                }
-
-                Ok(result)
-            }
         }
     }
 
@@ -565,6 +543,9 @@ impl Graph {
         mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
+        if !plan.union_parts.is_empty() {
+            return execute_with_rows(&self.read_storage(), plan, params, vec![Row::new()]);
+        }
         if !plan.when_branches.is_empty() {
             let branches = std::mem::take(&mut plan.when_branches);
             let segments = std::mem::take(&mut plan.next_segments);
@@ -579,7 +560,7 @@ impl Graph {
             return Ok(result);
         }
         if !plan.next_segments.is_empty() {
-            let segments = plan.next_segments.clone();
+            let segments = std::mem::take(&mut plan.next_segments);
             let mut result = self.execute_plan_without_next(plan, params)?;
             for segment in segments {
                 let input_rows = query_result_to_rows(result);
@@ -604,23 +585,7 @@ impl Graph {
         let mut rows = Vec::new();
         for row in input_rows {
             self.check_query_control()?;
-            let mut selected = None;
-            for branch in branches {
-                let value =
-                    evaluate_row_expression(&self.read_storage(), &row, &branch.predicate, params)?;
-                match value {
-                    Value::Boolean(true) => {
-                        selected = Some(branch);
-                        break;
-                    }
-                    Value::Boolean(false) | Value::Null => {}
-                    _ => {
-                        return Err(Error::Validation(
-                            "WHEN predicate must evaluate to a boolean".to_owned(),
-                        ))
-                    }
-                }
-            }
+            let selected = select_when_branch(&self.read_storage(), params, &row, branches)?;
             let branch_result = selected
                 .map(|branch| self.execute_plan_with_rows(branch.plan.clone(), params, vec![row]))
                 .transpose()?;
@@ -639,14 +604,12 @@ impl Graph {
                     columns, branch_result.columns
                 )));
             }
-            for mut record in branch_result.rows {
-                let values = branch
-                    .output_order
-                    .iter()
-                    .map(|index| std::mem::replace(&mut record.values[*index], Value::Null))
-                    .collect();
-                rows.push(Record { values });
-            }
+            rows.extend(
+                branch_result
+                    .rows
+                    .into_iter()
+                    .map(|record| reorder_record(record, &branch.output_order)),
+            );
         }
         Ok(QueryResult { columns, rows })
     }
@@ -662,7 +625,10 @@ impl Graph {
                 "transaction subqueries require a standalone query segment".to_owned(),
             ));
         }
-        self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+        validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+        if !plan.union_parts.is_empty() {
+            return execute_with_rows(&self.read_storage(), plan, params, input_rows);
+        }
         if !plan.when_branches.is_empty() {
             let branches = std::mem::take(&mut plan.when_branches);
             let segments = std::mem::take(&mut plan.next_segments);
@@ -1274,7 +1240,7 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.transaction_subqueries.is_empty() {
-            self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+            validate_graph_selection(plan.graph_selection.as_ref(), params)?;
             if plan.transaction_subqueries.len() != 1 {
                 return Err(Error::UnsupportedQueryFeature(
                     "multiple transaction subqueries in one query".to_owned(),
@@ -1288,7 +1254,7 @@ impl Graph {
         if !plan.admin_commands.is_empty() {
             return self.execute_admin_commands(&plan.admin_commands, params);
         }
-        self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+        validate_graph_selection(plan.graph_selection.as_ref(), params)?;
         if plan.update.is_some() {
             let has_next_segment = !plan.next_segments.is_empty();
             return self.execute_row_update(plan, params, vec![Row::new()], has_next_segment);
@@ -1385,31 +1351,6 @@ impl Graph {
 
     fn write_storage(&mut self) -> Result<&mut dyn WritableStorage> {
         self.backend.write()
-    }
-
-    fn validate_graph_selection(
-        &self,
-        selection: Option<&Expression>,
-        params: &Params,
-    ) -> Result<()> {
-        let selected = match selection {
-            None => return Ok(()),
-            Some(Expression::Literal(value)) => value,
-            Some(Expression::Parameter(name)) => params
-                .get(name)
-                .ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
-            _ => {
-                return Err(Error::UnsupportedQueryFeature(
-                    "dynamic USE graph expression".to_owned(),
-                ))
-            }
-        };
-        if !matches!(selected, Value::String(name) if name == "neo4j") {
-            return Err(Error::UnsupportedQueryFeature(
-                "USE only supports the embedded neo4j graph".to_owned(),
-            ));
-        }
-        Ok(())
     }
 
     fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
@@ -2298,17 +2239,6 @@ fn is_write_statement(statement: &Statement) -> Result<bool> {
 
     match statement {
         Statement::Single(query) => Ok(!query.schema_commands.is_empty() || query_writes(query)?),
-        Statement::Union { first, parts } => {
-            if !first.schema_commands.is_empty() || query_writes(first)? {
-                return Ok(true);
-            }
-            for part in parts {
-                if !part.query.schema_commands.is_empty() || query_writes(&part.query)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
         _ => Ok(true),
     }
 }
@@ -9489,35 +9419,6 @@ fn show_constraint_type(
     }
 }
 
-fn query_result_to_rows(result: QueryResult) -> Vec<Row> {
-    let QueryResult { columns, rows } = result;
-    rows.into_iter()
-        .map(|record| {
-            columns
-                .iter()
-                .cloned()
-                .zip(record.values)
-                .map(|(column, value)| (column, transaction_binding(value)))
-                .collect::<Row>()
-        })
-        .collect()
-}
-
-fn transaction_binding(value: Value) -> Binding {
-    match value {
-        Value::Node(node) => node
-            .record_id
-            .map(|id| Binding::Node(id as NodeId))
-            .unwrap_or(Binding::Value(Value::Node(node))),
-        Value::Relationship(relationship) => relationship
-            .record_id
-            .map(|id| Binding::Relationship(id as RelationshipId))
-            .unwrap_or(Binding::Value(Value::Relationship(relationship))),
-        Value::Null => Binding::Null,
-        value => Binding::Value(value),
-    }
-}
-
 fn next_transaction_id() -> Result<u64> {
     NEXT_TRANSACTION_ID
         .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
@@ -9852,31 +9753,6 @@ fn transaction_status_value(
 fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<QueryResult> {
     let mut summary = match statement {
         Statement::Single(query) => plan_summary(&plan(query)?),
-        Statement::Union { first, parts } => {
-            let first = plan(first)?;
-            let columns = plan_output_columns(&first);
-            let mut branches = vec![Value::Map(plan_summary(&first))];
-            for part in parts {
-                let branch = plan(part.query)?;
-                let branch_columns = plan_output_columns(&branch);
-                if branch_columns != columns {
-                    return Err(Error::Validation(format!(
-                        "UNION query columns must match: expected {columns:?}, got {branch_columns:?}"
-                    )));
-                }
-                let mut branch_summary = plan_summary(&branch);
-                branch_summary.insert("unionAll".to_owned(), Value::Boolean(part.all));
-                branches.push(Value::Map(branch_summary));
-            }
-            BTreeMap::from([
-                ("operator".to_owned(), Value::String("UNION".to_owned())),
-                ("branches".to_owned(), Value::List(branches)),
-                (
-                    "returnColumns".to_owned(),
-                    Value::List(columns.into_iter().map(Value::String).collect()),
-                ),
-            ])
-        }
         write => {
             let (operator, projection) = match &write {
                 Statement::Create(write) => ("CREATE", Some(&write.returns)),
@@ -9900,7 +9776,7 @@ fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<Que
                     MergeStatement::Node { returns, .. }
                     | MergeStatement::Relationship { returns, .. },
                 ) => ("MERGE", Some(returns)),
-                Statement::Single(_) | Statement::Union { .. } => {
+                Statement::Single(_) => {
                     unreachable!("query matched above")
                 }
             };
@@ -9944,7 +9820,7 @@ fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<Que
 }
 
 fn plan_summary(plan: &crate::cypher::planner::Plan) -> BTreeMap<String, Value> {
-    BTreeMap::from([
+    let mut summary = BTreeMap::from([
         (
             "boundVariables".to_owned(),
             Value::List(
@@ -9984,7 +9860,18 @@ fn plan_summary(plan: &crate::cypher::planner::Plan) -> BTreeMap<String, Value> 
             "transactionSubqueryCount".to_owned(),
             Value::Integer(plan.transaction_subqueries.len() as i64),
         ),
-    ])
+    ]);
+    if !plan.union_parts.is_empty() {
+        let mut branches = vec![Value::Map(summary.clone())];
+        branches.extend(plan.union_parts.iter().map(|part| {
+            let mut arm = plan_summary(&part.plan);
+            arm.insert("unionAll".to_owned(), Value::Boolean(part.all));
+            Value::Map(arm)
+        }));
+        summary.insert("operator".to_owned(), Value::String("UNION".to_owned()));
+        summary.insert("branches".to_owned(), Value::List(branches));
+    }
+    summary
 }
 
 fn set_entity_id(ids: &BTreeMap<String, EntityId>, variable: &str) -> Result<EntityId> {
@@ -10065,6 +9952,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         finish: false,
         next: false,
         next_segments: Vec::new(),
+        union_parts: Vec::new(),
         when: false,
         when_branches: Vec::new(),
         update: None,
