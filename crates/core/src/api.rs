@@ -668,25 +668,60 @@ impl Graph {
         has_next_segment: bool,
     ) -> Result<QueryResult> {
         let mut rows = evaluate_plan_rows(&self.read_storage(), &plan, params, input_rows)?;
-        let Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) = &plan.update else {
-            unreachable!("row update plan is checked by caller");
-        };
-        for row in &mut rows {
-            self.check_query_control()?;
-            let properties = node
-                .properties
-                .iter()
-                .map(|property| {
-                    evaluate_row_expression(&self.read_storage(), row, &property.expression, params)
-                        .map(|value| (property.key.clone(), value))
-                })
-                .collect::<Result<Properties>>()?;
-            let id = self
-                .write_storage()?
-                .create_node(node.labels.clone(), properties)?;
-            if let Some(variable) = &node.variable {
-                row.insert(variable.clone(), Binding::Node(id));
+        match &plan.update {
+            Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
+                for row in &mut rows {
+                    self.check_query_control()?;
+                    let properties = node
+                        .properties
+                        .iter()
+                        .map(|property| {
+                            evaluate_row_expression(
+                                &self.read_storage(),
+                                row,
+                                &property.expression,
+                                params,
+                            )
+                            .map(|value| (property.key.clone(), value))
+                        })
+                        .collect::<Result<Properties>>()?;
+                    let id = self
+                        .write_storage()?
+                        .create_node(node.labels.clone(), properties)?;
+                    if let Some(variable) = &node.variable {
+                        row.insert(variable.clone(), Binding::Node(id));
+                    }
+                }
             }
+            Some(RowUpdate::Delete { variable, detach }) => {
+                for row in &rows {
+                    self.check_query_control()?;
+                    match row.get(variable) {
+                        Some(Binding::Node(id)) => {
+                            if *detach {
+                                self.write_storage()?.detach_delete_node(*id)?;
+                            } else {
+                                self.write_storage()?.delete_node(*id)?;
+                            }
+                        }
+                        Some(Binding::Relationship(id)) => {
+                            self.write_storage()?.delete_relationship(*id)?;
+                        }
+                        Some(Binding::Null) | None => {}
+                        Some(Binding::Value(_)) => {
+                            return Err(Error::Validation(format!(
+                                "DELETE variable `{variable}` is not a graph entity"
+                            )));
+                        }
+                        Some(Binding::Path(_)) => {
+                            return Err(Error::Validation(format!(
+                                "DELETE variable `{variable}` is a path, not a graph entity"
+                            )));
+                        }
+                    }
+                }
+            }
+            None => unreachable!("row update plan is checked by caller"),
         }
         if plan.finish {
             let rows = if has_next_segment {
@@ -3367,6 +3402,50 @@ mod transaction_option_tests {
             ),
             Err(Error::AccessMode)
         ));
+    }
+
+    #[test]
+    fn conditional_delete_updates_selected_rows_and_rolls_back_on_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchDelete {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:BranchDelete {id: 2})", Params::new())
+            .unwrap();
+
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchDelete) WHERE n.id = 1 RETURN n NEXT \
+                 WHEN n.id = 1 THEN DELETE n",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(result.rows.is_empty());
+        let count = graph
+            .query(
+                "MATCH (n:BranchDelete) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(1)]);
+
+        let failed = graph.query(
+            "CYPHER 25 MATCH (n:BranchDelete) RETURN n NEXT \
+             WHEN n.id = 2 THEN DELETE n",
+            Params::new(),
+        );
+        assert!(failed.is_ok());
+        let remaining = graph
+            .query(
+                "MATCH (n:BranchDelete) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(remaining.rows[0].values, [Value::Integer(0)]);
     }
 
     #[test]

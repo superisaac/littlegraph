@@ -317,18 +317,24 @@ fn plan_with_external_bindings(
     for start in &query.start {
         bound_variables.push(start.variable.clone());
     }
-    if let Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) = &query.update {
-        for property in &node.properties {
-            validate_expression(&property.expression, &bound_variables)?;
-        }
-        if let Some(variable) = &node.variable {
-            if bound_variables.contains(variable) {
-                return Err(Error::Validation(format!(
-                    "CREATE or INSERT variable `{variable}` is already bound"
-                )));
+    match &query.update {
+        Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
+            for property in &node.properties {
+                validate_expression(&property.expression, &bound_variables)?;
             }
-            bound_variables.push(variable.clone());
+            if let Some(variable) = &node.variable {
+                if bound_variables.contains(variable) {
+                    return Err(Error::Validation(format!(
+                        "CREATE or INSERT variable `{variable}` is already bound"
+                    )));
+                }
+                bound_variables.push(variable.clone());
+            }
         }
+        Some(RowUpdate::Delete { variable, .. }) => {
+            validate_return_variable(variable, &bound_variables)?;
+        }
+        None => {}
     }
     validate_match_predicates_from(
         &pre_with_match_clauses,

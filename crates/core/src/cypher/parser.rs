@@ -1163,6 +1163,7 @@ impl QueryBuilder {
             Clause::Insert(insert) if self.allow_row_updates => {
                 self.push_create_node(insert, RowUpdate::InsertNode)
             }
+            Clause::Delete(delete) if self.allow_row_updates => self.push_row_delete(delete),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1598,6 +1599,29 @@ impl QueryBuilder {
             ));
         }
         self.update = Some(update(pattern.start));
+        Ok(())
+    }
+
+    fn push_row_delete(&mut self, delete: cypher_rs_zk::DeleteClause) -> Result<()> {
+        if delete.expressions.len() != 1 {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional DELETE supports one variable per branch".to_owned(),
+            ));
+        }
+        let Expr::Variable(variable) = delete
+            .expressions
+            .into_iter()
+            .next()
+            .expect("one expression")
+        else {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional DELETE supports variables".to_owned(),
+            ));
+        };
+        self.update = Some(RowUpdate::Delete {
+            variable,
+            detach: delete.detach,
+        });
         Ok(())
     }
 

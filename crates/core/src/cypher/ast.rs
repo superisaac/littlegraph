@@ -270,6 +270,7 @@ impl Query {
 pub enum RowUpdate {
     CreateNode(NodePattern),
     InsertNode(NodePattern),
+    Delete { variable: String, detach: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
