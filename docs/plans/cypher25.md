@@ -343,6 +343,9 @@ The repository currently has the following completed checkpoints.
 - Conditional branches can create or insert a single node per selected row.
   Branch writes share the enclosing transaction and roll back on a later
   statement error.
+- Conditional branches can delete one bound node or relationship per selected
+  row. `DETACH DELETE` is supported for node bindings and participates in the
+  enclosing transaction.
 - `NEXT` segments plan and execute as chained column scopes, with conditional
   segments exporting only their branch output columns.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass

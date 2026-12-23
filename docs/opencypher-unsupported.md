@@ -27,7 +27,8 @@ the first branch determines their order. Conditional segments export branch
 columns to a following `NEXT`. Braced branch bodies preserve outer bindings
 across internal `NEXT` segments. Nested `WHEN` branches execute in branch bodies
 and read-only `CALL` subqueries. Conditional write bodies support one node
-pattern in `CREATE` or `INSERT` within the enclosing statement transaction.
+pattern in `CREATE` or `INSERT`, or one bound graph entity in `DELETE`, within
+the enclosing statement transaction. `DETACH DELETE` supports node bindings.
 
 `USE 'neo4j'` is executable for the embedded database. Other graph names and
 dynamic graph expressions return explicit validation or capability errors.
