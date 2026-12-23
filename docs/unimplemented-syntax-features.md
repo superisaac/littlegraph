@@ -57,6 +57,8 @@ Writes require `Graph::open_neo4j_writable`. The parser accepts these
 restricted statement shapes:
 
 - one standalone node pattern in `CREATE`;
+- one node pattern in `CREATE` or `INSERT` inside a `WHEN` branch or a
+  `NEXT` segment;
 - one relationship pattern in `CREATE` after one or more `MATCH` clauses;
 - standalone node `MERGE`, or relationship `MERGE` after `MATCH`, with
   `ON CREATE SET` and `ON MATCH SET`;

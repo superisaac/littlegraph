@@ -127,8 +127,23 @@ pub(crate) fn execute_with_rows(
     params: &Params,
     initial_rows: Vec<Row>,
 ) -> Result<QueryResult> {
+    if plan.update.is_some() {
+        return Err(Error::UnsupportedWriteQuery(
+            "row updates require a writable executor".to_owned(),
+        ));
+    }
+    let rows = evaluate_plan_rows(storage, &plan, params, initial_rows)?;
+    project_plan_rows(storage, &plan, params, rows)
+}
+
+pub(crate) fn evaluate_plan_rows(
+    storage: &dyn StorageInterface,
+    plan: &Plan,
+    params: &Params,
+    initial_rows: Vec<Row>,
+) -> Result<Vec<Row>> {
     storage.check_query_control()?;
-    let match_clauses = plan_match_clauses(&plan);
+    let match_clauses = plan_match_clauses(plan);
     for clause in &match_clauses {
         for pattern in &clause.patterns {
             validate_params(pattern, params)?;
@@ -273,6 +288,15 @@ pub(crate) fn execute_with_rows(
         rows = apply_match_clause(storage, params, rows, clause)?;
     }
 
+    Ok(rows)
+}
+
+pub(crate) fn project_plan_rows(
+    storage: &dyn StorageInterface,
+    plan: &Plan,
+    params: &Params,
+    mut rows: Vec<Row>,
+) -> Result<QueryResult> {
     let columns = plan.returns.iter().map(return_column).collect::<Vec<_>>();
     if return_items_include_aggregate(&plan.returns) {
         let mut projected_rows =

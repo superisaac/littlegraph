@@ -9,9 +9,9 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 
 | Construct | Parser | Semantic/plan | Execution | Backend | Status | Reference |
 | --- | --- | --- | --- | --- | --- | --- |
-| `LET` | yes | yes | sequential bindings with redeclaration and aggregate checks | record backend | executable | `let_bindings_enforce_cypher25_scope_rules` |
+| `LET` | yes | yes | sequential bindings with redeclaration and aggregate checks | record backend | executable | `let_bindings_enforce_cypher25_scope_rules`; binding order within a clause follows this plan |
 | `USE` | yes | yes | embedded `neo4j` only | graph selection | partial | `api::transaction_option_tests::use_embedded_graph_executes_through_public_api` |
-| `WHEN` / `ELSE` | yes | yes | per-row branches with outer scope, boolean predicates, nested branches, and matching output columns | row executor | partial | `conditional_branches_enforce_column_and_scope_semantics` |
+| `WHEN` / `ELSE` | yes | yes | per-row branches with named output alignment and single-node `CREATE` or `INSERT` | row executor / record writer | partial | Neo4j `GQL_42N3A_IncompatibleConditionalQueryTest`, `conditional_branches_enforce_column_and_scope_semantics`, `conditional_node_writes_share_the_statement_transaction` |
 | `NEXT` | yes | yes | chained row propagation with branch column exports and preserved branch outer bindings | row executor | partial | `conditional_branches_enforce_column_and_scope_semantics` |
 | `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
 | `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
@@ -29,7 +29,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | scalar/collection expressions | yes | yes | supported subset, including map-bound map projections | value executor | partial | expression parser/executor tests |
 | temporal/spatial/vector constructors | yes | yes | tagged value-map construction | query value executor | executable subset | temporal/spatial/vector API test |
 | `INSERT` | yes | yes | create-like materialization | create backend | executable subset | insert API tests |
-| `REPLACE` | yes | yes | create-like materialization | create backend | executable subset | replace API tests |
+| `REPLACE` | yes | yes | create-like materialization as a parser extension | create backend | executable subset | replace API tests; the Neo4j 2026.11.0 Cypher 25 grammar has no graph-pattern `REPLACE` clause |
 | multiple write clauses | parse boundary | no | no | none | unsupported | stable unsupported-write diagnostic |
 | schema index syntax | yes | yes | named range indexes with existence modifiers | schema mutation hook | executable subset | schema dispatch and reopen tests |
 | schema physical mutation | yes | yes | non-unique range indexes with create/drop, rollback, and same-transaction metadata visibility; existence constraint map codec and stable parser boundary | Neo4j record schema writer | executable subset | schema command reopen, rollback, visibility, and schema codec/parser tests |

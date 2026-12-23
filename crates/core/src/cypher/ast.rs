@@ -175,6 +175,7 @@ pub struct Query {
     pub next_segments: Vec<Query>,
     pub when: bool,
     pub when_branches: Vec<WhenBranch>,
+    pub update: Option<RowUpdate>,
     pub transaction_subqueries: Vec<TransactionSubquery>,
     pub schema_commands: Vec<SchemaCommand>,
     pub admin_commands: Vec<AdminCommand>,
@@ -228,6 +229,23 @@ pub struct Query {
     pub order_by: Vec<OrderItem>,
     pub skip: Option<RowCount>,
     pub limit: Option<RowCount>,
+}
+
+impl Query {
+    pub(crate) fn has_row_update(&self) -> bool {
+        self.update.is_some()
+            || self.next_segments.iter().any(Self::has_row_update)
+            || self
+                .when_branches
+                .iter()
+                .any(|branch| branch.query.has_row_update())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowUpdate {
+    CreateNode(NodePattern),
+    InsertNode(NodePattern),
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -15,14 +15,14 @@ use crate::cypher::ast::{
     CreateStatement, DeleteStatement, Direction, Expression, ForeachStatement,
     InverseTrigonometricMode, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern,
     Operand, Pattern, Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement,
-    ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, SchemaCommand, SetItem,
-    SetStatement, Statement, StringOperator, StringSliceMode, TransactionDisjoint,
+    ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, RowUpdate, SchemaCommand,
+    SetItem, SetStatement, Statement, StringOperator, StringSliceMode, TransactionDisjoint,
     TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
-    evaluate_count_query, evaluate_exists_query, evaluate_row_expression,
-    evaluate_write_procedure_invocations, execute, execute_with_rows, pattern_matches, Binding,
-    Row, WriteProcedureStage,
+    evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
+    evaluate_write_procedure_invocations, execute, execute_with_rows, pattern_matches,
+    project_plan_rows, Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement;
 use crate::cypher::planner::{plan, plan_output_columns};
@@ -568,7 +568,8 @@ impl Graph {
             let segments = std::mem::take(&mut plan.next_segments);
             let context = self.execute_plan_without_next(plan, params)?;
             let input_rows = query_result_to_rows(context);
-            let mut result = self.execute_conditional_rows(&branches, params, input_rows)?;
+            let mut result =
+                self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?;
             for segment in segments {
                 let input_rows = query_result_to_rows(result);
                 result = self.execute_plan_with_rows(segment, params, input_rows)?;
@@ -592,6 +593,7 @@ impl Graph {
         branches: &[crate::cypher::planner::PlannedWhenBranch],
         params: &Params,
         input_rows: Vec<Row>,
+        has_next_segment: bool,
     ) -> Result<QueryResult> {
         let columns = branches
             .first()
@@ -617,18 +619,32 @@ impl Graph {
                     }
                 }
             }
-            let Some(branch) = selected else {
+            let branch_result = selected
+                .map(|branch| self.execute_plan_with_rows(branch.plan.clone(), params, vec![row]))
+                .transpose()?;
+            if columns.is_empty() {
+                if has_next_segment {
+                    rows.push(Record { values: Vec::new() });
+                }
+                continue;
+            }
+            let (Some(branch), Some(branch_result)) = (selected, branch_result) else {
                 continue;
             };
-            let mut branch_result =
-                self.execute_plan_with_rows(branch.plan.clone(), params, vec![row])?;
             if branch_result.columns.len() != columns.len() {
                 return Err(Error::Validation(format!(
                     "WHEN branch columns must match: expected {:?}, got {:?}",
                     columns, branch_result.columns
                 )));
             }
-            rows.append(&mut branch_result.rows);
+            for mut record in branch_result.rows {
+                let values = branch
+                    .output_order
+                    .iter()
+                    .map(|index| std::mem::replace(&mut record.values[*index], Value::Null))
+                    .collect();
+                rows.push(Record { values });
+            }
         }
         Ok(QueryResult { columns, rows })
     }
@@ -639,34 +655,80 @@ impl Graph {
         params: &Params,
         input_rows: Vec<Row>,
     ) -> Result<QueryResult> {
+        self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
         if !plan.when_branches.is_empty() {
             let branches = std::mem::take(&mut plan.when_branches);
             let segments = std::mem::take(&mut plan.next_segments);
             let context = execute_with_rows(&self.read_storage(), plan, params, input_rows)?;
             let input_rows = query_result_to_rows(context);
-            let mut result = self.execute_conditional_rows(&branches, params, input_rows)?;
+            let mut result =
+                self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?;
             for segment in segments {
                 let input_rows = query_result_to_rows(result);
                 result = self.execute_plan_with_rows(segment, params, input_rows)?;
             }
             return Ok(result);
         }
-        if plan.finish {
-            return Ok(QueryResult {
+        let segments = std::mem::take(&mut plan.next_segments);
+        let mut result = if plan.update.is_some() {
+            self.execute_row_update(plan, params, input_rows, !segments.is_empty())?
+        } else if plan.finish {
+            QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
+            }
+        } else {
+            execute_with_rows(&self.read_storage(), plan, params, input_rows)?
+        };
+        for segment in segments {
+            let input_rows = query_result_to_rows(result);
+            result = self.execute_plan_with_rows(segment, params, input_rows)?;
+        }
+        Ok(result)
+    }
+
+    fn execute_row_update(
+        &mut self,
+        plan: crate::cypher::planner::Plan,
+        params: &Params,
+        input_rows: Vec<Row>,
+        has_next_segment: bool,
+    ) -> Result<QueryResult> {
+        let mut rows = evaluate_plan_rows(&self.read_storage(), &plan, params, input_rows)?;
+        let Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) = &plan.update else {
+            unreachable!("row update plan is checked by caller");
+        };
+        for row in &mut rows {
+            self.check_query_control()?;
+            let properties = node
+                .properties
+                .iter()
+                .map(|property| {
+                    evaluate_row_expression(&self.read_storage(), row, &property.expression, params)
+                        .map(|value| (property.key.clone(), value))
+                })
+                .collect::<Result<Properties>>()?;
+            let id = self
+                .write_storage()?
+                .create_node(node.labels.clone(), properties)?;
+            if let Some(variable) = &node.variable {
+                row.insert(variable.clone(), Binding::Node(id));
+            }
+        }
+        if plan.finish {
+            let rows = if has_next_segment {
+                rows.into_iter()
+                    .map(|_| Record { values: Vec::new() })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows,
             });
         }
-        if !plan.next_segments.is_empty() {
-            let segments = std::mem::take(&mut plan.next_segments);
-            let mut result = execute_with_rows(&self.read_storage(), plan, params, input_rows)?;
-            for segment in segments {
-                let input_rows = query_result_to_rows(result);
-                result = self.execute_plan_with_rows(segment, params, input_rows)?;
-            }
-            return Ok(result);
-        }
-        execute_with_rows(&self.read_storage(), plan, params, input_rows)
+        project_plan_rows(&self.read_storage(), &plan, params, rows)
     }
 
     fn execute_transaction_subquery(
@@ -1208,30 +1270,16 @@ impl Graph {
         if !plan.admin_commands.is_empty() {
             return self.execute_admin_commands(&plan.admin_commands);
         }
+        self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+        if plan.update.is_some() {
+            let has_next_segment = !plan.next_segments.is_empty();
+            return self.execute_row_update(plan, params, vec![Row::new()], has_next_segment);
+        }
         if plan.finish {
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             });
-        }
-        if let Some(selection) = &plan.graph_selection {
-            let selected = match selection {
-                Expression::Literal(value) => value.clone(),
-                Expression::Parameter(name) => params
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
-                _ => {
-                    return Err(Error::UnsupportedQueryFeature(
-                        "dynamic USE graph expression".to_owned(),
-                    ))
-                }
-            };
-            if selected != Value::String("neo4j".to_owned()) {
-                return Err(Error::UnsupportedQueryFeature(
-                    "USE only supports the embedded neo4j graph".to_owned(),
-                ));
-            }
         }
         let procedure_stages = [
             &plan.procedure_calls,
@@ -1318,6 +1366,31 @@ impl Graph {
 
     fn write_storage(&mut self) -> Result<&mut dyn WritableStorage> {
         self.backend.write()
+    }
+
+    fn validate_graph_selection(
+        &self,
+        selection: Option<&Expression>,
+        params: &Params,
+    ) -> Result<()> {
+        let selected = match selection {
+            None => return Ok(()),
+            Some(Expression::Literal(value)) => value,
+            Some(Expression::Parameter(name)) => params
+                .get(name)
+                .ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
+            _ => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "dynamic USE graph expression".to_owned(),
+                ))
+            }
+        };
+        if !matches!(selected, Value::String(name) if name == "neo4j") {
+            return Err(Error::UnsupportedQueryFeature(
+                "USE only supports the embedded neo4j graph".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
@@ -2183,6 +2256,9 @@ impl Drop for Transaction<'_> {
 
 fn is_write_statement(statement: &Statement) -> Result<bool> {
     fn query_writes(query: &Query) -> Result<bool> {
+        if query.has_row_update() {
+            return Ok(true);
+        }
         query
             .procedure_calls
             .iter()
@@ -3051,17 +3127,25 @@ mod transaction_option_tests {
         assert_eq!(preserved_outer.columns, ["result"]);
         assert_eq!(preserved_outer.rows[0].values[0], Value::Integer(21));
 
-        let unnamed = graph
+        let reordered = graph
             .query(
-                "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2",
+                "CYPHER 25 WHEN false THEN RETURN 2 AS y, 3 AS x ELSE RETURN 2 AS x, 5 AS y",
                 Params::new(),
             )
             .unwrap();
-        assert_eq!(unnamed.rows[0].values[0], Value::Integer(1));
+        assert_eq!(reordered.columns, ["y", "x"]);
+        assert_eq!(
+            reordered.rows[0].values,
+            [Value::Integer(5), Value::Integer(2)]
+        );
 
         for (query, expected) in [
             (
-                "CYPHER 25 WHEN true THEN RETURN 1 NEXT WHEN false THEN RETURN 1, 2",
+                "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2",
+                "must use AS",
+            ),
+            (
+                "CYPHER 25 WHEN true THEN RETURN 1 AS x NEXT WHEN false THEN RETURN 1 AS x, 2 AS y",
                 "same number of columns",
             ),
             (
@@ -3215,6 +3299,74 @@ mod transaction_option_tests {
             )
             .expect_err("subquery expression bindings must not leak");
         assert!(isolated.to_string().contains("inner"));
+    }
+
+    #[test]
+    fn conditional_node_writes_share_the_statement_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let result = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS n RETURN n NEXT \
+                 WHEN n = 2 THEN { CREATE (m:BranchWrite {value: n}) RETURN m.value AS value } \
+                 ELSE RETURN n AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>(),
+            [vec![Value::Integer(1)], vec![Value::Integer(2)]],
+        );
+
+        let mut transaction = graph.transaction().unwrap();
+        let inserted = transaction
+            .query(
+                "CYPHER 25 WHEN true THEN { INSERT (:BranchWrite {value: 3}) FINISH }",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(inserted.rows.is_empty());
+        let count = transaction
+            .query("MATCH (n:BranchWrite) RETURN count(n) AS n", Params::new())
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(2)]);
+        transaction.rollback().unwrap();
+
+        let failed = graph.query(
+            "CYPHER 25 UNWIND [1, 0] AS n RETURN n NEXT \
+             WHEN true THEN CREATE (:BranchWrite {value: 10 / n})",
+            Params::new(),
+        );
+        assert!(failed.is_err());
+        let persisted = graph
+            .query(
+                "MATCH (n:BranchWrite) RETURN n.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(persisted.rows.len(), 1);
+        assert_eq!(persisted.rows[0].values, [Value::Integer(2)]);
+
+        let mut read_only = graph
+            .transaction_with_options(TransactionOptions {
+                read_only: true,
+                ..TransactionOptions::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            read_only.query(
+                "CYPHER 25 WHEN false THEN CREATE (:BranchWrite)",
+                Params::new()
+            ),
+            Err(Error::AccessMode)
+        ));
     }
 
     #[test]
@@ -9274,6 +9426,7 @@ fn query_from_matches(matches: Vec<MatchClause>, returns: ReturnProjection) -> R
         next_segments: Vec::new(),
         when: false,
         when_branches: Vec::new(),
+        update: None,
         transaction_subqueries: Vec::new(),
         schema_commands: Vec::new(),
         admin_commands: Vec::new(),

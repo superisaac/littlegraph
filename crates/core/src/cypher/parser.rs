@@ -19,9 +19,9 @@ use crate::cypher::ast::{
     MergeAction, MergeBranch, MergeStatement, NodePattern, Operand, OrderDirection, OrderItem,
     Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query,
     QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
-    ReturnProjection, RowCount, SchemaCommand, SetItem, SetStatement, StartClause, StartEntity,
-    StartLookup, Statement, StringOperator, TransactionDisjoint, TransactionSubquery, UnwindClause,
-    WhenBranch, WithProjection,
+    ReturnProjection, RowCount, RowUpdate, SchemaCommand, SetItem, SetStatement, StartClause,
+    StartEntity, StartLookup, Statement, StringOperator, TransactionDisjoint, TransactionSubquery,
+    UnwindClause, WhenBranch, WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -137,7 +137,7 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
         .iter()
         .any(|clause| matches!(clause, Clause::Next))
     {
-        let built = build_query_from_clauses(query.clauses, options)?;
+        let built = build_query_from_clauses_with_options(query.clauses, options, false, true)?;
         return Ok(Statement::Single(built));
     }
     if query
@@ -187,17 +187,18 @@ pub fn parse_query(input: &str) -> Result<Query> {
 }
 
 fn build_query_from_clauses(clauses: Vec<Clause>, options: QueryOptions) -> Result<Query> {
-    build_query_from_clauses_with_options(clauses, options, false)
+    build_query_from_clauses_with_options(clauses, options, false, false)
 }
 
 fn build_subquery_expression_query(clauses: Vec<Clause>) -> Result<Query> {
-    build_query_from_clauses_with_options(clauses, QueryOptions::default(), true)
+    build_query_from_clauses_with_options(clauses, QueryOptions::default(), true, false)
 }
 
 fn build_query_from_clauses_with_options(
     clauses: Vec<Clause>,
     options: QueryOptions,
     allow_missing_return: bool,
+    allow_row_updates: bool,
 ) -> Result<Query> {
     if clauses.iter().any(|clause| matches!(clause, Clause::Next)) {
         let mut segments = vec![Vec::new()];
@@ -213,6 +214,7 @@ fn build_query_from_clauses_with_options(
             .map(|clauses| {
                 let builder = QueryBuilder {
                     allow_missing_return,
+                    allow_row_updates,
                     ..QueryBuilder::default()
                 };
                 builder.build_with_options(clauses, options.clone())
@@ -225,6 +227,7 @@ fn build_query_from_clauses_with_options(
     }
     let builder = QueryBuilder {
         allow_missing_return,
+        allow_row_updates,
         ..QueryBuilder::default()
     };
     builder.build_with_options(clauses, options)
@@ -837,6 +840,8 @@ enum PredicateTarget {
 struct QueryBuilder {
     options: QueryOptions,
     allow_missing_return: bool,
+    allow_row_updates: bool,
+    update: Option<RowUpdate>,
     scope: Scope,
     initial_matches: Vec<MatchClause>,
     unwinds: Vec<UnwindClause>,
@@ -892,6 +897,9 @@ impl QueryBuilder {
             self.push(clause)?;
         }
 
+        if self.update.is_some() && self.returns.is_none() {
+            self.finish = true;
+        }
         let implicit_return = self.returns.is_none();
         if implicit_return
             && !self.allow_missing_return
@@ -929,6 +937,7 @@ impl QueryBuilder {
             next_segments: Vec::new(),
             when: self.when,
             when_branches: self.when_branches,
+            update: self.update,
             transaction_subqueries: self.transaction_subqueries,
             schema_commands: self.schema_commands,
             admin_commands: self.admin_commands,
@@ -986,6 +995,20 @@ impl QueryBuilder {
     }
 
     fn push(&mut self, clause: Clause) -> Result<()> {
+        if self.update.is_some()
+            && !matches!(
+                clause,
+                Clause::Return(_)
+                    | Clause::OrderBy(_)
+                    | Clause::Skip(_)
+                    | Clause::Limit(_)
+                    | Clause::Finish
+            )
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "a row update may only be followed by RETURN or FINISH".to_owned(),
+            ));
+        }
         match clause {
             Clause::Match(clause) => self.push_match(clause),
             Clause::Where(expression) => self.push_where(expression),
@@ -996,6 +1019,12 @@ impl QueryBuilder {
             Clause::Skip(expression) => self.push_row_count(expression, false),
             Clause::Limit(expression) => self.push_row_count(expression, true),
             Clause::Unwind(clause) => self.push_unwind(clause),
+            Clause::Create(create) if self.allow_row_updates => {
+                self.push_create_node(create, RowUpdate::CreateNode)
+            }
+            Clause::Insert(insert) if self.allow_row_updates => {
+                self.push_create_node(insert, RowUpdate::InsertNode)
+            }
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1388,18 +1417,46 @@ impl QueryBuilder {
         for branch in when.branches {
             self.when_branches.push(WhenBranch {
                 predicate: convert_expression(branch.predicate)?,
-                query: Box::new(build_query_from_clauses(
+                query: Box::new(build_query_from_clauses_with_options(
                     branch.clauses,
                     self.options.clone(),
+                    false,
+                    true,
                 )?),
             });
         }
         if let Some(else_branch) = when.else_branch {
             self.when_branches.push(WhenBranch {
                 predicate: Expression::Literal(Value::Boolean(true)),
-                query: Box::new(build_query_from_clauses(else_branch, self.options.clone())?),
+                query: Box::new(build_query_from_clauses_with_options(
+                    else_branch,
+                    self.options.clone(),
+                    false,
+                    true,
+                )?),
             });
         }
+        Ok(())
+    }
+
+    fn push_create_node(
+        &mut self,
+        create: CypherCreateClause,
+        update: fn(NodePattern) -> RowUpdate,
+    ) -> Result<()> {
+        let [pattern]: [_; 1] = create.patterns.try_into().map_err(|_| {
+            Error::UnsupportedWriteQuery("row updates support one node pattern".to_owned())
+        })?;
+        let pattern = convert_pattern(pattern)?;
+        if !pattern.chains.is_empty()
+            || pattern.variable.is_some()
+            || pattern.shortest_path.is_some()
+        {
+            return Err(Error::UnsupportedWriteQuery(
+                "row updates support an unnamed single-node path".to_owned(),
+            ));
+        }
+        self.update = Some(update(pattern.start));
         Ok(())
     }
 
@@ -1506,6 +1563,11 @@ fn query_to_call_subquery(
     imports: &cypher_rs_zk::SubqueryImports,
     optional: bool,
 ) -> Result<CallSubquery> {
+    if query.has_row_update() {
+        return Err(Error::UnsupportedWriteQuery(
+            "row updates in CALL subqueries require a writable subquery executor".to_owned(),
+        ));
+    }
     let import_all = matches!(imports, cypher_rs_zk::SubqueryImports::All);
     let imports = match imports {
         cypher_rs_zk::SubqueryImports::All => Vec::new(),

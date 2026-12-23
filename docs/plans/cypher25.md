@@ -332,11 +332,17 @@ The repository currently has the following completed checkpoints.
   aggregate expressions have public API execution coverage.
 - `LET` bindings execute sequentially within a clause, reject redeclaration
   of visible variables, and reject aggregate projections through public API
-  tests.
+  tests. The sequential behavior is a littlegraph extension. In Neo4j 2026.11.0,
+  a binding in the same `LET` clause is outside the scope of its sibling
+  expressions.
 - `WHEN` predicates execute against preceding clause rows, reject non-boolean
   and duplicate-output branches, require matching branch column counts and
   named columns, support nested branches and conditional `CALL` subqueries,
-  and preserve outer bindings across internal branch `NEXT` segments.
+  and preserve outer bindings across internal branch `NEXT` segments. Branches
+  align their named outputs to the first branch's column order.
+- Conditional branches can create or insert a single node per selected row.
+  Branch writes share the enclosing transaction and roll back on a later
+  statement error.
 - `NEXT` segments plan and execute as chained column scopes, with conditional
   segments exporting only their branch output columns.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
@@ -345,7 +351,9 @@ The repository currently has the following completed checkpoints.
   API tests that verify storage state remains unchanged.
 - Node and relationship `INSERT` use the existing create backends. Node and
   relationship `REPLACE` retain distinct statement variants and currently use
-  the same graph-pattern materialization backend.
+  the same graph-pattern materialization backend. Graph-pattern `REPLACE` is an
+  extension exposed by the parser dependency. The selected Neo4j grammar only
+  uses `REPLACE` in an administration command and as an identifier.
 - `EXISTS { ... }` and `COUNT { ... }` execute supported read query bodies in
   row context, including correlated outer bindings, `WITH`, pagination, nested
   subquery expressions, and omitted final `RETURN` clauses.
@@ -375,8 +383,8 @@ The repository currently has the following completed checkpoints.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 
-The remaining implementation work is concentrated in conditional branch write
-bodies, transaction write batches and automatic disjoint-key inference,
+The remaining implementation work includes additional conditional branch update
+operations, transaction write batches and automatic disjoint-key inference,
 replacement-specific storage semantics, complex quantified path and repeatable
 element semantics,
 unsupported function/write combinations, and Neo4j conformance coverage.

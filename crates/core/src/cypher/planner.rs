@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::cypher::ast::{
     CallSubquery, Expression, MatchClause, Operand, OrderItem, Pattern, Predicate, ProcedureCall,
-    Query, ReturnExpression, ReturnItem, ReturnProjection, RowCount, TransactionDisjoint,
-    UnwindClause, WithProjection,
+    Query, ReturnExpression, ReturnItem, ReturnProjection, RowCount, RowUpdate,
+    TransactionDisjoint, UnwindClause, WithProjection,
 };
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureMode};
 use crate::error::{Error, Result};
@@ -16,6 +16,7 @@ pub struct Plan {
     pub graph_selection: Option<Expression>,
     pub finish: bool,
     pub when_branches: Vec<PlannedWhenBranch>,
+    pub update: Option<RowUpdate>,
     pub next_segments: Vec<Plan>,
     pub transaction_subqueries: Vec<crate::cypher::ast::TransactionSubquery>,
     pub schema_commands: Vec<crate::cypher::ast::SchemaCommand>,
@@ -76,6 +77,7 @@ pub struct Plan {
 pub struct PlannedWhenBranch {
     pub predicate: Expression,
     pub plan: Plan,
+    pub output_order: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -323,6 +325,19 @@ fn plan_with_external_bindings(
     for start in &query.start {
         bound_variables.push(start.variable.clone());
     }
+    if let Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) = &query.update {
+        for property in &node.properties {
+            validate_expression(&property.expression, &bound_variables)?;
+        }
+        if let Some(variable) = &node.variable {
+            if bound_variables.contains(variable) {
+                return Err(Error::Validation(format!(
+                    "CREATE or INSERT variable `{variable}` is already bound"
+                )));
+            }
+            bound_variables.push(variable.clone());
+        }
+    }
     validate_match_predicates_from(
         &pre_with_match_clauses,
         external_bindings.to_vec(),
@@ -413,7 +428,7 @@ fn plan_with_external_bindings(
         .filter(|variable| !is_internal_variable(variable))
         .cloned()
         .collect::<Vec<_>>();
-    let when_branches = query
+    let mut when_branches = query
         .when_branches
         .into_iter()
         .map(|branch| {
@@ -428,10 +443,11 @@ fn plan_with_external_bindings(
             Ok(PlannedWhenBranch {
                 predicate: branch.predicate,
                 plan: branch_plan,
+                output_order: Vec::new(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    validate_conditional_branch_columns(&when_branches)?;
+    align_conditional_branch_columns(&mut when_branches)?;
     let mut next_bindings = when_branches
         .first()
         .map(|branch| plan_output_columns(&branch.plan))
@@ -462,6 +478,7 @@ fn plan_with_external_bindings(
         graph_selection: query.graph_selection,
         finish: query.finish,
         when_branches,
+        update: query.update,
         next_segments,
         transaction_subqueries: query.transaction_subqueries,
         schema_commands: query.schema_commands,
@@ -707,7 +724,7 @@ fn plan_call_subqueries(
                 &call_post_with_match_bound_variables,
             )?,
         )?;
-        let when_branches = call
+        let mut when_branches = call
             .when_branches
             .iter()
             .map(|branch| {
@@ -722,10 +739,11 @@ fn plan_call_subqueries(
                 Ok(PlannedWhenBranch {
                     predicate: branch.predicate.clone(),
                     plan,
+                    output_order: Vec::new(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        validate_conditional_branch_columns(&when_branches)?;
+        align_conditional_branch_columns(&mut when_branches)?;
         let items = if when_branches.is_empty() {
             let items = expand_returns(&call.returns, &call_return_bound_variables);
             for item in &items {
@@ -1652,6 +1670,11 @@ fn validate_transaction_subquery(
     transaction: &crate::cypher::ast::TransactionSubquery,
     bound_variables: &[String],
 ) -> Result<()> {
+    if transaction.query.has_row_update() {
+        return Err(Error::UnsupportedWriteQuery(
+            "transaction subquery writes require an independent batch transaction".to_owned(),
+        ));
+    }
     if transaction.disjoint.is_some() && !transaction.concurrent {
         return Err(Error::Validation(
             "DISJOINT BY requires CONCURRENT TRANSACTIONS".to_owned(),
@@ -1708,31 +1731,26 @@ fn validate_transaction_subquery(
 }
 
 fn validate_conditional_branch_outputs(plan: &Plan) -> Result<()> {
-    let mut names = BTreeMap::<String, usize>::new();
+    let mut names = std::collections::BTreeSet::new();
     for item in plan_output_items(plan) {
-        if let Some(name) = conditional_output_name(item) {
-            let count = names.entry(name.clone()).or_default();
-            *count += 1;
-            if *count > 1 {
-                return Err(Error::Validation(format!(
-                    "WHEN branch has duplicate output column `{name}`"
-                )));
-            }
+        let name = conditional_output_name(item).ok_or_else(|| {
+            Error::Validation("RETURN expressions in WHEN branches must use AS".to_owned())
+        })?;
+        if !names.insert(name.clone()) {
+            return Err(Error::Validation(format!(
+                "WHEN branch has duplicate output column `{name}`"
+            )));
         }
     }
     Ok(())
 }
 
-fn validate_conditional_branch_columns(branches: &[PlannedWhenBranch]) -> Result<()> {
+fn align_conditional_branch_columns(branches: &mut [PlannedWhenBranch]) -> Result<()> {
     let Some(first) = branches.first() else {
         return Ok(());
     };
     let expected_columns = plan_output_columns(&first.plan);
-    let expected_names = plan_output_items(&first.plan)
-        .iter()
-        .map(conditional_output_name)
-        .collect::<Vec<_>>();
-    for branch in branches.iter().skip(1) {
+    for branch in branches {
         let columns = plan_output_columns(&branch.plan);
         if columns.len() != expected_columns.len() {
             return Err(Error::Validation(format!(
@@ -1741,22 +1759,17 @@ fn validate_conditional_branch_columns(branches: &[PlannedWhenBranch]) -> Result
                 columns.len()
             )));
         }
-        let names = plan_output_items(&branch.plan)
+        branch.output_order = expected_columns
             .iter()
-            .map(conditional_output_name)
-            .collect::<Vec<_>>();
-        if expected_names
-            .iter()
-            .zip(&names)
-            .any(|(expected, actual)| match (expected, actual) {
-                (Some(expected), Some(actual)) => expected != actual,
-                _ => false,
+            .map(|expected| {
+                columns
+                    .iter()
+                    .position(|column| column == expected)
+                    .ok_or_else(|| {
+                        Error::Validation("WHEN branches project different column names".to_owned())
+                    })
             })
-        {
-            return Err(Error::Validation(
-                "WHEN branches project different column names".to_owned(),
-            ));
-        }
+            .collect::<Result<Vec<_>>>()?;
     }
     Ok(())
 }
@@ -2284,6 +2297,11 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
 }
 
 fn validate_subquery_expression(query: &Query, bound_variables: &[String]) -> Result<()> {
+    if query.has_row_update() {
+        return Err(Error::Validation(
+            "subquery expressions cannot write".to_owned(),
+        ));
+    }
     plan_subquery_expression(query.clone(), bound_variables)?;
     Ok(())
 }
