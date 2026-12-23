@@ -2995,7 +2995,7 @@ mod transaction_option_tests {
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
         let result = graph.query("CYPHER 25 FINISH", Params::new()).unwrap();
         assert!(result.columns.is_empty());
-        assert_eq!(result.rows.len(), 1);
+        assert!(result.rows.is_empty());
         let after = graph
             .query("CYPHER 25 FINISH RETURN 1 AS value", Params::new())
             .expect_err("FINISH must terminate the query");
@@ -3452,7 +3452,7 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .unwrap();
-        assert_eq!(result.rows.len(), 1);
+        assert!(result.rows.is_empty());
         let count = graph
             .query(
                 "MATCH (n:BranchDelete) RETURN count(n) AS count",
