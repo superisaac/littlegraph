@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 use regex::Regex;
 
@@ -534,10 +535,8 @@ fn apply_load_csv_clause(
     };
     let content = if let Some(url) = path.strip_prefix("http://") {
         read_http_csv(url)?
-    } else if path.starts_with("https://") {
-        return Err(Error::UnsupportedQueryFeature(
-            "LOAD CSV HTTPS URLs require a TLS HTTP client backend".to_owned(),
-        ));
+    } else if let Some(url) = path.strip_prefix("https://") {
+        read_https_csv(url)?
     } else if path.contains("://") {
         return Err(Error::UnsupportedQueryFeature(
             "LOAD CSV URL scheme is unsupported".to_owned(),
@@ -625,6 +624,50 @@ fn read_http_csv(target: &str) -> Result<String> {
     if !status.starts_with("HTTP/1.1 2") && !status.starts_with("HTTP/1.0 2") {
         return Err(Error::Execution(format!(
             "LOAD CSV HTTP request failed: {status}"
+        )));
+    }
+    Ok(body.to_owned())
+}
+
+fn read_https_csv(target: &str) -> Result<String> {
+    let (authority, path) = target.split_once('/').unwrap_or((target, ""));
+    let (host, port) = authority
+        .rsplit_once(':')
+        .map_or((authority, 443), |(host, port)| {
+            (host, port.parse::<u16>().unwrap_or(443))
+        });
+    let tcp = TcpStream::connect((host, port)).map_err(|error| {
+        Error::Execution(format!("LOAD CSV cannot connect to `{target}`: {error}"))
+    })?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| Error::Validation(format!("LOAD CSV HTTPS host is invalid: `{host}`")))?;
+    let connection = rustls::ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|error| Error::Execution(format!("LOAD CSV TLS setup failed: {error}")))?;
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    let request = format!(
+        "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: text/csv, */*\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| Error::Execution(format!("LOAD CSV HTTPS request failed: {error}")))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| Error::Execution(format!("LOAD CSV HTTPS response failed: {error}")))?;
+    let response = String::from_utf8(response)
+        .map_err(|_| Error::Execution("LOAD CSV HTTPS response is not UTF-8".to_owned()))?;
+    let (headers, body) = response.split_once("\r\n\r\n").ok_or_else(|| {
+        Error::Execution("LOAD CSV HTTPS response has no HTTP header terminator".to_owned())
+    })?;
+    let status = headers.lines().next().unwrap_or_default();
+    if !status.starts_with("HTTP/1.1 2") && !status.starts_with("HTTP/1.0 2") {
+        return Err(Error::Execution(format!(
+            "LOAD CSV HTTPS request failed: {status}"
         )));
     }
     Ok(body.to_owned())

@@ -363,7 +363,9 @@ The repository currently has the following completed checkpoints.
   row context, including correlated outer bindings, `WITH`, pagination, nested
   subquery expressions, and omitted final `RETURN` clauses.
 - `LOAD CSV` supports local files with list rows and header maps.
-- `LOAD CSV` supports local files and HTTP URLs with list rows and header maps.
+- `LOAD CSV` supports local files, HTTP URLs, and HTTPS URLs with list rows and
+  header maps. HTTPS uses the Rustls client and the webpki root certificate
+  bundle.
 - `START` supports node and relationship `ALL` and numeric ID lookups.
 - Concurrent transaction subqueries evaluate explicit `DISJOINT BY` expressions
   once per input row when scheduling read batches. Each result is a separate

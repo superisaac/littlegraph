@@ -942,11 +942,13 @@ dependencies = [
  "chrono",
  "cypher-rs-zk",
  "regex",
+ "rustls",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 1.0.69",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2037,6 +2039,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1b4cb0cc549fcf58d7dfc081778139b3d283a081644e833e84682ad71cea24"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

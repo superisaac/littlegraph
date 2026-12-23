@@ -3546,7 +3546,7 @@ mod transaction_option_tests {
     }
 
     #[test]
-    fn load_csv_https_reports_a_tls_capability_error() {
+    fn load_csv_https_reports_tls_or_network_error() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
@@ -3557,7 +3557,7 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect_err("HTTPS requires a TLS backend");
-        assert!(error.to_string().contains("TLS HTTP client backend"));
+        assert!(error.to_string().contains("HTTPS") || error.to_string().contains("TLS"));
     }
 
     #[test]

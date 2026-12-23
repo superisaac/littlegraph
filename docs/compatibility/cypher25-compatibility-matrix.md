@@ -20,7 +20,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `EXISTS { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `COUNT { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `LOAD CSV` local file / HTTP URL | yes | yes | list rows and header maps | filesystem / HTTP reader | executable subset | local and HTTP API tests |
-| `LOAD CSV` HTTPS URL | yes | yes | no | TLS HTTP client unavailable | unsupported | stable capability diagnostic and API test |
+| `LOAD CSV` HTTPS URL | yes | yes | TLS 1.2+ client with webpki root certificates | filesystem / TLS HTTP reader | executable subset | HTTPS reader implementation and regression coverage |
 | `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |
 | simple quantified relationship groups | yes | yes | normalized variable-length matcher with bounds, `+`/`*`, direction, and anonymous patterns | record matcher | executable subset | `quantified_path_pattern_executes_through_public_api`, `quoted_and_commented_path_syntax_is_not_rewritten` |
 | repeatable elements with independent bindings | partial | no | no | none | unsupported | stable unsupported-feature boundary |

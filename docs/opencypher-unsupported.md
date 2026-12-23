@@ -40,8 +40,9 @@ read query bodies against the current row, including correlated outer
 bindings, `WITH`, `SKIP`, `LIMIT`, nested subquery expressions, and omitted
 final `RETURN` clauses. Inner bindings remain isolated from the outer scope.
 
-`LOAD CSV` supports local files and HTTP URLs with list rows or header maps.
-HTTPS URLs require a TLS HTTP client backend. `START` supports node and
+`LOAD CSV` supports local files, HTTP URLs, and HTTPS URLs with list rows or
+header maps. HTTPS certificate validation uses the webpki root certificate
+bundle. `START` supports node and
 relationship `ALL` and numeric ID lookups.
 Other `START` lookup forms return an explicit embedded record lookup
 capability error.
