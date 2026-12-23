@@ -346,6 +346,8 @@ The repository currently has the following completed checkpoints.
 - Conditional branches can delete one bound node or relationship per selected
   row. `DETACH DELETE` is supported for node bindings and participates in the
   enclosing transaction.
+- Conditional branches can apply one property-map, property, or label `SET`
+  item to a bound node or relationship per selected row.
 - `NEXT` segments plan and execute as chained column scopes, with conditional
   segments exporting only their branch output columns.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
