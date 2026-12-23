@@ -271,6 +271,7 @@ pub enum RowUpdate {
     CreateNode(NodePattern),
     InsertNode(NodePattern),
     Delete { variable: String, detach: bool },
+    Set(SetItem),
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -721,6 +721,24 @@ impl Graph {
                     }
                 }
             }
+            Some(RowUpdate::Set(item)) => {
+                let variable = set_item_variable(item);
+                for row in &rows {
+                    self.check_query_control()?;
+                    let entity_id = match row.get(&variable) {
+                        Some(Binding::Node(id)) => EntityId::Node(*id),
+                        Some(Binding::Relationship(id)) => EntityId::Relationship(*id),
+                        Some(Binding::Null) | None => continue,
+                        Some(Binding::Value(_)) | Some(Binding::Path(_)) => {
+                            return Err(Error::Validation(format!(
+                                "SET variable `{variable}` is not a graph entity"
+                            )));
+                        }
+                    };
+                    let ids = BTreeMap::from([(variable.clone(), entity_id)]);
+                    apply_set_item(self.write_storage()?, &ids, entity_id, item, params)?;
+                }
+            }
             None => unreachable!("row update plan is checked by caller"),
         }
         if plan.finish {
@@ -3446,6 +3464,29 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(remaining.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
+    fn conditional_set_updates_selected_graph_entities() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchSet {id: 1})", Params::new())
+            .unwrap();
+
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchSet) RETURN n NEXT \
+                 WHEN n.id = 1 THEN SET n.value = 3",
+                Params::new(),
+            )
+            .unwrap();
+        let value = graph
+            .query("MATCH (n:BranchSet) RETURN n.value AS value", Params::new())
+            .unwrap();
+        assert_eq!(value.rows[0].values, [Value::Integer(3)]);
     }
 
     #[test]

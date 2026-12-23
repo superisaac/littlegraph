@@ -334,6 +334,32 @@ fn plan_with_external_bindings(
         Some(RowUpdate::Delete { variable, .. }) => {
             validate_return_variable(variable, &bound_variables)?;
         }
+        Some(RowUpdate::Set(item)) => {
+            let (variable, expression) = match item {
+                crate::cypher::ast::SetItem::Property {
+                    variable,
+                    expression,
+                    ..
+                }
+                | crate::cypher::ast::SetItem::PropertiesMerge {
+                    variable,
+                    expression,
+                }
+                | crate::cypher::ast::SetItem::PropertiesReplace {
+                    variable,
+                    expression,
+                } => (variable, expression),
+                crate::cypher::ast::SetItem::Label { variable, .. } => {
+                    validate_return_variable(variable, &bound_variables)?;
+                    (
+                        variable,
+                        &crate::cypher::ast::Expression::Literal(crate::value::Value::Null),
+                    )
+                }
+            };
+            validate_return_variable(variable, &bound_variables)?;
+            validate_expression(expression, &bound_variables)?;
+        }
         None => {}
     }
     validate_match_predicates_from(

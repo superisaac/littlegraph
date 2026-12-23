@@ -1164,6 +1164,7 @@ impl QueryBuilder {
                 self.push_create_node(insert, RowUpdate::InsertNode)
             }
             Clause::Delete(delete) if self.allow_row_updates => self.push_row_delete(delete),
+            Clause::Set(set) if self.allow_row_updates => self.push_row_set(set),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1622,6 +1623,18 @@ impl QueryBuilder {
             variable,
             detach: delete.detach,
         });
+        Ok(())
+    }
+
+    fn push_row_set(&mut self, set: cypher_rs_zk::SetClause) -> Result<()> {
+        if set.items.len() != 1 {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional SET supports one assignment per branch".to_owned(),
+            ));
+        }
+        self.update = Some(RowUpdate::Set(convert_set_item(
+            set.items.into_iter().next().expect("one SET item"),
+        )?));
         Ok(())
     }
 
