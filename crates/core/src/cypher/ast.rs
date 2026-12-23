@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::value::Value;
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Single(Query),
