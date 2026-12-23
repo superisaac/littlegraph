@@ -31,6 +31,8 @@ pattern in `CREATE` or `INSERT`, or one bound graph entity in `DELETE`, within
 the enclosing statement transaction. `DETACH DELETE` supports node bindings.
 One property, property-map, or label `SET` item is also supported for a bound
 node or relationship.
+Conditional relationship creation supports one fixed-length relationship
+pattern whose endpoint nodes are bound in the outer row.
 
 `USE 'neo4j'` is executable for the embedded database. Other graph names and
 dynamic graph expressions return explicit validation or capability errors.
