@@ -9927,6 +9927,7 @@ fn create_return_column(item: &ReturnItem) -> String {
         })
 }
 
+#[allow(dead_code)]
 fn deduplicate_rows(storage: &dyn StorageInterface, rows: &mut Vec<Record>) -> Result<()> {
     let mut seen = Vec::<Record>::new();
     let mut distinct = Vec::with_capacity(rows.len());

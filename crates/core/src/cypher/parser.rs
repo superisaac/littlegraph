@@ -1277,9 +1277,7 @@ impl QueryBuilder {
             Clause::QueryBlock(clauses) => {
                 self.push_subquery(clauses, false)?;
                 if self.returns.is_none() {
-                    if let Some(call) = self.calls.last() {
-                        self.returns = Some(ReturnProjection::Star);
-                    }
+                    self.returns = Some(ReturnProjection::Star);
                 }
                 Ok(())
             }
