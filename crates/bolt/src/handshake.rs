@@ -86,8 +86,10 @@ pub(crate) fn negotiate_request(request: &[u8; HANDSHAKE_BYTES]) -> Result<u32> 
     }
 
     let selected = request[4..]
-        .chunks_exact(4)
-        .filter_map(|bytes| ProtocolVersion::decode(u32::from_be_bytes(bytes.try_into().unwrap())))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|bytes| ProtocolVersion::decode(u32::from_be_bytes(*bytes)))
         .find(|proposal| proposal.matches(BOLT_5_4));
 
     Ok(selected.map_or(0, |_| BOLT_5_4.encode()))
