@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::cypher::ast::{
     CallSubquery, Expression, MatchClause, Operand, OrderItem, Pattern, Predicate, ProcedureCall,
-    Query, ReturnExpression, ReturnItem, ReturnProjection, RowCount, UnwindClause, WithProjection,
+    Query, ReturnExpression, ReturnItem, ReturnProjection, RowCount, TransactionDisjoint,
+    UnwindClause, WithProjection,
 };
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureMode};
 use crate::error::{Error, Result};
@@ -1666,8 +1667,14 @@ fn validate_transaction_subquery(
             "transaction concurrency must be positive".to_owned(),
         ));
     }
-    for expression in &transaction.disjoint_expressions {
-        validate_expression(expression, bound_variables)?;
+    let imports = transaction.imports.as_deref().unwrap_or(bound_variables);
+    for import in imports {
+        validate_return_variable(import, bound_variables)?;
+    }
+    if let Some(TransactionDisjoint::Expressions(expressions)) = &transaction.disjoint {
+        for expression in expressions {
+            validate_expression(expression, imports)?;
+        }
     }
     if let Some(status) = &transaction.status_variable {
         if bound_variables.iter().any(|variable| variable == status) {
@@ -1676,11 +1683,7 @@ fn validate_transaction_subquery(
             )));
         }
     }
-    let nested = plan_with_external_bindings(
-        (*transaction.query).clone(),
-        bound_variables,
-        bound_variables,
-    )?;
+    let nested = plan_with_bindings((*transaction.query).clone(), imports)?;
     let items = plan_output_items(&nested);
     validate_unique_subquery_outputs(items, "transaction subquery")?;
     for item in items {

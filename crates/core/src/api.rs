@@ -16,7 +16,8 @@ use crate::cypher::ast::{
     InverseTrigonometricMode, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern,
     Operand, Pattern, Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement,
     ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, SchemaCommand, SetItem,
-    SetStatement, Statement, StringOperator, StringSliceMode, TrigonometricMode, TrimMode,
+    SetStatement, Statement, StringOperator, StringSliceMode, TransactionDisjoint,
+    TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_row_expression,
@@ -724,24 +725,16 @@ impl Graph {
             .collect();
         plan.transaction_subqueries.clear();
         let input = execute_with_rows(&self.read_storage(), plan, params, vec![Row::new()])?;
-        let input_rows = input
-            .rows
-            .into_iter()
-            .map(|record| {
-                input
-                    .columns
-                    .iter()
-                    .cloned()
-                    .zip(record.values)
-                    .map(|(column, value)| (column, transaction_binding(value)))
-                    .collect::<Row>()
-            })
-            .collect::<Vec<_>>();
+        let imports = transaction.imports.as_deref().unwrap_or(&input_columns);
+        let mut input_rows = query_result_to_rows(input);
+        if transaction.imports.is_some() {
+            for row in &mut input_rows {
+                row.retain(|name, _| imports.contains(name));
+            }
+        }
 
-        let nested = crate::cypher::planner::plan_with_bindings(
-            (*transaction.query).clone(),
-            &input_columns,
-        )?;
+        let nested =
+            crate::cypher::planner::plan_with_bindings((*transaction.query).clone(), imports)?;
         if transaction.concurrent {
             let concurrency = transaction
                 .concurrency
@@ -761,9 +754,8 @@ impl Graph {
             let waves = transaction_batch_waves(
                 &batches,
                 concurrency.max(1),
-                transaction.disjoint.as_deref(),
-                &transaction.disjoint_expressions,
-                self.backend.read(),
+                transaction.disjoint.as_ref(),
+                &self.read_storage(),
                 params,
             )?;
             let mut result = QueryResult {
@@ -3543,7 +3535,7 @@ mod transaction_option_tests {
 
         let batched = graph
             .query(
-                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL () { RETURN value } \
+                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL (value) { RETURN value } \
                  IN TRANSACTIONS OF 1 ROW",
                 Params::new(),
             )
@@ -3562,7 +3554,7 @@ mod transaction_option_tests {
 
         let concurrent_rows = graph
             .query(
-                "CYPHER 25 UNWIND [1, 2, 3, 4] AS value CALL () { RETURN value } \
+                "CYPHER 25 UNWIND [1, 2, 3, 4] AS value CALL (value) { RETURN value } \
                  IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE",
                 Params::new(),
             )
@@ -3571,7 +3563,7 @@ mod transaction_option_tests {
 
         let concurrent_status = graph
             .query(
-                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL () { RETURN value } \
+                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL (value) { RETURN value } \
                  IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE \
                  REPORT STATUS AS status",
                 Params::new(),
@@ -3686,13 +3678,77 @@ mod transaction_option_tests {
         let valid_disjoint = graph
             .query(
                 "CYPHER 25 UNWIND [1, 2] AS n \
-                 CALL () { RETURN n AS value } \
+                 CALL (n) { RETURN n AS value } \
                  IN CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY (n) \
                  ON ERROR CONTINUE",
                 Params::new(),
             )
             .unwrap();
         assert_eq!(valid_disjoint.rows.len(), 2);
+
+        for call in [
+            "CALL (a) { RETURN a AS output }",
+            "CALL { WITH a RETURN a AS output }",
+        ] {
+            let query = format!(
+                "CYPHER 25 WITH 1 AS a, 2 AS b {call} \
+                 IN CONCURRENT TRANSACTIONS DISJOINT BY (b)"
+            );
+            let error = graph.query(&query, Params::new()).unwrap_err();
+            assert!(error.to_string().contains("`b`"), "{error}");
+        }
+
+        let all_imports = graph
+            .query(
+                "CYPHER 25 WITH 1 AS a, 2 AS b CALL (*) { RETURN a AS output } \
+                 IN CONCURRENT TRANSACTIONS DISJOINT BY (a + b)",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(all_imports.rows[0].values, [Value::Integer(1)]);
+
+        let isolated = graph
+            .query(
+                "CYPHER 25 WITH 1 AS a CALL () { RETURN a AS output } IN TRANSACTIONS",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(isolated.to_string().contains("`a`"), "{isolated}");
+    }
+
+    #[test]
+    fn transaction_disjoint_waves_track_each_expression_key() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: usize::MAX,
+        };
+        let batch = |left, right| {
+            vec![Row::from([
+                ("left".to_owned(), Binding::Value(left)),
+                ("right".to_owned(), Binding::Value(right)),
+            ])]
+        };
+        let batches = vec![
+            batch(Value::Integer(1), Value::Integer(2)),
+            batch(Value::Integer(3), Value::Float(1.0)),
+            batch(Value::Integer(4), Value::Integer(3)),
+            batch(Value::Integer(5), Value::Integer(6)),
+        ];
+        let policy = TransactionDisjoint::Expressions(
+            ["left", "right"]
+                .map(|name| Expression::Operand(Operand::Variable(name.to_owned())))
+                .to_vec(),
+        );
+        let waves =
+            transaction_batch_waves(&batches, 3, Some(&policy), &storage, &Params::new()).unwrap();
+        assert_eq!(
+            waves,
+            [
+                vec![batches[0].clone(), batches[3].clone()],
+                vec![batches[1].clone()],
+                vec![batches[2].clone()],
+            ],
+        );
     }
 
     #[test]
@@ -8986,57 +9042,100 @@ fn transaction_binding(value: Value) -> Binding {
 fn transaction_batch_waves(
     batches: &[Vec<Row>],
     concurrency: usize,
-    disjoint: Option<&str>,
-    expressions: &[Expression],
+    disjoint: Option<&TransactionDisjoint>,
     storage: &dyn StorageInterface,
     params: &Params,
 ) -> Result<Vec<Vec<Vec<Row>>>> {
-    if disjoint.is_none() || disjoint == Some("None") {
+    let Some(TransactionDisjoint::Expressions(expressions)) = disjoint else {
         return Ok(batches
             .chunks(concurrency)
             .map(|wave| wave.to_vec())
             .collect());
-    }
+    };
 
-    // Batches with overlapping evaluated keys are kept in separate waves.
-    // Policies without explicit expressions conservatively use the complete
-    // input row as their resource key.
-    let mut pending = batches.to_vec();
+    let mut pending = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut keys = BTreeSet::new();
+        for row in batch {
+            storage.check_query_control()?;
+            for expression in expressions {
+                let value = evaluate_row_expression(storage, row, expression, params)?;
+                keys.insert(TransactionResourceKey::from(value));
+            }
+        }
+        pending.push((batch, keys));
+    }
     let mut waves = Vec::new();
     while !pending.is_empty() {
         let mut wave = Vec::new();
-        let mut keys = BTreeSet::new();
-        let mut index = 0;
-        while index < pending.len() && wave.len() < concurrency {
-            let candidate_keys = pending[index]
-                .iter()
-                .map(|row| {
-                    if expressions.is_empty() {
-                        Ok(format!("{row:?}"))
-                    } else {
-                        expressions
-                            .iter()
-                            .map(|expression| {
-                                evaluate_row_expression(storage, row, expression, params)
-                            })
-                            .collect::<Result<Vec<_>>>()
-                            .map(|values| format!("{values:?}"))
-                    }
-                })
-                .collect::<Result<BTreeSet<_>>>()?;
-            if keys.is_disjoint(&candidate_keys) {
-                keys.extend(candidate_keys);
-                wave.push(pending.remove(index));
-            } else {
-                index += 1;
+        let mut earlier_keys = BTreeSet::new();
+        pending.retain(|(batch, keys)| {
+            if wave.len() == concurrency {
+                return true;
             }
-        }
-        if wave.is_empty() {
-            wave.push(pending.remove(0));
-        }
+            let ready = earlier_keys.is_disjoint(keys);
+            // An earlier deferred batch has precedence over later batches
+            // with the same resource key.
+            earlier_keys.extend(keys.iter().cloned());
+            if ready {
+                wave.push((*batch).clone());
+            }
+            !ready
+        });
         waves.push(wave);
     }
     Ok(waves)
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TransactionResourceKey {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Float(u64),
+    String(String),
+    List(Vec<Self>),
+    Map(BTreeMap<String, Self>),
+    Node(String),
+    Relationship(String),
+    Path(Vec<String>, Vec<String>),
+}
+
+impl From<Value> for TransactionResourceKey {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Boolean(value) => Self::Boolean(value),
+            Value::Integer(value) => Self::Integer(value),
+            Value::Float(value) => {
+                let integer = value as i64;
+                if value.is_nan() {
+                    Self::Float(f64::NAN.to_bits())
+                } else if value < -(i64::MIN as f64) && integer as f64 == value {
+                    Self::Integer(integer)
+                } else {
+                    Self::Float(value.to_bits())
+                }
+            }
+            Value::String(value) => Self::String(value),
+            Value::List(values) => Self::List(values.into_iter().map(Self::from).collect()),
+            Value::Map(values) => Self::Map(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from(value)))
+                    .collect(),
+            ),
+            Value::Node(node) => Self::Node(node.id),
+            Value::Relationship(relationship) => Self::Relationship(relationship.id),
+            Value::Path(path) => Self::Path(
+                path.nodes.into_iter().map(|node| node.id).collect(),
+                path.relationships
+                    .into_iter()
+                    .map(|relationship| relationship.id)
+                    .collect(),
+            ),
+        }
+    }
 }
 
 fn transaction_status_value(committed: bool, error_message: Option<String>) -> Value {

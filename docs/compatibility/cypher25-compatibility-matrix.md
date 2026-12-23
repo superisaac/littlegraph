@@ -16,7 +16,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
 | `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
 | `CALL { ... }` | yes | yes | ordinary and optional scopes with duplicate output validation | procedure/query executor | partial | `subquery_outputs_and_transaction_options_are_validated` |
-| `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, retry/error/status syntax, expression-key `DISJOINT BY`, and output/option validation | transaction executor | partial | `subquery_outputs_and_transaction_options_are_validated` |
+| `CALL ... IN TRANSACTIONS` | yes | yes | imported scopes, batching, concurrent read workers, retry/error/status syntax, and one scheduling key per explicit `DISJOINT BY` expression | transaction executor | partial | Neo4j `CallInTransactionSemanticAnalysisTest`, `subquery_outputs_and_transaction_options_are_validated`, `transaction_disjoint_waves_track_each_expression_key` |
 | `EXISTS { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `COUNT { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `LOAD CSV` local file / HTTP URL | yes | yes | list rows and header maps | filesystem / HTTP reader | executable subset | local and HTTP API tests |

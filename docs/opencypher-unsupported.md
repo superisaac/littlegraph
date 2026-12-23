@@ -47,10 +47,11 @@ the concurrent syntax, `ON ERROR CONTINUE`/`BREAK`/`RETRY`, `REPORT STATUS`,
 and `DISJOINT BY`. Subquery outputs must be uniquely named, transaction outputs
 must use explicit names, positive batch sizes and concurrency are required,
 `DISJOINT BY` requires concurrent transactions, disjoint expressions must
-reference visible outer bindings, and status columns cannot overwrite existing
-bindings or outputs. Concurrent read batches use scoped worker threads. Disjoint
-explicit `DISJOINT BY` expressions are evaluated per input row so batches with
-overlapping resource keys remain in separate waves.
+reference bindings imported by the subquery, and status columns cannot
+overwrite existing bindings or outputs. Concurrent read batches use scoped
+worker threads. Each explicit `DISJOINT BY` expression contributes its own key,
+so batches with overlapping keys remain in separate waves. Automatic resource
+inference requires a transaction write planner.
 
 The public `Graph::query` path does not currently support:
 

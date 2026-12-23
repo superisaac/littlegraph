@@ -267,6 +267,7 @@ pub struct WhenBranch {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransactionSubquery {
     pub query: Box<Query>,
+    pub imports: Option<Vec<String>>,
     pub concurrent: bool,
     pub batch_size: Option<u64>,
     pub batch_size_parameter: Option<String>,
@@ -274,8 +275,14 @@ pub struct TransactionSubquery {
     pub concurrency_parameter: Option<String>,
     pub on_error: Option<String>,
     pub status_variable: Option<String>,
-    pub disjoint: Option<String>,
-    pub disjoint_expressions: Vec<Expression>,
+    pub disjoint: Option<TransactionDisjoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransactionDisjoint {
+    None,
+    Auto,
+    Expressions(Vec<Expression>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -349,7 +349,9 @@ The repository currently has the following completed checkpoints.
 - `LOAD CSV` supports local files and HTTP URLs with list rows and header maps.
 - `START` supports node and relationship `ALL` and numeric ID lookups.
 - Concurrent transaction subqueries evaluate explicit `DISJOINT BY` expressions
-  per input row when scheduling read batches, validate their outer bindings,
+  once per input row when scheduling read batches. Each result is a separate
+  scheduling key, and only imported variables are visible to the expressions.
+  Transaction subqueries
   require concurrent mode, reject zero batch/concurrency values, and validate
   transaction output naming, duplicate outputs, and status column conflicts.
 - Ordinary, optional, and transaction subqueries reject duplicate named output
@@ -370,7 +372,7 @@ The repository currently has the following completed checkpoints.
   the administration result backend.
 
 The remaining implementation work is concentrated in conditional branch write
-bodies, expression-level transaction disjoint-key extraction,
+bodies, transaction write batches and automatic disjoint-key inference,
 replacement-specific storage semantics, complex quantified path and repeatable
 element semantics,
 unsupported function/write combinations, and Neo4j conformance coverage.

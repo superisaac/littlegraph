@@ -20,8 +20,8 @@ use crate::cypher::ast::{
     Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query,
     QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
     ReturnProjection, RowCount, SchemaCommand, SetItem, SetStatement, StartClause, StartEntity,
-    StartLookup, Statement, StringOperator, TransactionSubquery, UnwindClause, WhenBranch,
-    WithProjection,
+    StartLookup, Statement, StringOperator, TransactionDisjoint, TransactionSubquery, UnwindClause,
+    WhenBranch, WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -1045,24 +1045,49 @@ impl QueryBuilder {
                 disjoint,
                 ..
             } => {
-                let nested_clauses = match clauses.first() {
-                    Some(Clause::SubqueryScope(_)) => clauses.into_iter().skip(1).collect(),
-                    _ => clauses,
+                let (imports, nested_clauses) = match clauses.split_first() {
+                    Some((Clause::SubqueryScope(scope), body)) => {
+                        let imports = match scope {
+                            cypher_rs_zk::SubqueryImports::All => None,
+                            cypher_rs_zk::SubqueryImports::Named(names) => Some(names.clone()),
+                        };
+                        (imports, body)
+                    }
+                    Some((Clause::With(projection), _)) => {
+                        let imports = projection
+                            .items
+                            .iter()
+                            .filter_map(|item| match (&item.expr, &item.alias) {
+                                (Expr::Variable(name), None) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        (Some(imports), clauses.as_slice())
+                    }
+                    _ => (Some(Vec::new()), clauses.as_slice()),
                 };
-                let nested = build_query_from_clauses(nested_clauses, self.options.clone())?;
-                let (disjoint, disjoint_expressions) = match disjoint {
-                    Some(cypher_rs_zk::ast::TransactionDisjoint::Expressions(expressions)) => (
-                        Some(format!("{expressions:?}")),
-                        expressions
-                            .into_iter()
-                            .map(convert_expression)
-                            .collect::<Result<Vec<_>>>()?,
-                    ),
-                    Some(policy) => (Some(format!("{policy:?}")), Vec::new()),
-                    None => (None, Vec::new()),
+                let nested =
+                    build_query_from_clauses(nested_clauses.to_vec(), self.options.clone())?;
+                let disjoint = match disjoint {
+                    Some(cypher_rs_zk::ast::TransactionDisjoint::Expressions(expressions)) => {
+                        Some(TransactionDisjoint::Expressions(
+                            expressions
+                                .into_iter()
+                                .map(convert_expression)
+                                .collect::<Result<Vec<_>>>()?,
+                        ))
+                    }
+                    Some(cypher_rs_zk::ast::TransactionDisjoint::Auto) => {
+                        Some(TransactionDisjoint::Auto)
+                    }
+                    Some(cypher_rs_zk::ast::TransactionDisjoint::None) => {
+                        Some(TransactionDisjoint::None)
+                    }
+                    None => None,
                 };
                 self.transaction_subqueries.push(TransactionSubquery {
                     query: Box::new(nested),
+                    imports,
                     concurrent,
                     batch_size,
                     batch_size_parameter,
@@ -1071,7 +1096,6 @@ impl QueryBuilder {
                     on_error: on_error.map(|value| format!("{value:?}")),
                     status_variable,
                     disjoint,
-                    disjoint_expressions,
                 });
                 Ok(())
             }
@@ -2749,7 +2773,7 @@ mod tests {
     #[test]
     fn retains_transaction_subquery_options() {
         let query = parse_query(
-            "CYPHER 25 UNWIND [1, 2] AS value CALL () { RETURN value } IN TRANSACTIONS OF 1 ROW",
+            "CYPHER 25 UNWIND [1, 2] AS value CALL (value) { RETURN value } IN TRANSACTIONS OF 1 ROW",
         )
         .expect("parse transaction subquery");
         assert_eq!(query.transaction_subqueries.len(), 1);
