@@ -5,9 +5,11 @@ cypher_rs_zk_version = "2.0.3"
 neo4j_distribution_version = "2026.11.0"
 neo4j_submodule_commit = "60ecacb5367523cd13217e86342047e25c557632"
 matrix_revision = "2026-12-23"
-fixture_generation_date = ""
-fixture_status = "not_generated"
+fixture_generation_date = "2026-12-23"
+fixture_status = "generated"
 fixture_generator = "tools/neo4j-fixture-generator"
+fixture_distribution = "Neo4j Community 2026.11.0"
+fixture_formats = ["aligned", "standard"]
 
 [tests]
 workspace_command = "cargo test --workspace"

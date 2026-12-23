@@ -75,8 +75,9 @@ opening the database writable performs littlegraph recovery first.
 
 Writable open additionally requires:
 
-- a valid shutdown checkpoint at the transaction-log tail;
-- no active schema indexes or constraints;
+- a valid shutdown checkpoint at the transaction-log tail, including the
+  non-enveloped checkpoint format written by Neo4j Community 2026.11.0;
+- a schema limited to non-unique range index rules;
 - supported, internally consistent record stores and ID generators; and
 - enough preallocated capacity, or a supported reusable ID, for every required
   record allocation.

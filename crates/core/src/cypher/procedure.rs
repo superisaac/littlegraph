@@ -1047,6 +1047,10 @@ fn constraint_user_description(constraint: &SchemaConstraintDescriptor) -> Strin
     if let Some(owned_index) = constraint.owned_index {
         fields.push(format!("ownedIndex={owned_index}"));
     }
+    fields.push(format!(
+        "graphTypeDependence='{}'",
+        constraint.graph_type_dependence
+    ));
     if !constraint.property_types.is_empty() {
         fields.push(format!(
             "propertyType={}",
@@ -1610,7 +1614,7 @@ mod tests {
                         assert_eq!(
                             node.properties["constraints"],
                             Value::List(vec![Value::String(
-                                "Constraint( id=3, name='alpha_id', type='NODE PROPERTY UNIQUENESS', schema=(:Alpha {id}), ownedIndex=2 )"
+                                "Constraint( id=3, name='alpha_id', type='NODE PROPERTY UNIQUENESS', schema=(:Alpha {id}), ownedIndex=2, graphTypeDependence='UNDESIGNATED' )"
                                     .to_owned()
                             )])
                         );
@@ -1695,7 +1699,7 @@ mod tests {
         unique.owned_index = Some(7);
         assert_eq!(
             super::constraint_user_description(&unique),
-            "Constraint( id=1, name='unique', type='NODE PROPERTY UNIQUENESS', schema=(:`Label:One` {`prop:one`, prop2}), ownedIndex=7 )"
+            "Constraint( id=1, name='unique', type='NODE PROPERTY UNIQUENESS', schema=(:`Label:One` {`prop:one`, prop2}), ownedIndex=7, graphTypeDependence='UNDESIGNATED' )"
         );
 
         let exists = constraint(
@@ -1708,7 +1712,7 @@ mod tests {
         );
         assert_eq!(
             super::constraint_user_description(&exists),
-            "Constraint( id=2, name='exists', type='NODE PROPERTY EXISTENCE', schema=(:Label {prop}) )"
+            "Constraint( id=2, name='exists', type='NODE PROPERTY EXISTENCE', schema=(:Label {prop}), graphTypeDependence='UNDESIGNATED' )"
         );
 
         let mut node_key = constraint(
@@ -1722,7 +1726,7 @@ mod tests {
         node_key.owned_index = Some(8);
         assert_eq!(
             super::constraint_user_description(&node_key),
-            "Constraint( id=3, name='node_key', type='NODE KEY', schema=(:Label {first, second}), ownedIndex=8 )"
+            "Constraint( id=3, name='node_key', type='NODE KEY', schema=(:Label {first, second}), ownedIndex=8, graphTypeDependence='UNDESIGNATED' )"
         );
 
         let mut property_type = constraint(
@@ -1736,7 +1740,7 @@ mod tests {
         property_type.property_types = vec!["BOOLEAN".to_owned(), "INTEGER".to_owned()];
         assert_eq!(
             super::constraint_user_description(&property_type),
-            "Constraint( id=4, name='property_type', type='NODE PROPERTY TYPE', schema=(:Label {prop}), propertyType=BOOLEAN | INTEGER )"
+            "Constraint( id=4, name='property_type', type='NODE PROPERTY TYPE', schema=(:Label {prop}), graphTypeDependence='UNDESIGNATED', propertyType=BOOLEAN | INTEGER )"
         );
 
         let mut endpoint = constraint(
@@ -1751,7 +1755,7 @@ mod tests {
         endpoint.endpoint_label = Some("Source".to_owned());
         assert_eq!(
             super::constraint_user_description(&endpoint),
-            "Constraint( id=5, name='endpoint', type='RELATIONSHIP SOURCE LABEL', schema=()-[:LINKS {}]-(), enforcedLabel=Source )"
+            "Constraint( id=5, name='endpoint', type='RELATIONSHIP SOURCE LABEL', schema=()-[:LINKS {}]-(), graphTypeDependence='UNDESIGNATED', enforcedLabel=Source )"
         );
 
         let mut required_label = constraint(
@@ -1765,7 +1769,7 @@ mod tests {
         required_label.required_label = Some("Required".to_owned());
         assert_eq!(
             super::constraint_user_description(&required_label),
-            "Constraint( id=6, name='required_label', type='NODE LABEL EXISTENCE', schema=(:Label {}), enforcedLabel=Required )"
+            "Constraint( id=6, name='required_label', type='NODE LABEL EXISTENCE', schema=(:Label {}), graphTypeDependence='UNDESIGNATED', enforcedLabel=Required )"
         );
     }
 }

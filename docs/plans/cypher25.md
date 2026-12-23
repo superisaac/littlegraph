@@ -318,7 +318,11 @@ vendor, and all documentation identifies the actual versions and boundaries.
 The repository currently has the following completed checkpoints.
 
 - `cypher-rs-zk` is upgraded to `2.0.3` and the Neo4j vendor points to
-  `2026.11.0`.
+  `2026.11.0` at commit `60ecacb5367523cd13217e86342047e25c557632`.
+- The fixture generator runs against Neo4j Community `2026.11.0` for aligned
+  and standard record formats. Writable open reads the distribution's
+  non-enveloped checkpoint records, and schema visualization includes the
+  graph type dependence in constraint descriptions.
 - The parser adapter preserves query options, wildcard projections, Cypher 25
   query boundaries, update boundaries, schema/admin boundaries, and the
   supported expression and path forms documented in the support matrix.

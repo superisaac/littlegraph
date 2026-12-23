@@ -1029,6 +1029,19 @@ impl Neo4jWritableStorage {
         }
         let snapshot_version = coordinator_state.version;
         let storage = Neo4jStorage::open_unlocked(database_directory)?;
+        if storage.schema_metadata().is_some_and(|metadata| {
+            !metadata.constraints.is_empty()
+                || metadata
+                    .indexes
+                    .iter()
+                    .any(|index| index.index_type != "RANGE" || index.unique)
+        }) {
+            return Err(crate::Neo4jStoreError::UnsupportedWritableStore {
+                path: database_directory.to_path_buf(),
+                message: "offline writes support only non-unique range index rules".to_owned(),
+            }
+            .into());
+        }
         super::schema::validate_writable(database_directory, storage.format())?;
         let property_path = database_directory.join(PROPERTY_STORE);
         let property_layout =

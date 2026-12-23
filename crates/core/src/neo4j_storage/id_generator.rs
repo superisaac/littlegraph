@@ -1738,7 +1738,7 @@ mod tests {
         let header = read(&path).unwrap();
         assert_eq!(header.ids_per_entry, 128);
         assert_eq!(header.highest_written_id + 1, header.high_id);
-        assert_eq!(header.high_id, 133);
+        assert_eq!(header.high_id, 140);
 
         let string_path = Path::new(&database).join("neostore.propertystore.db.strings.id");
         let string_header = read(&string_path).unwrap();

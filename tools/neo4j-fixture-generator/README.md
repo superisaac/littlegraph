@@ -78,8 +78,8 @@ mvn compile exec:java \
   -Dexec.args="/tmp/littlegraph-mvcc-output"
 ```
 
-The generator drops Neo4j's default token lookup indexes because writable
-littlegraph access deliberately rejects every active schema rule.
+The generator drops Neo4j's default token lookup indexes because offline
+littlegraph writes support only non-unique range index rules.
 
 Pass a sixth `true` argument to retain composite range, text, point, and
 full-text indexes for `Person`, single-property and composite uniqueness
