@@ -271,6 +271,8 @@ impl Query {
 pub enum RowUpdate {
     CreateNode(NodePattern),
     InsertNode(NodePattern),
+    CreateRelationship(Pattern),
+    InsertRelationship(Pattern),
     Delete { variable: String, detach: bool },
     Set(SetItem),
 }

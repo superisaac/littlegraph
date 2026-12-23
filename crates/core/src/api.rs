@@ -703,6 +703,56 @@ impl Graph {
                     }
                 }
             }
+            Some(
+                RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern),
+            ) => {
+                let create_patterns = relationship_create_patterns(pattern)?;
+                for row in &rows {
+                    for create_pattern in &create_patterns {
+                        let start = match row.get(&create_pattern.start_variable) {
+                            Some(Binding::Node(id)) => *id,
+                            _ => {
+                                return Err(Error::Validation(format!(
+                                    "CREATE relationship start `{}` must bind a node",
+                                    create_pattern.start_variable
+                                )))
+                            }
+                        };
+                        let end = match row.get(&create_pattern.end_variable) {
+                            Some(Binding::Node(id)) => *id,
+                            _ => {
+                                return Err(Error::Validation(format!(
+                                    "CREATE relationship end `{}` must bind a node",
+                                    create_pattern.end_variable
+                                )))
+                            }
+                        };
+                        let (start, end) = relationship_write_endpoints(
+                            start,
+                            end,
+                            create_pattern.relationship.direction,
+                        );
+                        let relationship_type =
+                            relationship_create_type(&create_pattern.relationship)?;
+                        let ids = BTreeMap::from([
+                            (create_pattern.start_variable.clone(), EntityId::Node(start)),
+                            (create_pattern.end_variable.clone(), EntityId::Node(end)),
+                        ]);
+                        let properties = relationship_properties_with_entities(
+                            &self.read_storage(),
+                            &ids,
+                            &create_pattern.relationship,
+                            params,
+                        )?;
+                        self.write_storage()?.create_relationship(
+                            start,
+                            end,
+                            relationship_type,
+                            properties,
+                        )?;
+                    }
+                }
+            }
             Some(RowUpdate::Delete { variable, detach }) => {
                 for row in &rows {
                     self.check_query_control()?;
@@ -3497,6 +3547,34 @@ mod transaction_option_tests {
             .query("MATCH (n:BranchSet) RETURN n.value AS value", Params::new())
             .unwrap();
         assert_eq!(value.rows[0].values, [Value::Integer(3)]);
+    }
+
+    #[test]
+    fn conditional_relationship_create_uses_outer_node_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (a:BranchRel {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (b:BranchRel {id: 2})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:BranchRel {id: 1}), (b:BranchRel {id: 2}) \
+                 RETURN a, b NEXT WHEN true THEN CREATE (a)-[:BRANCH_LINK]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let count = graph
+            .query(
+                "MATCH (:BranchRel)-[r:BRANCH_LINK]->(:BranchRel) RETURN count(r) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(1)]);
     }
 
     #[test]

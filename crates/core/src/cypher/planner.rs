@@ -331,6 +331,18 @@ fn plan_with_external_bindings(
                 bound_variables.push(variable.clone());
             }
         }
+        Some(RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern)) => {
+            let relationships = pattern.chains.iter().filter_map(|chain| {
+                chain
+                    .relationship
+                    .properties
+                    .first()
+                    .map(|property| &property.expression)
+            });
+            for expression in relationships {
+                validate_expression(expression, &bound_variables)?;
+            }
+        }
         Some(RowUpdate::Delete { variable, .. }) => {
             validate_return_variable(variable, &bound_variables)?;
         }
