@@ -20,8 +20,9 @@ use crate::cypher::ast::{
     Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query,
     QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
     ReturnProjection, RowCount, RowUpdate, SchemaCommand, SetItem, SetStatement, StartClause,
-    StartEntity, StartLookup, Statement, StringOperator, TransactionDisjoint, TransactionSubquery,
-    UnwindClause, WhenBranch, WithProjection,
+    StartEntity, StartLookup, Statement, StringOperator, TransactionDisjoint,
+    TransactionErrorFallback, TransactionErrorMode, TransactionSubquery, UnwindClause, WhenBranch,
+    WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -160,7 +161,12 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
             .map(|segment| {
                 let statement = build_statement(segment, options.clone())?;
                 match statement {
-                    Statement::Single(query) => Ok(query),
+                    Statement::Single(query) if query.transaction_subqueries.is_empty() => {
+                        Ok(query)
+                    }
+                    Statement::Single(_) => Err(Error::UnsupportedQueryFeature(
+                        "transaction subqueries in UNION branches".to_owned(),
+                    )),
                     _ => Err(Error::UnsupportedQueryFeature(
                         "UNION write branches".to_string(),
                     )),
@@ -1176,7 +1182,7 @@ impl QueryBuilder {
     }
 
     fn push(&mut self, clause: Clause) -> Result<()> {
-        if self.update.is_some()
+        if (self.update.is_some() || !self.transaction_subqueries.is_empty())
             && !matches!(
                 clause,
                 Clause::Return(_)
@@ -1187,7 +1193,8 @@ impl QueryBuilder {
             )
         {
             return Err(Error::UnsupportedWriteQuery(
-                "a row update may only be followed by RETURN or FINISH".to_owned(),
+                "a row update or transaction subquery may only be followed by RETURN or FINISH"
+                    .to_owned(),
             ));
         }
         match clause {
@@ -1277,8 +1284,12 @@ impl QueryBuilder {
                     }
                     _ => (Some(Vec::new()), clauses.as_slice()),
                 };
-                let nested =
-                    build_query_from_clauses(nested_clauses.to_vec(), self.options.clone())?;
+                let nested = build_query_from_clauses_with_options(
+                    nested_clauses.to_vec(),
+                    self.options.clone(),
+                    false,
+                    true,
+                )?;
                 let disjoint = match disjoint {
                     Some(cypher_rs_zk::ast::TransactionDisjoint::Expressions(expressions)) => {
                         Some(TransactionDisjoint::Expressions(
@@ -1304,7 +1315,7 @@ impl QueryBuilder {
                     batch_size_parameter,
                     concurrency,
                     concurrency_parameter,
-                    on_error: on_error.map(|value| format!("{value:?}")),
+                    on_error: on_error.map(convert_transaction_error_mode).transpose()?,
                     status_variable,
                     disjoint,
                 });
@@ -1745,6 +1756,11 @@ fn query_to_call_subquery(
     imports: &cypher_rs_zk::SubqueryImports,
     optional: bool,
 ) -> Result<CallSubquery> {
+    if !query.transaction_subqueries.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "transaction subqueries inside CALL require a transaction-stage executor".to_owned(),
+        ));
+    }
     if query.has_row_update() {
         return Err(Error::UnsupportedWriteQuery(
             "row updates in CALL subqueries require a writable subquery executor".to_owned(),
@@ -1792,6 +1808,25 @@ fn query_to_call_subquery(
         nested_calls: query.calls,
         post_with_calls: query.post_with_with_calls,
         when_branches: query.when_branches,
+    })
+}
+
+fn convert_transaction_error_mode(
+    mode: cypher_rs_zk::ast::TransactionErrorMode,
+) -> Result<TransactionErrorMode> {
+    use cypher_rs_zk::ast::{TransactionErrorMode as Mode, TransactionRetryFallback as Fallback};
+    Ok(match mode {
+        Mode::Fail => TransactionErrorMode::Fail,
+        Mode::Continue => TransactionErrorMode::Continue,
+        Mode::Break => TransactionErrorMode::Break,
+        Mode::Retry { seconds, fallback } => TransactionErrorMode::Retry {
+            seconds: seconds.map(convert_expression).transpose()?,
+            fallback: match fallback {
+                Fallback::Fail => TransactionErrorFallback::Fail,
+                Fallback::Continue => TransactionErrorFallback::Continue,
+                Fallback::Break => TransactionErrorFallback::Break,
+            },
+        },
     })
 }
 
@@ -3016,9 +3051,10 @@ mod tests {
 
     #[test]
     fn retains_transaction_subquery_options() {
-        let query = parse_query(
-            "CYPHER 25 UNWIND [1, 2] AS value CALL (value) { RETURN value } IN TRANSACTIONS OF 1 ROW",
-        )
+        let query = parse_query(concat!(
+            "CYPHER 25 UNWIND [1, 2] AS value CALL (value) { RETURN value AS output } ",
+            "IN TRANSACTIONS OF 1 ROW",
+        ))
         .expect("parse transaction subquery");
         assert_eq!(query.transaction_subqueries.len(), 1);
         assert_eq!(query.transaction_subqueries[0].batch_size, Some(1));

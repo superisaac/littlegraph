@@ -302,17 +302,55 @@ pub struct WhenBranch {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct TransactionSubquery {
-    pub query: Box<Query>,
+pub struct TransactionSubquery<Q = Box<Query>> {
+    pub query: Q,
     pub imports: Option<Vec<String>>,
     pub concurrent: bool,
     pub batch_size: Option<u64>,
     pub batch_size_parameter: Option<String>,
     pub concurrency: Option<u64>,
     pub concurrency_parameter: Option<String>,
-    pub on_error: Option<String>,
+    pub on_error: Option<TransactionErrorMode>,
     pub status_variable: Option<String>,
     pub disjoint: Option<TransactionDisjoint>,
+}
+
+impl<Q> TransactionSubquery<Q> {
+    pub(crate) fn map_query<P, E>(
+        self,
+        map: impl FnOnce(Q) -> std::result::Result<P, E>,
+    ) -> std::result::Result<TransactionSubquery<P>, E> {
+        Ok(TransactionSubquery {
+            query: map(self.query)?,
+            imports: self.imports,
+            concurrent: self.concurrent,
+            batch_size: self.batch_size,
+            batch_size_parameter: self.batch_size_parameter,
+            concurrency: self.concurrency,
+            concurrency_parameter: self.concurrency_parameter,
+            on_error: self.on_error,
+            status_variable: self.status_variable,
+            disjoint: self.disjoint,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransactionErrorMode {
+    Fail,
+    Continue,
+    Break,
+    Retry {
+        seconds: Option<Expression>,
+        fallback: TransactionErrorFallback,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionErrorFallback {
+    Fail,
+    Continue,
+    Break,
 }
 
 #[derive(Clone, Debug, PartialEq)]

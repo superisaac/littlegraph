@@ -363,9 +363,9 @@ The repository currently has the following completed checkpoints.
 - Concurrent transaction subqueries evaluate explicit `DISJOINT BY` expressions
   once per input row when scheduling read batches. Each result is a separate
   scheduling key, and only imported variables are visible to the expressions.
-  Transaction subqueries
-  require concurrent mode, reject zero batch/concurrency values, and validate
-  transaction output naming, duplicate outputs, and status column conflicts.
+  The planner requires concurrent mode for `DISJOINT BY`, rejects zero batch
+  and concurrency values, and checks transaction output names, duplicates,
+  and status column conflicts.
 - Ordinary, optional, and transaction subqueries reject duplicate named output
   columns.
 - Simple quantified path groups support bounded and open quantifiers (`+`,
@@ -374,6 +374,10 @@ The repository currently has the following completed checkpoints.
   coverage, while constraint dispatch and physical mutation remain pending.
 - Concurrent transaction status rows are column-aligned across all worker
   batches, and retry applies inside each concurrent worker.
+- Sequential transaction subqueries preserve outer rows and execute each body
+  per input row. Node creation and insertion use independently committed
+  batches through the implicit Rust query API. Failure and skipped status,
+  rollback, and read-after-write behavior have public API coverage.
 - Specialized index, administration, START, and HTTPS `LOAD CSV` boundaries
   now expose stable capability diagnostics with regression coverage.
 - Schema index and constraint rule codecs reject empty, control-character, and
@@ -387,7 +391,7 @@ The repository currently has the following completed checkpoints.
   the generated Neo4j schema fixture.
 
 The remaining implementation work includes additional conditional branch update
-operations, transaction write batches and automatic disjoint-key inference,
+operations, concurrent transaction writes and automatic disjoint-key inference,
 replacement-specific storage semantics, complex quantified path and repeatable
 element semantics,
 unsupported function/write combinations, and Neo4j conformance coverage.

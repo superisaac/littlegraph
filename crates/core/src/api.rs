@@ -17,7 +17,8 @@ use crate::cypher::ast::{
     Operand, Pattern, Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement,
     ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, RowUpdate, SchemaCommand,
     SetItem, SetStatement, ShowCommand, ShowFilter, Statement, StringOperator, StringSliceMode,
-    TransactionDisjoint, TrigonometricMode, TrimMode,
+    TransactionDisjoint, TransactionErrorFallback, TransactionErrorMode, TrigonometricMode,
+    TrimMode,
 };
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
@@ -361,7 +362,9 @@ impl Graph {
     pub fn query(&mut self, query: &str, params: Params) -> Result<QueryResult> {
         let statement = parse_statement(query)?;
         let is_write = is_write_statement(&statement)?;
-        if !is_write {
+        if !is_write
+            || matches!(&statement, Statement::Single(query) if !query.transaction_subqueries.is_empty())
+        {
             self.backend.refresh_read_view()?;
             return self.execute_statement(statement, &params);
         }
@@ -394,11 +397,7 @@ impl Graph {
         &mut self,
         options: TransactionOptions,
     ) -> Result<Transaction<'_>> {
-        let id = NEXT_TRANSACTION_ID
-            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
-                id.checked_add(1)
-            })
-            .map_err(|_| Error::Execution("transaction identifier space exhausted".to_owned()))?;
+        let id = next_transaction_id()?;
         let timeout_deadline = options
             .timeout
             .map(|timeout| {
@@ -655,6 +654,11 @@ impl Graph {
         params: &Params,
         input_rows: Vec<Row>,
     ) -> Result<QueryResult> {
+        if !plan.transaction_subqueries.is_empty() {
+            return Err(Error::UnsupportedQueryFeature(
+                "transaction subqueries require a standalone query segment".to_owned(),
+            ));
+        }
         self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
         if !plan.when_branches.is_empty() {
             let branches = std::mem::take(&mut plan.when_branches);
@@ -740,211 +744,185 @@ impl Graph {
             .transaction_subqueries
             .pop()
             .expect("transaction subquery checked by caller");
-        let batch_size = transaction
-            .batch_size
-            .or_else(|| {
-                transaction
-                    .batch_size_parameter
-                    .as_ref()
-                    .and_then(|name| match params.get(name) {
-                        Some(Value::Integer(value)) if *value > 0 => Some(*value as u64),
-                        _ => None,
-                    })
-            })
-            .unwrap_or(1000);
-        if batch_size == 0 {
-            return Err(Error::Validation(
-                "transaction batch size must be positive".to_owned(),
+        let nested = &transaction.query;
+        let writes = plan_has_row_update(nested);
+        if writes && self.query_control.is_some() {
+            return Err(Error::UnsupportedWriteQuery(
+                "write transaction subqueries require an implicit Graph::query transaction"
+                    .to_owned(),
             ));
         }
-        if let Some(name) = &transaction.batch_size_parameter {
-            if !matches!(params.get(name), Some(Value::Integer(value)) if *value > 0) {
-                return Err(Error::Validation(format!(
-                    "transaction batch size parameter `{name}` must be a positive integer"
-                )));
-            }
+        if writes {
+            self.write_storage()?;
         }
-        if let Some(name) = &transaction.concurrency_parameter {
-            if !matches!(params.get(name), Some(Value::Integer(value)) if *value > 0) {
-                return Err(Error::Validation(format!(
-                    "transaction concurrency parameter `{name}` must be a positive integer"
-                )));
-            }
-        }
-        if matches!(transaction.concurrency, Some(0)) {
-            return Err(Error::Validation(
-                "transaction concurrency must be positive".to_owned(),
-            ));
-        }
-
-        let input_columns = plan.bound_variables.clone();
-        plan.returns = input_columns
-            .iter()
-            .map(|variable| ReturnItem {
-                expression: ReturnExpression::Variable(variable.clone()),
-                alias: None,
-            })
-            .collect();
-        plan.transaction_subqueries.clear();
-        let input = execute_with_rows(&self.read_storage(), plan, params, vec![Row::new()])?;
-        let imports = transaction.imports.as_deref().unwrap_or(&input_columns);
-        let mut input_rows = query_result_to_rows(input);
-        if transaction.imports.is_some() {
-            for row in &mut input_rows {
-                row.retain(|name, _| imports.contains(name));
-            }
-        }
-
-        let nested =
-            crate::cypher::planner::plan_with_bindings((*transaction.query).clone(), imports)?;
+        let batch_size = transaction_positive_option(
+            "batch size",
+            transaction.batch_size,
+            transaction.batch_size_parameter.as_deref(),
+            1000,
+            params,
+        )?;
+        let concurrency = transaction_positive_option(
+            "concurrency",
+            transaction.concurrency,
+            transaction.concurrency_parameter.as_deref(),
+            1,
+            params,
+        )?;
+        let policy = TransactionFailurePolicy::resolve(
+            transaction.on_error.as_ref(),
+            &self.read_storage(),
+            params,
+        )?;
+        let input_rows = evaluate_plan_rows(&self.read_storage(), &plan, params, vec![Row::new()])?;
+        let imports = transaction
+            .imports
+            .as_deref()
+            .expect("planned transaction imports");
+        let output_columns = plan_output_columns(nested);
+        let batches = input_rows
+            .chunks(batch_size)
+            .map(<[Row]>::to_vec)
+            .collect::<Vec<_>>();
+        let mut results = Vec::new();
+        let mut stopped = false;
         if transaction.concurrent {
-            let concurrency = transaction
-                .concurrency
-                .or_else(|| {
-                    transaction.concurrency_parameter.as_ref().and_then(|name| {
-                        match params.get(name) {
-                            Some(Value::Integer(value)) if *value > 0 => Some(*value as u64),
-                            _ => None,
-                        }
-                    })
-                })
-                .unwrap_or(1) as usize;
-            let batches = input_rows
-                .chunks(batch_size as usize)
-                .map(|batch| batch.to_vec())
-                .collect::<Vec<_>>();
             let waves = transaction_batch_waves(
                 &batches,
-                concurrency.max(1),
+                concurrency,
                 transaction.disjoint.as_ref(),
                 &self.read_storage(),
                 params,
             )?;
-            let mut result = QueryResult {
+            for wave in waves {
+                let batch_results = if stopped {
+                    Vec::new()
+                } else {
+                    let backend = &self.backend;
+                    std::thread::scope(|scope| {
+                        let workers = wave
+                            .iter()
+                            .map(|batch| {
+                                let control = self.query_control.clone();
+                                scope.spawn(move || {
+                                    let storage = ControlledStorage {
+                                        storage: backend.read(),
+                                        control: control.as_ref(),
+                                    };
+                                    let rows = policy.run(|| {
+                                        invoke_transaction_body(batch, imports, |row| {
+                                            if nested.finish {
+                                                evaluate_plan_rows(
+                                                    &storage,
+                                                    nested,
+                                                    params,
+                                                    vec![row],
+                                                )?;
+                                                return Ok(Vec::new());
+                                            }
+                                            execute_with_rows(
+                                                &storage,
+                                                (**nested).clone(),
+                                                params,
+                                                vec![row],
+                                            )
+                                            .map(query_result_to_rows)
+                                        })
+                                    })?;
+                                    Ok(TransactionBatchResult { rows, id: None })
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        workers
+                            .into_iter()
+                            .map(|worker| {
+                                worker.join().unwrap_or_else(|_| {
+                                    Err(Error::Execution(
+                                        "transaction subquery worker panicked".to_owned(),
+                                    ))
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                };
+                let mut outputs = batch_results.into_iter();
+                for batch in wave {
+                    append_transaction_batch(
+                        &mut results,
+                        batch,
+                        outputs.next(),
+                        &output_columns,
+                        transaction.status_variable.as_deref(),
+                        policy.fallback,
+                        &mut stopped,
+                    )?;
+                }
+            }
+        } else {
+            for batch in batches {
+                self.check_query_control()?;
+                let output = if stopped {
+                    None
+                } else {
+                    Some(policy.run(|| {
+                        self.execute_transaction_batch(nested, imports, &batch, params, writes)
+                    }))
+                };
+                append_transaction_batch(
+                    &mut results,
+                    batch,
+                    output,
+                    &output_columns,
+                    transaction.status_variable.as_deref(),
+                    policy.fallback,
+                    &mut stopped,
+                )?;
+            }
+        }
+        if plan.finish || plan.returns.is_empty() {
+            return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
-            };
-            for wave in waves {
-                let outputs = std::thread::scope(|scope| {
-                    wave.iter()
-                        .map(|batch| {
-                            scope.spawn(|| {
-                                let mut attempts = 0;
-                                loop {
-                                    match execute_with_rows(
-                                        self.backend.read(),
-                                        nested.clone(),
-                                        params,
-                                        batch.clone(),
-                                    ) {
-                                        Ok(result) => break Ok(result),
-                                        Err(error) => {
-                                            attempts += 1;
-                                            let mode =
-                                                transaction.on_error.as_deref().unwrap_or("Fail");
-                                            if mode.contains("Retry") && attempts < 3 {
-                                                continue;
-                                            }
-                                            break Err(error);
-                                        }
-                                    }
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|handle| {
-                            handle.join().unwrap_or_else(|_| {
-                                Err(Error::Execution(
-                                    "transaction subquery worker panicked".to_owned(),
-                                ))
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                });
-                for output in outputs {
-                    match output {
-                        Ok(mut batch_result) => {
-                            if let Some(status_variable) = &transaction.status_variable {
-                                if !batch_result
-                                    .columns
-                                    .iter()
-                                    .any(|column| column == status_variable)
-                                {
-                                    batch_result.columns.push(status_variable.clone());
-                                }
-                                let status = transaction_status_value(true, None);
-                                for row in &mut batch_result.rows {
-                                    row.values.push(status.clone());
-                                }
-                            }
-                            if result.columns.is_empty() {
-                                result.columns = batch_result.columns.clone();
-                            }
-                            result.rows.append(&mut batch_result.rows);
-                        }
-                        Err(error) => {
-                            let mode = transaction.on_error.as_deref().unwrap_or("Fail");
-                            if mode.contains("Continue") {
-                                continue;
-                            }
-                            if mode.contains("Break") {
-                                return Ok(result);
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-            return Ok(result);
+            });
         }
-        let mut result = QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
+        project_plan_rows(&self.read_storage(), &plan, params, results)
+    }
+
+    fn execute_transaction_batch(
+        &mut self,
+        plan: &crate::cypher::planner::Plan,
+        imports: &[String],
+        batch: &[Row],
+        params: &Params,
+        writes: bool,
+    ) -> Result<TransactionBatchResult> {
+        let id = if writes {
+            let id = next_transaction_id()?;
+            self.backend
+                .begin_transaction(None, None, None, None, None, Some(id))?;
+            Some(id)
+        } else {
+            None
         };
-        for batch in input_rows.chunks(batch_size as usize) {
-            self.check_query_control()?;
-            let mut attempts = 0;
-            loop {
-                match self.execute_plan_with_rows(nested.clone(), params, batch.to_vec()) {
-                    Ok(mut batch_result) => {
-                        if result.columns.is_empty() {
-                            result.columns = batch_result.columns.clone();
-                        }
-                        if let Some(status_variable) = &transaction.status_variable {
-                            if !result
-                                .columns
-                                .iter()
-                                .any(|column| column == status_variable)
-                            {
-                                result.columns.push(status_variable.clone());
-                            }
-                            let status = transaction_status_value(true, None);
-                            for row in &mut batch_result.rows {
-                                row.values.push(status.clone());
-                            }
-                        }
-                        result.rows.append(&mut batch_result.rows);
-                        break;
-                    }
-                    Err(error) => {
-                        attempts += 1;
-                        let mode = transaction.on_error.as_deref().unwrap_or("Fail");
-                        if mode.contains("Retry") && attempts < 3 {
-                            continue;
-                        }
-                        if mode.contains("Continue") {
-                            break;
-                        }
-                        if mode.contains("Break") {
-                            return Ok(result);
-                        }
-                        return Err(error);
-                    }
+        let result = invoke_transaction_body(batch, imports, |row| {
+            self.execute_plan_with_rows(plan.clone(), params, vec![row])
+                .map(query_result_to_rows)
+        });
+        match result {
+            Ok(rows) => {
+                if writes {
+                    self.backend.commit_transaction()?;
                 }
+                Ok(TransactionBatchResult { rows, id })
+            }
+            Err(error) => {
+                if writes {
+                    self.backend.mark_transaction_failed();
+                    self.backend.rollback_transaction()?;
+                }
+                Err(error)
             }
         }
-        Ok(result)
     }
 
     fn execute_schema_commands(&mut self, commands: &[SchemaCommand]) -> Result<QueryResult> {
@@ -1293,6 +1271,7 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.transaction_subqueries.is_empty() {
+            self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
             if plan.transaction_subqueries.len() != 1 {
                 return Err(Error::UnsupportedQueryFeature(
                     "multiple transaction subqueries in one query".to_owned(),
@@ -2292,7 +2271,12 @@ impl Drop for Transaction<'_> {
 
 fn is_write_statement(statement: &Statement) -> Result<bool> {
     fn query_writes(query: &Query) -> Result<bool> {
-        if query.has_row_update() {
+        if query.has_row_update()
+            || query
+                .transaction_subqueries
+                .iter()
+                .any(|transaction| transaction.query.has_row_update())
+        {
             return Ok(true);
         }
         query
@@ -3723,7 +3707,7 @@ mod transaction_option_tests {
 
         let batched = graph
             .query(
-                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL (value) { RETURN value } \
+                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL (value) { RETURN value AS result } \
                  IN TRANSACTIONS OF 1 ROW",
                 Params::new(),
             )
@@ -3742,7 +3726,7 @@ mod transaction_option_tests {
 
         let concurrent_rows = graph
             .query(
-                "CYPHER 25 UNWIND [1, 2, 3, 4] AS value CALL (value) { RETURN value } \
+                "CYPHER 25 UNWIND [1, 2, 3, 4] AS value CALL (value) { RETURN value AS result } \
                  IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE",
                 Params::new(),
             )
@@ -3751,13 +3735,13 @@ mod transaction_option_tests {
 
         let concurrent_status = graph
             .query(
-                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL (value) { RETURN value } \
+                "CYPHER 25 UNWIND [1, 2, 3] AS value CALL (value) { RETURN value AS result } \
                  IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY NONE \
                  REPORT STATUS AS status",
                 Params::new(),
             )
             .unwrap();
-        assert_eq!(concurrent_status.columns, ["value", "status"]);
+        assert_eq!(concurrent_status.columns, ["result", "status"]);
         assert_eq!(concurrent_status.rows.len(), 3);
         assert!(concurrent_status
             .rows
@@ -3774,6 +3758,78 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(status.columns, ["value", "status"]);
         assert!(matches!(status.rows[0].values[1], Value::Map(_)));
+    }
+
+    #[test]
+    fn transaction_batches_keep_outer_rows_and_publish_only_successful_writes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let grouped = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2, 3] AS n \
+                 CALL (n) { RETURN sum(n) AS total } IN TRANSACTIONS OF 2 ROWS \
+                 RETURN n, total ORDER BY n",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(grouped.columns, ["n", "total"]);
+        assert_eq!(
+            grouped
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>(),
+            (1..=3)
+                .map(|n| vec![Value::Integer(n), Value::Integer(n)])
+                .collect::<Vec<_>>(),
+        );
+
+        let write = "CYPHER 25 UNWIND [1, 2, 3, 0, 4] AS n \
+                     CALL (n) { CREATE (m:BatchWrite {value: 12 / n}) RETURN m.value AS value } \
+                     IN TRANSACTIONS OF 2 ROWS ON ERROR BREAK REPORT STATUS AS status \
+                     RETURN n, value, status";
+        let result = graph.query(write, Params::new()).unwrap();
+        assert_eq!(result.columns, ["n", "value", "status"]);
+        assert_eq!(result.rows.len(), 5);
+        for (index, (value, started, committed)) in [
+            (Value::Float(12.0), true, true),
+            (Value::Float(6.0), true, true),
+            (Value::Null, true, false),
+            (Value::Null, true, false),
+            (Value::Null, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(result.rows[index].values[1], value);
+            let Value::Map(status) = &result.rows[index].values[2] else {
+                panic!("expected batch status");
+            };
+            assert_eq!(status["started"], Value::Boolean(started));
+            assert_eq!(status["committed"], Value::Boolean(committed));
+        }
+
+        let mut transaction = graph.transaction().unwrap();
+        let error = transaction.query(write, Params::new()).unwrap_err();
+        assert!(error.to_string().contains("implicit"));
+        transaction.rollback().unwrap();
+        let stored = graph
+            .query(
+                "MATCH (n:BatchWrite) RETURN n.value AS value ORDER BY value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            stored
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>(),
+            [vec![Value::Float(6.0)], vec![Value::Float(12.0)]],
+        );
     }
 
     #[test]
@@ -9411,6 +9467,216 @@ fn transaction_binding(value: Value) -> Binding {
     }
 }
 
+fn next_transaction_id() -> Result<u64> {
+    NEXT_TRANSACTION_ID
+        .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+            id.checked_add(1)
+        })
+        .map_err(|_| Error::Execution("transaction identifier space exhausted".to_owned()))
+}
+
+fn plan_has_row_update(plan: &crate::cypher::planner::Plan) -> bool {
+    plan.update.is_some()
+        || plan.next_segments.iter().any(plan_has_row_update)
+        || plan
+            .when_branches
+            .iter()
+            .any(|branch| plan_has_row_update(&branch.plan))
+}
+
+fn transaction_positive_option(
+    name: &str,
+    literal: Option<u64>,
+    parameter: Option<&str>,
+    default: u64,
+    params: &Params,
+) -> Result<usize> {
+    let value = if let Some(parameter) = parameter {
+        match params.get(parameter) {
+            Some(Value::Integer(value)) if *value > 0 => *value as u64,
+            _ => {
+                return Err(Error::Validation(format!(
+                    "transaction {name} parameter `{parameter}` must be a positive integer"
+                )));
+            }
+        }
+    } else {
+        literal.unwrap_or(default)
+    };
+    usize::try_from(value)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| Error::Validation(format!("transaction {name} exceeds the supported range")))
+}
+
+#[derive(Clone, Copy)]
+struct TransactionFailurePolicy {
+    fallback: TransactionErrorFallback,
+    retry: Duration,
+}
+
+impl TransactionFailurePolicy {
+    fn resolve(
+        mode: Option<&TransactionErrorMode>,
+        storage: &dyn StorageInterface,
+        params: &Params,
+    ) -> Result<Self> {
+        let (fallback, retry) = match mode {
+            None | Some(TransactionErrorMode::Fail) => {
+                (TransactionErrorFallback::Fail, Duration::ZERO)
+            }
+            Some(TransactionErrorMode::Continue) => {
+                (TransactionErrorFallback::Continue, Duration::ZERO)
+            }
+            Some(TransactionErrorMode::Break) => (TransactionErrorFallback::Break, Duration::ZERO),
+            Some(TransactionErrorMode::Retry { seconds, fallback }) => {
+                let duration = if let Some(seconds) = seconds {
+                    let value = evaluate_row_expression(storage, &Row::new(), seconds, params)?;
+                    let seconds = match value {
+                        Value::Integer(value) => value as f64,
+                        Value::Float(value) => value,
+                        _ => f64::NAN,
+                    };
+                    Duration::try_from_secs_f64(seconds).map_err(|_| {
+                        Error::Validation(
+                            "transaction retry duration must be a non-negative number".to_owned(),
+                        )
+                    })?
+                } else {
+                    Duration::from_secs(30)
+                };
+                (*fallback, duration)
+            }
+        };
+        Ok(Self { fallback, retry })
+    }
+
+    fn run<T>(self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let mut backoff = Duration::from_millis(2);
+        loop {
+            let result = operation();
+            if !matches!(
+                result,
+                Err(Error::Transaction(TransactionErrorKind::Conflict))
+            ) {
+                return result;
+            }
+            let remaining = self.retry.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return result;
+            }
+            std::thread::sleep(backoff.min(remaining));
+            if start.elapsed() >= self.retry {
+                return result;
+            }
+            backoff = (backoff * 2).min(Duration::from_millis(100));
+        }
+    }
+}
+
+struct TransactionBatchResult {
+    rows: Vec<Vec<Row>>,
+    id: Option<u64>,
+}
+
+fn invoke_transaction_body(
+    batch: &[Row],
+    imports: &[String],
+    mut execute: impl FnMut(Row) -> Result<Vec<Row>>,
+) -> Result<Vec<Vec<Row>>> {
+    batch
+        .iter()
+        .map(|row| {
+            let imported = imports
+                .iter()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        row.get(name).cloned().unwrap_or(Binding::Null),
+                    )
+                })
+                .collect::<Row>();
+            execute(imported)
+        })
+        .collect()
+}
+
+fn append_transaction_batch(
+    output: &mut Vec<Row>,
+    batch: Vec<Row>,
+    result: Option<Result<TransactionBatchResult>>,
+    columns: &[String],
+    status_column: Option<&str>,
+    fallback: TransactionErrorFallback,
+    stopped: &mut bool,
+) -> Result<()> {
+    match result {
+        Some(Ok(result)) => {
+            let status = status_column.map(|name| {
+                (
+                    name.to_owned(),
+                    transaction_status_value(true, true, result.id, None),
+                )
+            });
+            for (mut outer, inner) in batch.into_iter().zip(result.rows) {
+                if let Some((name, value)) = &status {
+                    outer.insert(name.clone(), Binding::Value(value.clone()));
+                }
+                if columns.is_empty() {
+                    output.push(outer);
+                } else {
+                    for inner_row in inner {
+                        let mut merged = outer.clone();
+                        merged.extend(inner_row);
+                        output.push(merged);
+                    }
+                }
+            }
+        }
+        failed => {
+            let started = failed.is_some();
+            let error_message = match failed {
+                Some(Err(error)) => {
+                    if fallback == TransactionErrorFallback::Fail
+                        || matches!(
+                            error,
+                            Error::Transaction(
+                                TransactionErrorKind::Cancelled
+                                    | TransactionErrorKind::TimedOut
+                                    | TransactionErrorKind::ResourceLimit
+                                    | TransactionErrorKind::StoragePoisoned
+                            )
+                        )
+                    {
+                        return Err(error);
+                    }
+                    if fallback == TransactionErrorFallback::Break {
+                        *stopped = true;
+                    }
+                    Some(error.to_string())
+                }
+                None => None,
+                Some(Ok(_)) => unreachable!("successful batch matched above"),
+            };
+            let status = status_column.map(|name| {
+                (
+                    name.to_owned(),
+                    transaction_status_value(started, false, None, error_message),
+                )
+            });
+            for mut outer in batch {
+                outer.extend(columns.iter().map(|name| (name.clone(), Binding::Null)));
+                if let Some((name, value)) = &status {
+                    outer.insert(name.clone(), Binding::Value(value.clone()));
+                }
+                output.push(outer);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn transaction_batch_waves(
     batches: &[Vec<Row>],
     concurrency: usize,
@@ -9510,11 +9776,21 @@ impl From<Value> for TransactionResourceKey {
     }
 }
 
-fn transaction_status_value(committed: bool, error_message: Option<String>) -> Value {
+fn transaction_status_value(
+    started: bool,
+    committed: bool,
+    transaction_id: Option<u64>,
+    error_message: Option<String>,
+) -> Value {
     Value::Map(BTreeMap::from([
-        ("started".to_owned(), Value::Boolean(true)),
+        ("started".to_owned(), Value::Boolean(started)),
         ("committed".to_owned(), Value::Boolean(committed)),
-        ("transactionId".to_owned(), Value::Null),
+        (
+            "transactionId".to_owned(),
+            transaction_id.map_or(Value::Null, |id| {
+                Value::String(format!("neo4j-transaction-{id}"))
+            }),
+        ),
         (
             "errorMessage".to_owned(),
             error_message.map_or(Value::Null, Value::String),

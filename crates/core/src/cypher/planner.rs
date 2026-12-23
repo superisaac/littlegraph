@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::cypher::ast::{
     CallSubquery, Expression, MatchClause, Operand, OrderItem, Pattern, Predicate, ProcedureCall,
     Query, ReturnExpression, ReturnItem, ReturnProjection, RowCount, RowUpdate,
-    TransactionDisjoint, UnwindClause, WithProjection,
+    TransactionDisjoint, TransactionSubquery, UnwindClause, WithProjection,
 };
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureMode};
 use crate::error::{Error, Result};
@@ -18,7 +18,7 @@ pub struct Plan {
     pub when_branches: Vec<PlannedWhenBranch>,
     pub update: Option<RowUpdate>,
     pub next_segments: Vec<Plan>,
-    pub transaction_subqueries: Vec<crate::cypher::ast::TransactionSubquery>,
+    pub transaction_subqueries: Vec<TransactionSubquery<Box<Plan>>>,
     pub schema_commands: Vec<crate::cypher::ast::SchemaCommand>,
     pub admin_commands: Vec<crate::cypher::ast::AdminCommand>,
     pub has_initial_match: bool,
@@ -221,7 +221,7 @@ pub(crate) fn plan_subquery_expression(query: Query, bindings: &[String]) -> Res
 }
 
 fn plan_with_external_bindings(
-    query: Query,
+    mut query: Query,
     external_bindings: &[String],
     preserved_outer: &[String],
 ) -> Result<Plan> {
@@ -393,7 +393,25 @@ fn plan_with_external_bindings(
         )?,
     )?;
 
-    let mut returns = if query.implicit_return {
+    let mut transaction_subqueries = Vec::new();
+    let mut transaction_outputs = Vec::new();
+    for transaction in std::mem::take(&mut query.transaction_subqueries) {
+        let transaction = plan_transaction_subquery(transaction, &bound_variables)?;
+        transaction_outputs.extend(plan_output_columns(&transaction.query));
+        transaction_outputs.extend(transaction.status_variable.iter().cloned());
+        for column in &transaction_outputs {
+            if bound_variables.contains(column) {
+                return Err(Error::Validation(format!(
+                    "transaction subquery output `{column}` conflicts with an existing binding"
+                )));
+            }
+            bound_variables.push(column.clone());
+        }
+        transaction_subqueries.push(transaction);
+    }
+    let mut returns = if query.implicit_return && !transaction_subqueries.is_empty() {
+        expanded_star_items(&transaction_outputs)
+    } else if query.implicit_return {
         expanded_star_items(&bound_variables)
     } else {
         expand_returns(&query.returns, &bound_variables)
@@ -469,10 +487,6 @@ fn plan_with_external_bindings(
         next_segments.push(segment_plan);
     }
 
-    for transaction in &query.transaction_subqueries {
-        validate_transaction_subquery(transaction, &bound_variables)?;
-    }
-
     Ok(Plan {
         options: query.options,
         graph_selection: query.graph_selection,
@@ -480,7 +494,7 @@ fn plan_with_external_bindings(
         when_branches,
         update: query.update,
         next_segments,
-        transaction_subqueries: query.transaction_subqueries,
+        transaction_subqueries,
         schema_commands: query.schema_commands,
         admin_commands: query.admin_commands,
         has_initial_match: query.has_initial_match,
@@ -1666,13 +1680,13 @@ fn validate_unique_subquery_outputs(items: &[ReturnItem], context: &str) -> Resu
     Ok(())
 }
 
-fn validate_transaction_subquery(
-    transaction: &crate::cypher::ast::TransactionSubquery,
+fn plan_transaction_subquery(
+    mut transaction: TransactionSubquery,
     bound_variables: &[String],
-) -> Result<()> {
-    if transaction.query.has_row_update() {
+) -> Result<TransactionSubquery<Box<Plan>>> {
+    if transaction.concurrent && transaction.query.has_row_update() {
         return Err(Error::UnsupportedWriteQuery(
-            "transaction subquery writes require an independent batch transaction".to_owned(),
+            "concurrent transaction subquery writes require independent record writers".to_owned(),
         ));
     }
     if transaction.disjoint.is_some() && !transaction.concurrent {
@@ -1706,8 +1720,23 @@ fn validate_transaction_subquery(
             )));
         }
     }
-    let nested = plan_with_bindings((*transaction.query).clone(), imports)?;
-    let items = plan_output_items(&nested);
+    let imports = imports.to_vec();
+    transaction.imports = Some(imports.clone());
+    let planned =
+        transaction.map_query(|query| plan_with_bindings(*query, &imports).map(Box::new))?;
+    let nested = &planned.query;
+    if !nested.transaction_subqueries.is_empty() {
+        return Err(Error::UnsupportedQueryFeature(
+            "nested transaction subqueries".to_owned(),
+        ));
+    }
+    if planned.concurrent && (!nested.when_branches.is_empty() || !nested.next_segments.is_empty())
+    {
+        return Err(Error::UnsupportedQueryFeature(
+            "concurrent transaction subqueries require a single read segment".to_owned(),
+        ));
+    }
+    let items = plan_output_items(nested);
     validate_unique_subquery_outputs(items, "transaction subquery")?;
     for item in items {
         if conditional_output_name(item).is_none() {
@@ -1717,8 +1746,8 @@ fn validate_transaction_subquery(
             ));
         }
     }
-    if let Some(status) = &transaction.status_variable {
-        if plan_output_columns(&nested)
+    if let Some(status) = &planned.status_variable {
+        if plan_output_columns(nested)
             .iter()
             .any(|column| column == status)
         {
@@ -1727,7 +1756,7 @@ fn validate_transaction_subquery(
             )));
         }
     }
-    Ok(())
+    Ok(planned)
 }
 
 fn validate_conditional_branch_outputs(plan: &Plan) -> Result<()> {
