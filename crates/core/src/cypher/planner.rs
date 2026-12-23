@@ -173,6 +173,7 @@ pub struct PlannedProcedureYield {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedWithProjection {
     pub distinct: bool,
+    pub is_let: bool,
     pub items: Vec<ReturnItem>,
     pub predicate: Option<Predicate>,
     pub order_by: Vec<OrderItem>,
@@ -781,86 +782,123 @@ fn plan_with_projection(
     };
 
     let items = expand_returns(&with.projection, bound_variables);
-    let mut projected_variables = Vec::new();
+    let mut projected_variables = if with.is_let {
+        let mut projected = bound_variables
+            .iter()
+            .filter(|variable| !is_internal_variable(variable))
+            .cloned()
+            .collect::<Vec<_>>();
+        let explicit_items = match &with.projection {
+            ReturnProjection::Items(items) => items
+                .iter()
+                .filter(|item| !matches!(item.expression, ReturnExpression::Star))
+                .collect::<Vec<_>>(),
+            ReturnProjection::Star => Vec::new(),
+        };
+        let mut validation_scope = bound_variables.to_vec();
+        for item in explicit_items {
+            let alias = item
+                .alias
+                .as_ref()
+                .ok_or_else(|| Error::Validation("LET bindings require an alias".to_string()))?;
+            if projected.iter().any(|variable| variable == alias) {
+                return Err(Error::Validation(format!(
+                    "LET variable `{alias}` is already declared"
+                )));
+            }
+            if return_expression_is_count(&item.expression) {
+                return Err(Error::Validation(format!(
+                    "aggregating functions are not allowed in LET binding `{alias}`"
+                )));
+            }
+            validate_return_item(item, &validation_scope)?;
+            projected.push(alias.clone());
+            validation_scope.push(alias.clone());
+        }
+        projected
+    } else {
+        Vec::new()
+    };
 
-    for item in &items {
-        match &item.expression {
-            ReturnExpression::Variable(variable) => {
-                validate_return_variable(variable, bound_variables)?;
-                projected_variables.push(item.alias.clone().unwrap_or_else(|| variable.clone()));
-            }
-            ReturnExpression::Property { variable, .. } => {
-                validate_return_variable(variable, bound_variables)?;
-                let alias = item.alias.as_ref().ok_or_else(|| {
-                    Error::Validation("WITH property projections require an alias".to_string())
-                })?;
-                projected_variables.push(alias.clone());
-            }
-            ReturnExpression::Scalar(expression) => {
-                validate_expression(expression, bound_variables)?;
-                let alias = item.alias.as_ref().ok_or_else(|| {
-                    Error::Validation("WITH scalar projections require an alias".to_string())
-                })?;
-                projected_variables.push(alias.clone());
-            }
-            ReturnExpression::CountStar
-            | ReturnExpression::CountDistinctStar
-            | ReturnExpression::CountVariable(_)
-            | ReturnExpression::CountDistinctVariable(_)
-            | ReturnExpression::CountProperty { .. }
-            | ReturnExpression::CountDistinctProperty { .. }
-            | ReturnExpression::CountExpression(_)
-            | ReturnExpression::CountDistinctExpression(_)
-            | ReturnExpression::SumProperty { .. }
-            | ReturnExpression::AvgProperty { .. }
-            | ReturnExpression::MinProperty { .. }
-            | ReturnExpression::MaxProperty { .. }
-            | ReturnExpression::SumExpression(_)
-            | ReturnExpression::AvgExpression(_)
-            | ReturnExpression::SumDistinctExpression(_)
-            | ReturnExpression::AvgDistinctExpression(_)
-            | ReturnExpression::MinExpression(_)
-            | ReturnExpression::MaxExpression(_)
-            | ReturnExpression::MinDistinctExpression(_)
-            | ReturnExpression::MaxDistinctExpression(_)
-            | ReturnExpression::CollectVariable(_)
-            | ReturnExpression::CollectProperty { .. }
-            | ReturnExpression::CollectDistinctVariable(_)
-            | ReturnExpression::CollectDistinctProperty { .. }
-            | ReturnExpression::CollectExpression(_)
-            | ReturnExpression::CollectDistinctExpression(_) => {
-                validate_return_item(item, bound_variables)?;
-                let alias = item.alias.as_ref().ok_or_else(|| {
-                    Error::Validation("WITH aggregate projections require an alias".to_string())
-                })?;
-                projected_variables.push(alias.clone());
-            }
-            ReturnExpression::Labels(_)
-            | ReturnExpression::Type(_)
-            | ReturnExpression::Properties(_)
-            | ReturnExpression::Keys(_)
-            | ReturnExpression::ElementId(_)
-            | ReturnExpression::Id(_)
-            | ReturnExpression::StartNode(_)
-            | ReturnExpression::EndNode(_)
-            | ReturnExpression::Nodes(_)
-            | ReturnExpression::Relationships(_)
-            | ReturnExpression::Length(_) => {
-                validate_return_item(item, bound_variables)?;
-                let alias = item.alias.as_ref().ok_or_else(|| {
-                    Error::Validation(
-                        "WITH graph function projections require an alias".to_string(),
-                    )
-                })?;
-                projected_variables.push(alias.clone());
-            }
-            _ => {
-                return Err(Error::UnsupportedQueryFeature(
+    if !with.is_let {
+        for item in &items {
+            match &item.expression {
+                ReturnExpression::Variable(variable) => {
+                    validate_return_variable(variable, bound_variables)?;
+                    projected_variables
+                        .push(item.alias.clone().unwrap_or_else(|| variable.clone()));
+                }
+                ReturnExpression::Property { variable, .. } => {
+                    validate_return_variable(variable, bound_variables)?;
+                    let alias = item.alias.as_ref().ok_or_else(|| {
+                        Error::Validation("WITH property projections require an alias".to_string())
+                    })?;
+                    projected_variables.push(alias.clone());
+                }
+                ReturnExpression::Scalar(expression) => {
+                    validate_expression(expression, bound_variables)?;
+                    let alias = item.alias.as_ref().ok_or_else(|| {
+                        Error::Validation("WITH scalar projections require an alias".to_string())
+                    })?;
+                    projected_variables.push(alias.clone());
+                }
+                ReturnExpression::CountStar
+                | ReturnExpression::CountDistinctStar
+                | ReturnExpression::CountVariable(_)
+                | ReturnExpression::CountDistinctVariable(_)
+                | ReturnExpression::CountProperty { .. }
+                | ReturnExpression::CountDistinctProperty { .. }
+                | ReturnExpression::CountExpression(_)
+                | ReturnExpression::CountDistinctExpression(_)
+                | ReturnExpression::SumProperty { .. }
+                | ReturnExpression::AvgProperty { .. }
+                | ReturnExpression::MinProperty { .. }
+                | ReturnExpression::MaxProperty { .. }
+                | ReturnExpression::SumExpression(_)
+                | ReturnExpression::AvgExpression(_)
+                | ReturnExpression::SumDistinctExpression(_)
+                | ReturnExpression::AvgDistinctExpression(_)
+                | ReturnExpression::MinExpression(_)
+                | ReturnExpression::MaxExpression(_)
+                | ReturnExpression::MinDistinctExpression(_)
+                | ReturnExpression::MaxDistinctExpression(_)
+                | ReturnExpression::CollectVariable(_)
+                | ReturnExpression::CollectProperty { .. }
+                | ReturnExpression::CollectDistinctVariable(_)
+                | ReturnExpression::CollectDistinctProperty { .. }
+                | ReturnExpression::CollectExpression(_)
+                | ReturnExpression::CollectDistinctExpression(_) => {
+                    validate_return_item(item, bound_variables)?;
+                    let alias = item.alias.as_ref().ok_or_else(|| {
+                        Error::Validation("WITH aggregate projections require an alias".to_string())
+                    })?;
+                    projected_variables.push(alias.clone());
+                }
+                ReturnExpression::Labels(_)
+                | ReturnExpression::Type(_)
+                | ReturnExpression::Properties(_)
+                | ReturnExpression::Keys(_)
+                | ReturnExpression::ElementId(_)
+                | ReturnExpression::Id(_)
+                | ReturnExpression::StartNode(_)
+                | ReturnExpression::EndNode(_)
+                | ReturnExpression::Nodes(_)
+                | ReturnExpression::Relationships(_)
+                | ReturnExpression::Length(_) => {
+                    validate_return_item(item, bound_variables)?;
+                    let alias = item.alias.as_ref().ok_or_else(|| {
+                        Error::Validation(
+                            "WITH graph function projections require an alias".to_string(),
+                        )
+                    })?;
+                    projected_variables.push(alias.clone());
+                }
+                _ => return Err(Error::UnsupportedQueryFeature(
                     "WITH currently supports variables, properties, scalar literals, count, and *"
                         .to_string(),
-                ))
-            }
-        };
+                )),
+            };
+        }
     }
 
     if let Some(predicate) = predicate {
@@ -871,6 +909,7 @@ fn plan_with_projection(
     Ok((
         Some(PlannedWithProjection {
             distinct: with.distinct,
+            is_let: with.is_let,
             items,
             predicate: predicate.cloned(),
             order_by: order_by.to_vec(),

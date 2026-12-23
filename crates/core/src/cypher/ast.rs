@@ -318,6 +318,7 @@ pub struct MatchClause {
 pub struct WithProjection {
     pub distinct: bool,
     pub projection: ReturnProjection,
+    pub is_let: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

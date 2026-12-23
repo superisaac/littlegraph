@@ -798,6 +798,7 @@ fn apply_call_subquery(
             call_input_rows,
             &crate::cypher::planner::PlannedWithProjection {
                 distinct: false,
+                is_let: false,
                 items: call.items.clone(),
                 predicate: None,
                 order_by: Vec::new(),
@@ -869,7 +870,7 @@ fn apply_with_projection(
 
     let mut projected_rows = rows
         .into_iter()
-        .map(|row| project_with_row(storage, params, row, &with.items))
+        .map(|row| project_with_row(storage, params, row, &with.items, with.is_let))
         .collect::<Result<Vec<_>>>()?;
 
     apply_row_distinct(storage, &mut projected_rows, with.distinct)?;
@@ -1141,29 +1142,36 @@ fn project_with_row(
     params: &Params,
     row: Row,
     items: &[ReturnItem],
+    is_let: bool,
 ) -> Result<Row> {
     storage.check_query_control()?;
     let mut projected = Row::new();
+    let mut evaluation_row = row;
 
     for item in items {
         let (output_variable, binding) = match &item.expression {
             ReturnExpression::Variable(variable) => {
-                let binding = row.get(variable).cloned().ok_or_else(|| {
+                let binding = evaluation_row.get(variable).cloned().ok_or_else(|| {
                     Error::Validation(format!("WITH variable `{variable}` is not bound"))
                 })?;
                 (item.alias.as_ref().unwrap_or(variable).clone(), binding)
             }
             ReturnExpression::Property { variable, key } => (
                 item.alias.clone().unwrap_or_else(|| return_column(item)),
-                Binding::Value(property_value(storage, &row, variable, key)?),
+                Binding::Value(property_value(storage, &evaluation_row, variable, key)?),
             ),
             ReturnExpression::PropertyWildcard(_) => (
                 item.alias.clone().unwrap_or_else(|| return_column(item)),
-                Binding::Value(project_item(storage, &row, item, params)?),
+                Binding::Value(project_item(storage, &evaluation_row, item, params)?),
             ),
             ReturnExpression::Scalar(expression) => (
                 item.alias.clone().unwrap_or_else(|| return_column(item)),
-                Binding::Value(evaluate_row_expression(storage, &row, expression, params)?),
+                Binding::Value(evaluate_row_expression(
+                    storage,
+                    &evaluation_row,
+                    expression,
+                    params,
+                )?),
             ),
             ReturnExpression::Labels(_)
             | ReturnExpression::Type(_)
@@ -1177,7 +1185,7 @@ fn project_with_row(
             | ReturnExpression::Relationships(_)
             | ReturnExpression::Length(_) => (
                 item.alias.clone().unwrap_or_else(|| return_column(item)),
-                Binding::Value(project_item(storage, &row, item, params)?),
+                Binding::Value(project_item(storage, &evaluation_row, item, params)?),
             ),
             _ => {
                 return Err(Error::UnsupportedQueryFeature(
@@ -1186,6 +1194,9 @@ fn project_with_row(
                 ))
             }
         };
+        if is_let {
+            evaluation_row.insert(output_variable.clone(), binding.clone());
+        }
         projected.insert(output_variable, binding);
     }
 
@@ -6771,6 +6782,7 @@ mod query_control_tests {
             .collect();
         let projection = crate::cypher::planner::PlannedWithProjection {
             distinct: false,
+            is_let: false,
             items: vec![ReturnItem {
                 expression: ReturnExpression::Variable("value".to_owned()),
                 alias: None,

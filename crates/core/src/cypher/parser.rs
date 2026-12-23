@@ -1185,6 +1185,7 @@ impl QueryBuilder {
         let projection = WithProjection {
             distinct: clause.distinct,
             projection: convert_projection(clause)?,
+            is_let: false,
         };
         match self.scope {
             Scope::Initial => {
@@ -1213,6 +1214,7 @@ impl QueryBuilder {
         let projection = WithProjection {
             distinct: false,
             projection: convert_let_projection(items)?,
+            is_let: true,
         };
         match self.scope {
             Scope::Initial => {
@@ -2584,6 +2586,7 @@ mod tests {
         let query =
             parse_query("CYPHER 25 LET 1 AS seed RETURN seed").expect("parse Cypher 25 LET");
         let with = query.with.expect("LET is represented as a projection");
+        assert!(with.is_let);
         let ReturnProjection::Items(items) = with.projection else {
             panic!("expected LET projection items");
         };

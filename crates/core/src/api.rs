@@ -2734,6 +2734,85 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn let_bindings_enforce_cypher25_scope_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let combined = graph
+            .query(
+                "CYPHER 25 LET 1 AS seed, 2 AS other RETURN seed, other",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(combined.columns, ["seed", "other"]);
+        assert_eq!(
+            combined.rows[0].values,
+            [Value::Integer(1), Value::Integer(2)]
+        );
+
+        let sequential = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS value LET value * 2 AS doubled, doubled + 1 AS later \
+                 RETURN value, doubled, later",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(sequential.rows.len(), 2);
+        assert_eq!(
+            sequential.rows[1].values,
+            [Value::Integer(2), Value::Integer(4), Value::Integer(5)]
+        );
+
+        let multiple_clauses = graph
+            .query(
+                "CYPHER 25 LET 1 AS seed LET seed + 1 AS later RETURN seed, later",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            multiple_clauses.rows[0].values,
+            [Value::Integer(1), Value::Integer(2)]
+        );
+
+        let quoted = graph
+            .query("CYPHER 25 LET 1 AS `LET` RETURN `LET`", Params::new())
+            .unwrap();
+        assert_eq!(quoted.rows[0].values[0], Value::Integer(1));
+
+        for query in [
+            "CYPHER 25 LET 1 AS seed LET 2 AS seed RETURN seed",
+            "CYPHER 25 WITH 1 AS seed LET 2 AS seed RETURN seed",
+            "CYPHER 25 UNWIND [1] AS seed LET 2 AS seed RETURN seed",
+            "CYPHER 25 LET 1 AS seed, 2 AS seed RETURN seed",
+        ] {
+            let error = graph
+                .query(query, Params::new())
+                .expect_err("LET cannot redeclare a visible variable");
+            assert!(
+                error.to_string().contains("already declared"),
+                "{query}: {error}"
+            );
+        }
+
+        let match_redeclare = graph
+            .query("CYPHER 25 MATCH (n) LET 1 AS n RETURN n", Params::new())
+            .expect_err("LET cannot redeclare a matched variable");
+        assert!(match_redeclare.to_string().contains("already declared"));
+
+        let aggregate = graph
+            .query(
+                "CYPHER 25 LET count(*) AS total RETURN total",
+                Params::new(),
+            )
+            .expect_err("LET cannot contain aggregate projections");
+        assert!(aggregate
+            .to_string()
+            .contains("aggregating functions are not allowed in LET"));
+    }
+
+    #[test]
     fn use_embedded_graph_executes_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
