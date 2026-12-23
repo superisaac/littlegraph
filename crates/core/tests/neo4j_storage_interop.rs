@@ -572,6 +572,40 @@ fn reads_schema_rules_for_visualization() {
                 && description.contains("schema=(:Person {name, score})")
     )));
     assert_matches_neo4j_procedure_golden(&mut graph, Path::new(&path));
+    let text_indexes = graph
+        .query(
+            "CYPHER 25 SHOW TEXT INDEXES YIELD name, indexProvider RETURN name, indexProvider",
+            Params::new(),
+        )
+        .expect("project Neo4j text index metadata");
+    assert_eq!(text_indexes.columns, ["name", "indexProvider"]);
+    assert_eq!(text_indexes.rows.len(), 1);
+    assert_eq!(
+        text_indexes.rows[0].values,
+        [
+            Value::String("person_bio_text".to_owned()),
+            Value::String("text-3.0".to_owned()),
+        ],
+    );
+    for (version, constraint_type) in [(25, "NODE_PROPERTY_UNIQUENESS"), (5, "UNIQUENESS")] {
+        let constraints = graph
+            .query(
+                &format!(
+                    "CYPHER {version} SHOW CONSTRAINTS YIELD name, type, classification \
+                     WHERE name = 'person_email' RETURN type, classification"
+                ),
+                Params::new(),
+            )
+            .expect("project versioned Neo4j constraint metadata");
+        assert_eq!(constraints.rows.len(), 1);
+        assert_eq!(
+            constraints.rows[0].values,
+            [
+                Value::String(constraint_type.to_owned()),
+                Value::String("undesignated".to_owned()),
+            ],
+        );
+    }
     drop(graph);
 
     assert!(matches!(

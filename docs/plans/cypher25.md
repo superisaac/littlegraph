@@ -381,7 +381,10 @@ The repository currently has the following completed checkpoints.
 - `EXPLAIN` now returns a public plan-summary map. `PROFILE` still requires
   runtime plan statistics.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
-  the administration result backend.
+  the administration result backend. Structured `SHOW` queries support
+  projections, aliases, filtering, and pagination over the columns exposed by
+  that backend. Schema filters and versioned constraint types are covered by
+  the generated Neo4j schema fixture.
 
 The remaining implementation work includes additional conditional branch update
 operations, transaction write batches and automatic disjoint-key inference,

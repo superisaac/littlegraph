@@ -148,6 +148,7 @@ pub enum SchemaCommand {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AdminCommand {
+    Show(Box<ShowCommand>),
     ShowDatabases,
     ShowIndexes,
     ShowConstraints,
@@ -164,6 +165,24 @@ pub enum AdminCommand {
     ShowSettings,
     ShowPrivileges,
     Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShowCommand {
+    pub source: AdminCommand,
+    pub filter: Option<ShowFilter>,
+    pub projection: Query,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShowFilter {
+    Database(Expression),
+    IndexType(&'static str),
+    ConstraintType {
+        kind: &'static str,
+        entity: Option<crate::storage_interface::SchemaEntityType>,
+    },
+    UserDefinedFunctions,
 }
 
 #[derive(Clone, Debug, PartialEq)]

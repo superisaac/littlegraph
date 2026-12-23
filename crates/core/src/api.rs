@@ -16,8 +16,8 @@ use crate::cypher::ast::{
     InverseTrigonometricMode, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern,
     Operand, Pattern, Predicate, Query, RelationshipPattern, RemoveItem, RemoveStatement,
     ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, RowUpdate, SchemaCommand,
-    SetItem, SetStatement, Statement, StringOperator, StringSliceMode, TransactionDisjoint,
-    TrigonometricMode, TrimMode,
+    SetItem, SetStatement, ShowCommand, ShowFilter, Statement, StringOperator, StringSliceMode,
+    TransactionDisjoint, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
@@ -990,13 +990,18 @@ impl Graph {
         })
     }
 
-    fn execute_admin_commands(&self, commands: &[AdminCommand]) -> Result<QueryResult> {
+    fn execute_admin_commands(
+        &self,
+        commands: &[AdminCommand],
+        params: &Params,
+    ) -> Result<QueryResult> {
         if commands.len() != 1 {
             return Err(Error::UnsupportedQueryFeature(
                 "multiple administration commands in one statement".to_owned(),
             ));
         }
         match &commands[0] {
+            AdminCommand::Show(show) => self.execute_show(show, params),
             AdminCommand::ShowDatabases => {
                 let storage = self.read_storage();
                 let metadata = storage.database_metadata().ok_or_else(|| {
@@ -1251,6 +1256,37 @@ impl Graph {
         }
     }
 
+    fn execute_show(&self, show: &ShowCommand, params: &Params) -> Result<QueryResult> {
+        let storage = self.read_storage();
+        let mut result = match show.source {
+            AdminCommand::ShowIndexes | AdminCommand::ShowConstraints => {
+                let metadata = storage
+                    .schema_metadata()
+                    .ok_or_else(|| Error::Execution("schema metadata is unavailable".to_owned()))?;
+                show_schema_rows(metadata, show)
+            }
+            _ => self.execute_admin_commands(std::slice::from_ref(&show.source), params)?,
+        };
+        match &show.filter {
+            Some(ShowFilter::Database(expression)) => {
+                let value = evaluate_row_expression(&storage, &Row::new(), expression, params)?;
+                let Value::String(database) = value else {
+                    return Err(Error::Validation(
+                        "SHOW DATABASE requires a database name".to_owned(),
+                    ));
+                };
+                result.rows.retain(|row| {
+                    matches!(&row.values[0], Value::String(name) if name.eq_ignore_ascii_case(&database))
+                });
+            }
+            Some(ShowFilter::UserDefinedFunctions) => result.rows.clear(),
+            _ => {}
+        }
+        let plan =
+            crate::cypher::planner::plan_with_bindings(show.projection.clone(), &result.columns)?;
+        execute_with_rows(&storage, plan, params, query_result_to_rows(result))
+    }
+
     fn execute_plan_without_next(
         &mut self,
         mut plan: crate::cypher::planner::Plan,
@@ -1268,7 +1304,7 @@ impl Graph {
             return self.execute_schema_commands(&plan.schema_commands);
         }
         if !plan.admin_commands.is_empty() {
-            return self.execute_admin_commands(&plan.admin_commands);
+            return self.execute_admin_commands(&plan.admin_commands, params);
         }
         self.validate_graph_selection(plan.graph_selection.as_ref(), params)?;
         if plan.update.is_some() {
@@ -3965,6 +4001,37 @@ mod transaction_option_tests {
             .query("CYPHER 25 SHOW INDEXES", Params::new())
             .expect("read multiple indexes");
         assert!(indexes.rows.len() >= 2);
+        let projected = graph
+            .query(
+                "CYPHER 25 SHOW RANGE INDEXES YIELD name AS idx, entityType \
+                 ORDER BY name DESC SKIP 1 LIMIT 1 WHERE idx = 'movie_name' \
+                 RETURN idx AS indexName, entityType ORDER BY indexName",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(projected.columns, ["indexName", "entityType"]);
+        assert_eq!(projected.rows.len(), 1);
+        assert_eq!(
+            projected.rows[0].values,
+            [
+                Value::String("movie_name".to_owned()),
+                Value::String("NODE".to_owned()),
+            ],
+        );
+        let filtered_after_page = graph
+            .query(
+                "CYPHER 25 SHOW RANGE INDEXES YIELD name \
+                 ORDER BY name LIMIT 1 WHERE name = 'movie_year' RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(filtered_after_page.columns, ["name"]);
+        assert!(filtered_after_page.rows.is_empty());
+        let no_text_indexes = graph
+            .query("CYPHER 25 SHOW TEXT INDEXES YIELD id", Params::new())
+            .unwrap();
+        assert_eq!(no_text_indexes.columns, ["id"]);
+        assert!(no_text_indexes.rows.is_empty());
         graph
             .query("CYPHER 25 DROP INDEX movie_name", Params::new())
             .expect("drop persisted range index");
@@ -3989,6 +4056,17 @@ mod transaction_option_tests {
             .expect("SHOW DATABASES backend");
         assert_eq!(admin.columns, ["name"]);
         assert_eq!(admin.rows.len(), 1);
+        let selected_database = graph
+            .query(
+                "CYPHER 25 SHOW DATABASE $database YIELD name AS database",
+                Params::from([("database".to_owned(), Value::String("NEO4J".to_owned()))]),
+            )
+            .unwrap();
+        assert_eq!(selected_database.columns, ["database"]);
+        assert_eq!(
+            selected_database.rows[0].values,
+            [Value::String("neo4j".to_owned())]
+        );
         let procedures = graph
             .query("CYPHER 25 SHOW PROCEDURES", Params::new())
             .expect("SHOW PROCEDURES backend");
@@ -9159,6 +9237,148 @@ fn project_set_item(
         _ => Err(Error::Validation(
             "SET RETURN currently supports updated node variables and properties".to_string(),
         )),
+    }
+}
+
+fn show_schema_rows(
+    metadata: &crate::storage_interface::SchemaMetadata,
+    show: &ShowCommand,
+) -> QueryResult {
+    use crate::storage_interface::{SchemaDescriptor, SchemaEntityType};
+
+    fn schema_values(schema: &SchemaDescriptor) -> [Value; 3] {
+        let entity = match schema.entity_type {
+            SchemaEntityType::Node => "NODE",
+            SchemaEntityType::Relationship => "RELATIONSHIP",
+        };
+        let list = |names: &[String]| {
+            if names.is_empty() {
+                Value::Null
+            } else {
+                Value::List(names.iter().cloned().map(Value::String).collect())
+            }
+        };
+        [
+            Value::String(entity.to_owned()),
+            list(&schema.entity_tokens),
+            list(&schema.property_keys),
+        ]
+    }
+
+    let mut columns = [
+        "id",
+        "name",
+        "type",
+        "entityType",
+        "labelsOrTypes",
+        "properties",
+    ]
+    .to_vec();
+    let mut rows = Vec::new();
+    let filter = show.filter.as_ref();
+    if matches!(show.source, AdminCommand::ShowIndexes) {
+        columns.extend(["indexProvider", "owningConstraint"]);
+        let mut indexes = metadata.indexes.iter().collect::<Vec<_>>();
+        indexes.sort_by(|left, right| left.name.cmp(&right.name));
+        for index in indexes {
+            if matches!(filter, Some(ShowFilter::IndexType(kind)) if index.index_type != *kind) {
+                continue;
+            }
+            let constraint = index.owning_constraint.and_then(|id| {
+                metadata
+                    .constraints
+                    .iter()
+                    .find(|constraint| constraint.id == id)
+            });
+            let mut values = vec![
+                Value::Integer(index.id as i64),
+                Value::String(index.name.clone()),
+                Value::String(index.index_type.clone()),
+            ];
+            values.extend(schema_values(&index.schema));
+            values.push(Value::String(index.provider.clone()));
+            values.push(constraint.map_or(Value::Null, |rule| Value::String(rule.name.clone())));
+            rows.push(Record { values });
+        }
+    } else {
+        columns.extend([
+            "enforcedLabel",
+            "classification",
+            "ownedIndex",
+            "propertyType",
+        ]);
+        let legacy = show
+            .projection
+            .options
+            .cypher_version
+            .as_deref()
+            .is_some_and(|version| version.split('.').next() != Some("25"));
+        let mut constraints = metadata.constraints.iter().collect::<Vec<_>>();
+        constraints.sort_by(|left, right| left.name.cmp(&right.name));
+        for constraint in constraints {
+            if let Some(ShowFilter::ConstraintType { kind, entity }) = filter {
+                if constraint.constraint_type != *kind
+                    || entity.is_some_and(|entity| entity != constraint.schema.entity_type)
+                {
+                    continue;
+                }
+            }
+            let owned_index = constraint
+                .owned_index
+                .and_then(|id| metadata.indexes.iter().find(|index| index.id == id));
+            let label = constraint
+                .required_label
+                .as_ref()
+                .or(constraint.endpoint_label.as_ref());
+            let mut values = vec![
+                Value::Integer(constraint.id as i64),
+                Value::String(constraint.name.clone()),
+                Value::String(show_constraint_type(constraint, legacy)),
+            ];
+            values.extend(schema_values(&constraint.schema));
+            values.push(label.map_or(Value::Null, |label| Value::String(label.clone())));
+            values.push(Value::String(
+                constraint.graph_type_dependence.to_ascii_lowercase(),
+            ));
+            values.push(owned_index.map_or(Value::Null, |index| Value::String(index.name.clone())));
+            values.push(if constraint.property_types.is_empty() {
+                Value::Null
+            } else {
+                Value::String(constraint.property_types.join(" | "))
+            });
+            rows.push(Record { values });
+        }
+    }
+    QueryResult {
+        columns: columns.into_iter().map(str::to_owned).collect(),
+        rows,
+    }
+}
+
+fn show_constraint_type(
+    constraint: &crate::storage_interface::SchemaConstraintDescriptor,
+    legacy: bool,
+) -> String {
+    use crate::storage_interface::SchemaEntityType;
+
+    let entity = match constraint.schema.entity_type {
+        SchemaEntityType::Node => "NODE",
+        SchemaEntityType::Relationship => "RELATIONSHIP",
+    };
+    match constraint.constraint_type.as_str() {
+        "UNIQUE" if legacy && constraint.schema.entity_type == SchemaEntityType::Node => {
+            "UNIQUENESS".to_owned()
+        }
+        "UNIQUE" if legacy => "RELATIONSHIP_UNIQUENESS".to_owned(),
+        "UNIQUE" => format!("{entity}_PROPERTY_UNIQUENESS"),
+        "UNIQUE_EXISTS" => format!("{entity}_KEY"),
+        "EXISTS" => format!("{entity}_PROPERTY_EXISTENCE"),
+        "PROPERTY_TYPE" => format!("{entity}_PROPERTY_TYPE"),
+        "RELATIONSHIP_ENDPOINT_LABEL" if constraint.endpoint_type.as_deref() == Some("START") => {
+            "RELATIONSHIP_SOURCE_LABEL".to_owned()
+        }
+        "RELATIONSHIP_ENDPOINT_LABEL" => "RELATIONSHIP_TARGET_LABEL".to_owned(),
+        other => other.to_owned(),
     }
 }
 

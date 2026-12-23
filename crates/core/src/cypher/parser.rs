@@ -364,8 +364,100 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
     }
 }
 
-fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
-    match command {
+fn convert_admin_command(
+    command: cypher_rs_zk::AdminCommand,
+    options: &QueryOptions,
+) -> Result<AdminCommand> {
+    Ok(match command {
+        cypher_rs_zk::AdminCommand::ShowWithYield {
+            kind,
+            database_target,
+            alias_target,
+            transaction_targets,
+            setting_targets,
+            function_category,
+            index_type,
+            constraint_filter,
+            role_options,
+            privilege_options,
+            executable_by,
+            yield_all,
+            yields,
+            yield_page,
+            predicate,
+            projection,
+            order_by,
+            skip,
+            limit,
+        } => {
+            if alias_target.is_some()
+                || !transaction_targets.is_empty()
+                || !setting_targets.is_empty()
+                || role_options.is_some()
+                || privilege_options.is_some()
+                || executable_by.is_some()
+            {
+                return Err(Error::UnsupportedQueryFeature(
+                    "SHOW selector requires an embedded administration capability".to_owned(),
+                ));
+            }
+            let filter = convert_show_filter(
+                database_target,
+                index_type,
+                constraint_filter,
+                function_category,
+            );
+            let mut clauses = Vec::new();
+            if yield_all || !yields.is_empty() || yield_page.is_some() {
+                clauses.push(Clause::With(ReturnClause {
+                    distinct: false,
+                    include_existing: yield_all || yields.is_empty(),
+                    items: yields
+                        .iter()
+                        .map(|item| cypher_rs_zk::ReturnItem {
+                            expr: Expr::Variable(item.field.clone()),
+                            alias: item.alias.clone(),
+                        })
+                        .collect(),
+                }));
+            }
+            if let Some(page) = yield_page {
+                let mut order = page.order_by;
+                for item in &mut order {
+                    if let Expr::Variable(name) = &mut item.expr {
+                        if let Some(alias) = yields.iter().find_map(|item| {
+                            (item.field == *name)
+                                .then_some(item.alias.as_ref())
+                                .flatten()
+                        }) {
+                            name.clone_from(alias);
+                        }
+                    }
+                }
+                if !order.is_empty() {
+                    clauses.push(Clause::OrderBy(order));
+                }
+                clauses.extend(page.skip.map(Clause::Skip));
+                clauses.extend(page.limit.map(Clause::Limit));
+            }
+            if let Some(predicate) = predicate {
+                clauses.push(Clause::With(show_wildcard_projection()));
+                clauses.push(Clause::Where(predicate));
+            }
+            clauses.push(Clause::Return(
+                projection.unwrap_or_else(show_wildcard_projection),
+            ));
+            if !order_by.is_empty() {
+                clauses.push(Clause::OrderBy(order_by));
+            }
+            clauses.extend(skip.map(Clause::Skip));
+            clauses.extend(limit.map(Clause::Limit));
+            AdminCommand::Show(Box::new(crate::cypher::ast::ShowCommand {
+                source: convert_show_source(kind),
+                filter,
+                projection: build_query_from_clauses(clauses, options.clone())?,
+            }))
+        }
         cypher_rs_zk::AdminCommand::ShowDatabases => AdminCommand::ShowDatabases,
         cypher_rs_zk::AdminCommand::ShowIndexes => AdminCommand::ShowIndexes,
         cypher_rs_zk::AdminCommand::ShowConstraints => AdminCommand::ShowConstraints,
@@ -386,7 +478,96 @@ fn convert_admin_command(command: cypher_rs_zk::AdminCommand) -> AdminCommand {
         _ => AdminCommand::Unsupported(
             "administration command requires an embedded backend capability".to_owned(),
         ),
+    })
+}
+
+fn show_wildcard_projection() -> ReturnClause {
+    ReturnClause {
+        distinct: false,
+        include_existing: true,
+        items: Vec::new(),
     }
+}
+
+fn convert_show_source(kind: cypher_rs_zk::ast::AdminCommandKind) -> AdminCommand {
+    use cypher_rs_zk::ast::AdminCommandKind as Kind;
+
+    match kind {
+        Kind::Databases => AdminCommand::ShowDatabases,
+        Kind::Transactions => AdminCommand::ShowTransactions,
+        Kind::Indexes => AdminCommand::ShowIndexes,
+        Kind::Constraints => AdminCommand::ShowConstraints,
+        Kind::Users => AdminCommand::ShowUsers,
+        Kind::UsersWithAuth => AdminCommand::ShowUsersWithAuth,
+        Kind::CurrentUser => AdminCommand::ShowCurrentUser,
+        Kind::Roles => AdminCommand::ShowRoles,
+        Kind::Aliases => AdminCommand::ShowAliases,
+        Kind::Settings => AdminCommand::ShowSettings,
+        Kind::Privileges => AdminCommand::ShowPrivileges,
+        Kind::SupportedPrivileges => AdminCommand::ShowSupportedPrivileges,
+        Kind::Procedures => AdminCommand::ShowProcedures,
+        Kind::Functions => AdminCommand::ShowFunctions,
+        Kind::Servers => AdminCommand::ShowServers,
+    }
+}
+
+fn convert_show_filter(
+    database: Option<cypher_rs_zk::ast::ShowDatabaseTarget>,
+    index_type: Option<cypher_rs_zk::ast::ShowIndexType>,
+    constraint_filter: Option<cypher_rs_zk::ast::ShowConstraintFilter>,
+    function_category: Option<cypher_rs_zk::ast::ShowFunctionCategory>,
+) -> Option<crate::cypher::ast::ShowFilter> {
+    use crate::cypher::ast::ShowFilter;
+    use crate::storage_interface::SchemaEntityType;
+    use cypher_rs_zk::ast::{
+        ConstraintEntity, ShowConstraintFilter, ShowConstraintType, ShowDatabaseTarget,
+        ShowFunctionCategory, ShowIndexType,
+    };
+
+    if let Some(database) = database {
+        return match database {
+            ShowDatabaseTarget::Name(parts) => Some(ShowFilter::Database(Expression::Literal(
+                Value::String(parts.join(".")),
+            ))),
+            ShowDatabaseTarget::Parameter(parameter) => {
+                Some(ShowFilter::Database(Expression::Parameter(parameter)))
+            }
+            ShowDatabaseTarget::Default | ShowDatabaseTarget::Home => None,
+        };
+    }
+    if let Some(index_type) = index_type {
+        return Some(ShowFilter::IndexType(match index_type {
+            ShowIndexType::All => return None,
+            ShowIndexType::Range => "RANGE",
+            ShowIndexType::Lookup => "LOOKUP",
+            ShowIndexType::Fulltext => "FULLTEXT",
+            ShowIndexType::Text => "TEXT",
+            ShowIndexType::Point => "POINT",
+            ShowIndexType::Vector => "VECTOR",
+        }));
+    }
+    if let Some(ShowConstraintFilter::ByType {
+        constraint_type,
+        entity,
+    }) = constraint_filter
+    {
+        return Some(ShowFilter::ConstraintType {
+            kind: match constraint_type {
+                ShowConstraintType::Uniqueness => "UNIQUE",
+                ShowConstraintType::Key => "UNIQUE_EXISTS",
+                ShowConstraintType::PropertyExistence => "EXISTS",
+                ShowConstraintType::PropertyType => "PROPERTY_TYPE",
+            },
+            entity: entity.map(|entity| match entity {
+                ConstraintEntity::Node => SchemaEntityType::Node,
+                ConstraintEntity::Relationship => SchemaEntityType::Relationship,
+            }),
+        });
+    }
+    if function_category == Some(ShowFunctionCategory::UserDefined) {
+        return Some(ShowFilter::UserDefinedFunctions);
+    }
+    None
 }
 
 fn convert_start_point(point: cypher_rs_zk::StartPoint) -> StartClause {
@@ -1038,7 +1219,8 @@ impl QueryBuilder {
                 Ok(())
             }
             Clause::AdminCommand(command) => {
-                self.admin_commands.push(convert_admin_command(command));
+                self.admin_commands
+                    .push(convert_admin_command(command, &self.options)?);
                 Ok(())
             }
             Clause::Start(clause) => {
