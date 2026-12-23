@@ -202,17 +202,22 @@ pub struct PlannedCallSubquery {
     pub limit: Option<RowCount>,
     pub nested_calls: Vec<PlannedCallSubquery>,
     pub post_with_calls: Vec<PlannedCallSubquery>,
+    pub when_branches: Vec<PlannedWhenBranch>,
 }
 
 pub fn plan(query: Query) -> Result<Plan> {
-    plan_with_external_bindings(query, &[])
+    plan_with_external_bindings(query, &[], &[])
 }
 
 pub(crate) fn plan_with_bindings(query: Query, bindings: &[String]) -> Result<Plan> {
-    plan_with_external_bindings(query, bindings)
+    plan_with_external_bindings(query, bindings, &[])
 }
 
-fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Result<Plan> {
+fn plan_with_external_bindings(
+    query: Query,
+    external_bindings: &[String],
+    preserved_outer: &[String],
+) -> Result<Plan> {
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
     let mut match_bound_variables = external_bindings.to_vec();
     match_bound_variables.extend(collect_match_bound_variables(&pre_with_match_clauses)?);
@@ -368,11 +373,21 @@ fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Re
         )?,
     )?;
 
-    let returns = if query.implicit_return {
+    let mut returns = if query.implicit_return {
         expanded_star_items(&bound_variables)
     } else {
         expand_returns(&query.returns, &bound_variables)
     };
+    if !query.next_segments.is_empty() && !preserved_outer.is_empty() {
+        for variable in preserved_outer {
+            if !returns.iter().any(|item| return_column(item) == *variable) {
+                returns.push(ReturnItem {
+                    expression: ReturnExpression::Variable(variable.clone()),
+                    alias: None,
+                });
+            }
+        }
+    }
 
     for return_item in &returns {
         validate_return_item(return_item, &bound_variables)?;
@@ -388,30 +403,57 @@ fn plan_with_external_bindings(query: Query, external_bindings: &[String]) -> Re
     validate_row_count("SKIP", query.skip.as_ref())?;
     validate_row_count("LIMIT", query.limit.as_ref())?;
 
+    let conditional_external_bindings = bound_variables
+        .iter()
+        .filter(|variable| !is_internal_variable(variable))
+        .cloned()
+        .collect::<Vec<_>>();
+    let when_branches = query
+        .when_branches
+        .into_iter()
+        .map(|branch| {
+            validate_expression(&branch.predicate, &conditional_external_bindings)?;
+            validate_conditional_predicate(&branch.predicate)?;
+            let branch_plan = plan_with_external_bindings(
+                *branch.query,
+                &conditional_external_bindings,
+                &conditional_external_bindings,
+            )?;
+            validate_conditional_branch_outputs(&branch_plan)?;
+            Ok(PlannedWhenBranch {
+                predicate: branch.predicate,
+                plan: branch_plan,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_conditional_branch_columns(&when_branches)?;
+    let mut next_bindings = when_branches
+        .first()
+        .map(|branch| plan_output_columns(&branch.plan))
+        .unwrap_or_else(|| returns.iter().map(return_column).collect::<Vec<_>>());
+    for variable in preserved_outer {
+        if !next_bindings.iter().any(|bound| bound == variable) {
+            next_bindings.push(variable.clone());
+        }
+    }
+    let mut next_segments = Vec::with_capacity(query.next_segments.len());
+    for segment in query.next_segments {
+        let segment_plan = plan_with_external_bindings(segment, &next_bindings, preserved_outer)?;
+        next_bindings = plan_output_columns(&segment_plan);
+        for variable in preserved_outer {
+            if !next_bindings.iter().any(|bound| bound == variable) {
+                next_bindings.push(variable.clone());
+            }
+        }
+        next_segments.push(segment_plan);
+    }
+
     Ok(Plan {
         options: query.options,
         graph_selection: query.graph_selection,
         finish: query.finish,
-        when_branches: query
-            .when_branches
-            .into_iter()
-            .map(|branch| {
-                Ok(PlannedWhenBranch {
-                    predicate: branch.predicate,
-                    plan: plan_with_external_bindings(*branch.query, external_bindings)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?,
-        next_segments: query
-            .next_segments
-            .into_iter()
-            .map(|segment| {
-                plan_with_external_bindings(
-                    segment,
-                    &returns.iter().map(return_column).collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?,
+        when_branches,
+        next_segments,
         transaction_subqueries: query.transaction_subqueries,
         schema_commands: query.schema_commands,
         admin_commands: query.admin_commands,
@@ -656,10 +698,40 @@ fn plan_call_subqueries(
                 &call_post_with_match_bound_variables,
             )?,
         )?;
-        let items = expand_returns(&call.returns, &call_return_bound_variables);
-        for item in &items {
-            validate_return_item(item, &call_return_bound_variables)?;
-        }
+        let when_branches = call
+            .when_branches
+            .iter()
+            .map(|branch| {
+                validate_expression(&branch.predicate, &call_import_variables)?;
+                validate_conditional_predicate(&branch.predicate)?;
+                let plan = plan_with_external_bindings(
+                    (*branch.query).clone(),
+                    &call_import_variables,
+                    &call_import_variables,
+                )?;
+                validate_conditional_branch_outputs(&plan)?;
+                Ok(PlannedWhenBranch {
+                    predicate: branch.predicate.clone(),
+                    plan,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        validate_conditional_branch_columns(&when_branches)?;
+        let items = if when_branches.is_empty() {
+            let items = expand_returns(&call.returns, &call_return_bound_variables);
+            for item in &items {
+                validate_return_item(item, &call_return_bound_variables)?;
+            }
+            items
+        } else {
+            plan_output_columns(&when_branches[0].plan)
+                .into_iter()
+                .map(|column| ReturnItem {
+                    expression: ReturnExpression::Variable(column.clone()),
+                    alias: Some(column),
+                })
+                .collect()
+        };
         validate_order_by(&call.order_by, &items, &call_return_bound_variables, true)?;
         validate_row_count("CALL WITH SKIP", call.with_skip.as_ref())?;
         validate_row_count("CALL WITH LIMIT", call.with_limit.as_ref())?;
@@ -694,6 +766,7 @@ fn plan_call_subqueries(
             limit: call.limit.clone(),
             nested_calls,
             post_with_calls,
+            when_branches,
         });
     }
 
@@ -1490,6 +1563,117 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
         crate::cypher::ast::Expression::Predicate(predicate) => validate_predicate(predicate, &[]),
         crate::cypher::ast::Expression::CountSubquery(_) => Ok(()),
     }
+}
+
+fn validate_conditional_predicate(expression: &Expression) -> Result<()> {
+    let definitely_non_boolean = matches!(
+        expression,
+        Expression::Literal(
+            crate::value::Value::Integer(_)
+                | crate::value::Value::Float(_)
+                | crate::value::Value::String(_)
+                | crate::value::Value::List(_)
+                | crate::value::Value::Map(_)
+                | crate::value::Value::Node(_)
+                | crate::value::Value::Relationship(_)
+                | crate::value::Value::Path(_)
+        ) | Expression::List(_)
+            | Expression::Map(_)
+            | Expression::MapProjection { .. }
+            | Expression::ListComprehension { .. }
+            | Expression::PatternComprehension { .. }
+            | Expression::Range { .. }
+            | Expression::Add(_, _)
+            | Expression::Subtract(_, _)
+            | Expression::Multiply(_, _)
+            | Expression::Divide(_, _)
+            | Expression::Modulo(_, _)
+            | Expression::CountSubquery(_)
+    );
+    if definitely_non_boolean {
+        return Err(Error::Validation(
+            "WHEN predicate must be a boolean expression".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn plan_output_items(plan: &Plan) -> &[ReturnItem] {
+    if plan.finish {
+        return &[];
+    }
+    if let Some(segment) = plan.next_segments.last() {
+        return plan_output_items(segment);
+    }
+    if let Some(branch) = plan.when_branches.first() {
+        return plan_output_items(&branch.plan);
+    }
+    &plan.returns
+}
+
+pub(crate) fn plan_output_columns(plan: &Plan) -> Vec<String> {
+    plan_output_items(plan).iter().map(return_column).collect()
+}
+
+fn conditional_output_name(item: &ReturnItem) -> Option<String> {
+    item.alias.clone().or_else(|| match &item.expression {
+        ReturnExpression::Variable(variable) => Some(variable.clone()),
+        _ => None,
+    })
+}
+
+fn validate_conditional_branch_outputs(plan: &Plan) -> Result<()> {
+    let mut names = BTreeMap::<String, usize>::new();
+    for item in plan_output_items(plan) {
+        if let Some(name) = conditional_output_name(item) {
+            let count = names.entry(name.clone()).or_default();
+            *count += 1;
+            if *count > 1 {
+                return Err(Error::Validation(format!(
+                    "WHEN branch has duplicate output column `{name}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_conditional_branch_columns(branches: &[PlannedWhenBranch]) -> Result<()> {
+    let Some(first) = branches.first() else {
+        return Ok(());
+    };
+    let expected_columns = plan_output_columns(&first.plan);
+    let expected_names = plan_output_items(&first.plan)
+        .iter()
+        .map(conditional_output_name)
+        .collect::<Vec<_>>();
+    for branch in branches.iter().skip(1) {
+        let columns = plan_output_columns(&branch.plan);
+        if columns.len() != expected_columns.len() {
+            return Err(Error::Validation(format!(
+                "WHEN branches must project the same number of columns: expected {}, got {}",
+                expected_columns.len(),
+                columns.len()
+            )));
+        }
+        let names = plan_output_items(&branch.plan)
+            .iter()
+            .map(conditional_output_name)
+            .collect::<Vec<_>>();
+        if expected_names
+            .iter()
+            .zip(&names)
+            .any(|(expected, actual)| match (expected, actual) {
+                (Some(expected), Some(actual)) => expected != actual,
+                _ => false,
+            })
+        {
+            return Err(Error::Validation(
+                "WHEN branches project different column names".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn return_column(item: &ReturnItem) -> String {

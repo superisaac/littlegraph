@@ -19,8 +19,14 @@ variables, reject duplicate or already-visible bindings, and reject aggregate
 projections.
 
 `NEXT` and `WHEN` execute supported segments and evaluate branches per incoming
-row. Branches must produce matching output columns when rows take different
-paths.
+row against the bindings from preceding clauses. `WHEN` predicates must be
+boolean, branch outputs must have matching column counts and named columns, and
+duplicate branch output names are rejected. Conditional segments export only
+the selected branch columns to a following `NEXT`, while braced branch bodies
+preserve outer bindings across their internal `NEXT` segments. Nested `WHEN`
+branches inside branch bodies and `CALL` subqueries are supported; write
+clauses inside conditional branches remain an explicit unsupported-write
+boundary.
 
 `USE 'neo4j'` is executable for the embedded database. Other graph names and
 dynamic graph expressions return explicit validation or capability errors.

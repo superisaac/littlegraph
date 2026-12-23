@@ -62,22 +62,8 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
         .iter()
         .any(|clause| matches!(clause, Clause::Next))
     {
-        let mut segments = vec![Vec::new()];
-        for clause in query.clauses {
-            if matches!(clause, Clause::Next) {
-                segments.push(Vec::new());
-            } else {
-                segments.last_mut().unwrap().push(clause);
-            }
-        }
-        let mut parsed = segments
-            .into_iter()
-            .map(|clauses| QueryBuilder::default().build_with_options(clauses, options.clone()))
-            .collect::<Result<Vec<_>>>()?;
-        let mut first = parsed.remove(0);
-        first.next = true;
-        first.next_segments = parsed;
-        return Ok(Statement::Single(first));
+        let built = build_query_from_clauses(query.clauses, options)?;
+        return Ok(Statement::Single(built));
     }
     if query
         .clauses
@@ -122,13 +108,13 @@ pub fn parse_query(input: &str) -> Result<Query> {
     let input = normalize_quantified_paths(input)?;
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
-    if query
-        .clauses
-        .iter()
-        .any(|clause| matches!(clause, Clause::Next))
-    {
+    build_query_from_clauses(query.clauses, options)
+}
+
+fn build_query_from_clauses(clauses: Vec<Clause>, options: QueryOptions) -> Result<Query> {
+    if clauses.iter().any(|clause| matches!(clause, Clause::Next)) {
         let mut segments = vec![Vec::new()];
-        for clause in query.clauses {
+        for clause in clauses {
             if matches!(clause, Clause::Next) {
                 segments.push(Vec::new());
             } else {
@@ -144,7 +130,7 @@ pub fn parse_query(input: &str) -> Result<Query> {
         first.next_segments = parsed;
         return Ok(first);
     }
-    QueryBuilder::default().build_with_options(query.clauses, options)
+    QueryBuilder::default().build_with_options(clauses, options)
 }
 
 fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
@@ -752,6 +738,7 @@ enum PredicateTarget {
 
 #[derive(Default)]
 struct QueryBuilder {
+    options: QueryOptions,
     scope: Scope,
     initial_matches: Vec<MatchClause>,
     unwinds: Vec<UnwindClause>,
@@ -801,11 +788,8 @@ struct QueryBuilder {
 }
 
 impl QueryBuilder {
-    fn build(self, clauses: Vec<Clause>) -> Result<Query> {
-        self.build_with_options(clauses, QueryOptions::default())
-    }
-
     fn build_with_options(mut self, clauses: Vec<Clause>, options: QueryOptions) -> Result<Query> {
+        self.options = options.clone();
         for clause in clauses {
             self.push(clause)?;
         }
@@ -966,7 +950,7 @@ impl QueryBuilder {
                     Some(Clause::SubqueryScope(_)) => clauses.into_iter().skip(1).collect(),
                     _ => clauses,
                 };
-                let nested = QueryBuilder::default().build(nested_clauses)?;
+                let nested = build_query_from_clauses(nested_clauses, self.options.clone())?;
                 let (disjoint, disjoint_expressions) = match disjoint {
                     Some(cypher_rs_zk::ast::TransactionDisjoint::Expressions(expressions)) => (
                         Some(format!("{expressions:?}")),
@@ -1281,13 +1265,16 @@ impl QueryBuilder {
         for branch in when.branches {
             self.when_branches.push(WhenBranch {
                 predicate: convert_expression(branch.predicate)?,
-                query: Box::new(QueryBuilder::default().build(branch.clauses)?),
+                query: Box::new(build_query_from_clauses(
+                    branch.clauses,
+                    self.options.clone(),
+                )?),
             });
         }
         if let Some(else_branch) = when.else_branch {
             self.when_branches.push(WhenBranch {
                 predicate: Expression::Literal(Value::Boolean(true)),
-                query: Box::new(QueryBuilder::default().build(else_branch)?),
+                query: Box::new(build_query_from_clauses(else_branch, self.options.clone())?),
             });
         }
         Ok(())
@@ -1298,7 +1285,7 @@ impl QueryBuilder {
             Some((Clause::SubqueryScope(scope), body)) => (scope, body),
             _ => (&cypher_rs_zk::SubqueryImports::All, clauses.as_slice()),
         };
-        let nested = QueryBuilder::default().build(body.to_vec())?;
+        let nested = build_query_from_clauses(body.to_vec(), self.options.clone())?;
         let call = query_to_call_subquery(nested, imports, _optional)?;
         match self.scope {
             Scope::Initial => self.calls.push(call),
@@ -1437,6 +1424,7 @@ fn query_to_call_subquery(
         limit: query.limit,
         nested_calls: query.calls,
         post_with_calls: query.post_with_with_calls,
+        when_branches: query.when_branches,
     })
 }
 

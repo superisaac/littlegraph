@@ -19,6 +19,9 @@ The public parser adapter supports:
 - up to two `WITH` clauses, including a following `WHERE`, `ORDER BY`, `SKIP`,
   or `LIMIT`;
 - `WITH *` wildcard projection;
+- `CYPHER 25` `WHEN ... THEN ... [ELSE ...]` and `NEXT` segments with matching
+  branch columns, nested conditional branches, and preserved branch outer
+  bindings;
 - `UNWIND` before a match or within a supported `WITH` scope;
 - `LOAD CSV` from local files, with list rows or header maps;
 - legacy `START` node and relationship `ALL` and numeric ID lookups;

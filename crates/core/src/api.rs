@@ -23,7 +23,7 @@ use crate::cypher::executor::{
     pattern_matches, Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement;
-use crate::cypher::planner::{plan, return_column};
+use crate::cypher::planner::{plan, plan_output_columns};
 use crate::cypher::procedure::{resolve as resolve_procedure, ProcedureHandler, ProcedureMode};
 use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
@@ -558,57 +558,77 @@ impl Graph {
 
     fn execute_plan(
         &mut self,
-        plan: crate::cypher::planner::Plan,
+        mut plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.when_branches.is_empty() {
-            let columns = plan
-                .when_branches
-                .first()
-                .map(|branch| {
-                    branch
-                        .plan
-                        .returns
-                        .iter()
-                        .map(return_column)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let row = Row::new();
-            for branch in plan.when_branches {
-                let value =
-                    evaluate_row_expression(&self.read_storage(), &row, &branch.predicate, params)?;
-                if matches!(value, Value::Boolean(true)) {
-                    return self.execute_plan(branch.plan, params);
-                }
+            let branches = std::mem::take(&mut plan.when_branches);
+            let segments = std::mem::take(&mut plan.next_segments);
+            let context = self.execute_plan_without_next(plan, params)?;
+            let input_rows = query_result_to_rows(context);
+            let mut result = self.execute_conditional_rows(&branches, params, input_rows)?;
+            for segment in segments {
+                let input_rows = query_result_to_rows(result);
+                result = self.execute_plan_with_rows(segment, params, input_rows)?;
             }
-            return Ok(QueryResult {
-                columns,
-                rows: Vec::new(),
-            });
+            return Ok(result);
         }
         if !plan.next_segments.is_empty() {
             let segments = plan.next_segments.clone();
             let mut result = self.execute_plan_without_next(plan, params)?;
             for segment in segments {
-                let input_rows = result
-                    .rows
-                    .iter()
-                    .map(|record| {
-                        result
-                            .columns
-                            .iter()
-                            .cloned()
-                            .zip(record.values.iter().cloned())
-                            .map(|(column, value)| (column, Binding::Value(value)))
-                            .collect::<Row>()
-                    })
-                    .collect::<Vec<_>>();
+                let input_rows = query_result_to_rows(result);
                 result = self.execute_plan_with_rows(segment, params, input_rows)?;
             }
             return Ok(result);
         }
         self.execute_plan_without_next(plan, params)
+    }
+
+    fn execute_conditional_rows(
+        &mut self,
+        branches: &[crate::cypher::planner::PlannedWhenBranch],
+        params: &Params,
+        input_rows: Vec<Row>,
+    ) -> Result<QueryResult> {
+        let columns = branches
+            .first()
+            .map(|branch| plan_output_columns(&branch.plan))
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for row in input_rows {
+            self.check_query_control()?;
+            let mut selected = None;
+            for branch in branches {
+                let value =
+                    evaluate_row_expression(&self.read_storage(), &row, &branch.predicate, params)?;
+                match value {
+                    Value::Boolean(true) => {
+                        selected = Some(branch);
+                        break;
+                    }
+                    Value::Boolean(false) | Value::Null => {}
+                    _ => {
+                        return Err(Error::Validation(
+                            "WHEN predicate must evaluate to a boolean".to_owned(),
+                        ))
+                    }
+                }
+            }
+            let Some(branch) = selected else {
+                continue;
+            };
+            let mut branch_result =
+                self.execute_plan_with_rows(branch.plan.clone(), params, vec![row])?;
+            if branch_result.columns.len() != columns.len() {
+                return Err(Error::Validation(format!(
+                    "WHEN branch columns must match: expected {:?}, got {:?}",
+                    columns, branch_result.columns
+                )));
+            }
+            rows.append(&mut branch_result.rows);
+        }
+        Ok(QueryResult { columns, rows })
     }
 
     fn execute_plan_with_rows(
@@ -618,64 +638,29 @@ impl Graph {
         input_rows: Vec<Row>,
     ) -> Result<QueryResult> {
         if !plan.when_branches.is_empty() {
-            let branches = plan.when_branches.clone();
-            let columns = branches
-                .first()
-                .map(|branch| {
-                    branch
-                        .plan
-                        .returns
-                        .iter()
-                        .map(return_column)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut result = QueryResult {
-                columns,
-                rows: Vec::new(),
-            };
-            for row in input_rows {
-                self.check_query_control()?;
-                let mut selected = None;
-                for branch in &branches {
-                    let value = evaluate_row_expression(
-                        &self.read_storage(),
-                        &row,
-                        &branch.predicate,
-                        params,
-                    )?;
-                    if matches!(value, Value::Boolean(true)) {
-                        selected = Some(branch);
-                        break;
-                    }
-                }
-                let Some(branch) = selected else {
-                    continue;
-                };
-                let branch_result =
-                    self.execute_plan_with_rows(branch.plan.clone(), params, vec![row])?;
-                append_segment_result(&mut result, branch_result)?;
+            let branches = std::mem::take(&mut plan.when_branches);
+            let segments = std::mem::take(&mut plan.next_segments);
+            let context = execute_with_rows(&self.read_storage(), plan, params, input_rows)?;
+            let input_rows = query_result_to_rows(context);
+            let mut result = self.execute_conditional_rows(&branches, params, input_rows)?;
+            for segment in segments {
+                let input_rows = query_result_to_rows(result);
+                result = self.execute_plan_with_rows(segment, params, input_rows)?;
             }
             return Ok(result);
+        }
+        if plan.finish {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
         }
         if !plan.next_segments.is_empty() {
             let segments = std::mem::take(&mut plan.next_segments);
             let mut result = execute_with_rows(&self.read_storage(), plan, params, input_rows)?;
             for segment in segments {
-                let rows = result
-                    .rows
-                    .into_iter()
-                    .map(|record| {
-                        result
-                            .columns
-                            .iter()
-                            .cloned()
-                            .zip(record.values)
-                            .map(|(column, value)| (column, transaction_binding(value)))
-                            .collect::<Row>()
-                    })
-                    .collect::<Vec<_>>();
-                result = self.execute_plan_with_rows(segment, params, rows)?;
+                let input_rows = query_result_to_rows(result);
+                result = self.execute_plan_with_rows(segment, params, input_rows)?;
             }
             return Ok(result);
         }
@@ -2936,6 +2921,198 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(no_row_branch.columns, ["value"]);
         assert!(no_row_branch.rows.is_empty());
+    }
+
+    #[test]
+    fn conditional_branches_enforce_column_and_scope_semantics() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let outer = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS input \
+                 WHEN input = 1 THEN RETURN input AS value \
+                 ELSE RETURN input + 10 AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(outer.columns, ["value"]);
+        assert_eq!(
+            outer
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [Value::Integer(1), Value::Integer(12)]
+        );
+
+        let multiple = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2, 3] AS n \
+                 WHEN n = 1 THEN RETURN 'one' AS label \
+                 WHEN n = 2 THEN RETURN 'two' AS label \
+                 ELSE RETURN 'other' AS label",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            multiple
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [
+                Value::String("one".to_owned()),
+                Value::String("two".to_owned()),
+                Value::String("other".to_owned())
+            ]
+        );
+
+        let next_columns = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS input RETURN input \
+                 NEXT WHEN input = 1 THEN RETURN input AS result \
+                 ELSE RETURN input + 10 AS result \
+                 NEXT RETURN result",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(next_columns.columns, ["result"]);
+        assert_eq!(
+            next_columns
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [Value::Integer(1), Value::Integer(12)]
+        );
+
+        let braced_next = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS n RETURN n NEXT \
+                 WHEN n = 1 THEN { \
+                     RETURN n + 10 AS inner_value NEXT \
+                     RETURN inner_value + n AS value \
+                 } ELSE RETURN n AS value \
+                 NEXT RETURN value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(braced_next.columns, ["value"]);
+        assert_eq!(
+            braced_next
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [Value::Integer(12), Value::Integer(2)]
+        );
+
+        let nested = graph
+            .query(
+                "CYPHER 25 WHEN true THEN { \
+                     WHEN false THEN RETURN 1 AS value ELSE RETURN 2 AS value \
+                 } ELSE RETURN 3 AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(nested.columns, ["value"]);
+        assert_eq!(nested.rows[0].values[0], Value::Integer(2));
+
+        let nested_call = graph
+            .query(
+                "CYPHER 25 WHEN true THEN \
+                 CALL { WHEN false THEN RETURN 1 AS value ELSE RETURN 2 AS value } \
+                 ELSE RETURN 3 AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(nested_call.columns, ["value"]);
+        assert_eq!(nested_call.rows[0].values[0], Value::Integer(2));
+
+        let call_conditional = graph
+            .query(
+                "CYPHER 25 CALL { WHEN true THEN RETURN 1 AS value ELSE RETURN 2 AS value } \
+                 RETURN value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(call_conditional.columns, ["value"]);
+        assert_eq!(call_conditional.rows[0].values[0], Value::Integer(1));
+
+        let preserved_outer = graph
+            .query(
+                "CYPHER 25 RETURN 10 AS original NEXT \
+                 WHEN original > 0 THEN { \
+                     RETURN original + 1 AS adjusted NEXT \
+                     RETURN adjusted + original AS result \
+                 } ELSE { \
+                     RETURN 0 AS adjusted NEXT RETURN adjusted AS result \
+                 } \
+                 NEXT RETURN result",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(preserved_outer.columns, ["result"]);
+        assert_eq!(preserved_outer.rows[0].values[0], Value::Integer(21));
+
+        let unnamed = graph
+            .query(
+                "CYPHER 25 WHEN true THEN RETURN 1 ELSE RETURN 2",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(unnamed.rows[0].values[0], Value::Integer(1));
+
+        for (query, expected) in [
+            (
+                "CYPHER 25 WHEN true THEN RETURN 1 NEXT WHEN false THEN RETURN 1, 2",
+                "same number of columns",
+            ),
+            (
+                "CYPHER 25 WHEN true THEN RETURN 1 AS first NEXT WHEN false THEN RETURN 2 AS second",
+                "different column names",
+            ),
+            (
+                "CYPHER 25 WHEN true THEN RETURN 1 AS first ELSE RETURN 2 AS second",
+                "different column names",
+            ),
+            (
+                "CYPHER 25 WHEN true THEN RETURN 1 AS value, 2 AS value",
+                "duplicate output column",
+            ),
+            (
+                "CYPHER 25 WHEN 1 THEN RETURN 1 AS value",
+                "boolean expression",
+            ),
+        ] {
+            let error = graph
+                .query(query, Params::new())
+                .expect_err("invalid conditional query must fail validation");
+            assert!(
+                error.to_string().contains(expected),
+                "{query}: {error}"
+            );
+        }
+
+        let non_boolean_parameter = graph
+            .query(
+                "CYPHER 25 WHEN $flag THEN RETURN 1 AS value",
+                Params::from([("flag".to_owned(), Value::Integer(1))]),
+            )
+            .expect_err("non-boolean runtime WHEN predicate must fail");
+        assert!(non_boolean_parameter.to_string().contains("boolean"));
+
+        let leaked = graph
+            .query(
+                "CYPHER 25 RETURN 1 AS value NEXT \
+                 WHEN true THEN RETURN value AS result NEXT RETURN value",
+                Params::new(),
+            )
+            .expect_err("conditional output columns must replace outer bindings");
+        assert!(leaked.to_string().contains("value"), "{leaked}");
     }
 
     #[test]
@@ -8582,6 +8759,20 @@ fn project_set_item(
     }
 }
 
+fn query_result_to_rows(result: QueryResult) -> Vec<Row> {
+    let QueryResult { columns, rows } = result;
+    rows.into_iter()
+        .map(|record| {
+            columns
+                .iter()
+                .cloned()
+                .zip(record.values)
+                .map(|(column, value)| (column, transaction_binding(value)))
+                .collect::<Row>()
+        })
+        .collect()
+}
+
 fn transaction_binding(value: Value) -> Binding {
     match value {
         Value::Node(node) => node
@@ -8651,19 +8842,6 @@ fn transaction_batch_waves(
         waves.push(wave);
     }
     Ok(waves)
-}
-
-fn append_segment_result(target: &mut QueryResult, mut segment: QueryResult) -> Result<()> {
-    if target.columns.is_empty() {
-        target.columns = segment.columns.clone();
-    } else if target.columns != segment.columns {
-        return Err(Error::Validation(format!(
-            "query segment columns must match: expected {:?}, got {:?}",
-            target.columns, segment.columns
-        )));
-    }
-    target.rows.append(&mut segment.rows);
-    Ok(())
 }
 
 fn transaction_status_value(committed: bool, error_message: Option<String>) -> Value {

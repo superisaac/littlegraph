@@ -712,6 +712,21 @@ fn validate_procedure_row(
     Ok(())
 }
 
+fn value_binding(value: Value) -> Binding {
+    match value {
+        Value::Node(node) => node
+            .record_id
+            .map(|id| Binding::Node(id as NodeId))
+            .unwrap_or(Binding::Value(Value::Node(node))),
+        Value::Relationship(relationship) => relationship
+            .record_id
+            .map(|id| Binding::Relationship(id as RelationshipId))
+            .unwrap_or(Binding::Value(Value::Relationship(relationship))),
+        Value::Null => Binding::Null,
+        value => Binding::Value(value),
+    }
+}
+
 fn apply_call_subquery(
     storage: &dyn StorageInterface,
     params: &Params,
@@ -739,6 +754,48 @@ fn apply_call_subquery(
             if !evaluate_predicate(storage, &imported, predicate, params)? {
                 continue;
             }
+        }
+
+        if !call.when_branches.is_empty() {
+            let mut selected = None;
+            for branch in &call.when_branches {
+                let value = evaluate_row_expression(storage, &imported, &branch.predicate, params)?;
+                match value {
+                    Value::Boolean(true) => {
+                        selected = Some(branch);
+                        break;
+                    }
+                    Value::Boolean(false) | Value::Null => {}
+                    _ => {
+                        return Err(Error::Validation(
+                            "WHEN predicate must evaluate to a boolean".to_owned(),
+                        ))
+                    }
+                }
+            }
+            let Some(branch) = selected else {
+                if call.optional {
+                    output_rows.push(row.clone());
+                }
+                continue;
+            };
+            let branch_result =
+                execute_with_rows(storage, branch.plan.clone(), params, vec![imported])?;
+            if branch_result.rows.is_empty() {
+                if call.optional {
+                    output_rows.push(row.clone());
+                }
+                continue;
+            }
+            for record in branch_result.rows {
+                storage.check_query_control()?;
+                let mut output_row = row.clone();
+                for (column, value) in branch_result.columns.iter().zip(record.values) {
+                    output_row.insert(column.clone(), value_binding(value));
+                }
+                output_rows.push(output_row);
+            }
+            continue;
         }
 
         let mut call_input_rows = vec![imported];

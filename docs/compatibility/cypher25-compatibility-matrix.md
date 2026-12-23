@@ -11,8 +11,8 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | --- | --- | --- | --- | --- | --- | --- |
 | `LET` | yes | yes | sequential bindings with redeclaration and aggregate checks | record backend | executable | `let_bindings_enforce_cypher25_scope_rules` |
 | `USE` | yes | yes | embedded `neo4j` only | graph selection | partial | `api::transaction_option_tests::use_embedded_graph_executes_through_public_api` |
-| `WHEN` / `ELSE` | yes | yes | per-row branches | row executor | partial | `next_and_when_return_explicit_execution_boundaries` |
-| `NEXT` | yes | yes | row propagation | row executor | partial | `next_and_when_return_explicit_execution_boundaries` |
+| `WHEN` / `ELSE` | yes | yes | per-row branches with outer scope, boolean predicates, nested branches, and matching output columns | row executor | partial | `conditional_branches_enforce_column_and_scope_semantics` |
+| `NEXT` | yes | yes | chained row propagation with branch column exports and preserved branch outer bindings | row executor | partial | `conditional_branches_enforce_column_and_scope_semantics` |
 | `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
 | `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
 | `CALL { ... }` | yes | yes | ordinary and optional scopes | procedure/query executor | partial | `optional_call_subquery_preserves_outer_rows` |

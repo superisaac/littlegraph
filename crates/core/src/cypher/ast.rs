@@ -356,6 +356,7 @@ pub struct CallSubquery {
     pub limit: Option<RowCount>,
     pub nested_calls: Vec<CallSubquery>,
     pub post_with_calls: Vec<CallSubquery>,
+    pub when_branches: Vec<WhenBranch>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

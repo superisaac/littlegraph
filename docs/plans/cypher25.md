@@ -329,6 +329,12 @@ The repository currently has the following completed checkpoints.
 - `LET` bindings execute sequentially within a clause, reject redeclaration
   of visible variables, and reject aggregate projections through public API
   tests.
+- `WHEN` predicates execute against preceding clause rows, reject non-boolean
+  and duplicate-output branches, require matching branch column counts and
+  named columns, support nested branches and conditional `CALL` subqueries,
+  and preserve outer bindings across internal branch `NEXT` segments.
+- `NEXT` segments plan and execute as chained column scopes, with conditional
+  segments exporting only their branch output columns.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass
   together.
 - Capability errors for unimplemented Cypher 25 backends are covered by public
@@ -355,8 +361,8 @@ The repository currently has the following completed checkpoints.
 - `SHOW DATABASES`, `SHOW INDEXES`, and `SHOW CONSTRAINTS` dispatch through
   the administration result backend.
 
-The remaining implementation work is concentrated in advanced conditional
-branch semantics, expression-level transaction disjoint-key extraction,
+The remaining implementation work is concentrated in conditional branch write
+bodies, expression-level transaction disjoint-key extraction,
 replacement-specific storage semantics, complex quantified path and repeatable
 element semantics,
 unsupported function/write combinations, and Neo4j conformance coverage.
