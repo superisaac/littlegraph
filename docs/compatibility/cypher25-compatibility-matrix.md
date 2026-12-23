@@ -15,14 +15,14 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `NEXT` | yes | yes | chained row propagation with branch column exports and preserved branch outer bindings | row executor | partial | `conditional_branches_enforce_column_and_scope_semantics` |
 | `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
 | `UNION` / `UNION ALL` | yes | yes | yes for read branches | row executor | partial | parser/API union tests |
-| `CALL { ... }` | yes | yes | ordinary and optional scopes | procedure/query executor | partial | `optional_call_subquery_preserves_outer_rows` |
-| `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, retry/error/status syntax, expression-key `DISJOINT BY` | transaction executor | partial | `transaction_subquery_executes_supported_read_body` |
+| `CALL { ... }` | yes | yes | ordinary and optional scopes with duplicate output validation | procedure/query executor | partial | `subquery_outputs_and_transaction_options_are_validated` |
+| `CALL ... IN TRANSACTIONS` | yes | yes | batching, concurrent read workers, retry/error/status syntax, expression-key `DISJOINT BY`, and output/option validation | transaction executor | partial | `subquery_outputs_and_transaction_options_are_validated` |
 | `EXISTS { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `COUNT { ... }` | yes | yes | supported read query form, correlated and nested | row executor | partial | `subquery_expressions_execute_supported_read_queries` |
 | `LOAD CSV` local file / HTTP URL | yes | yes | list rows and header maps | filesystem / HTTP reader | executable subset | local and HTTP API tests |
 | `LOAD CSV` HTTPS URL | yes | yes | no | TLS HTTP client unavailable | unsupported | stable capability diagnostic and API test |
 | `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |
-| simple quantified relationship groups | yes | yes | normalized to variable-length matcher | record matcher | executable subset | quantified path parser/API tests |
+| simple quantified relationship groups | yes | yes | normalized variable-length matcher with bounds, `+`/`*`, and direction | record matcher | executable subset | `quantified_path_pattern_executes_through_public_api` |
 | repeatable elements with independent bindings | partial | no | no | none | unsupported | stable unsupported-feature boundary |
 | variable-length paths | yes | yes | supported forms | record matcher | partial | parser/executor path tests |
 | pattern predicates | yes | yes | multi-hop and supported variable-length forms | shared record matcher | executable subset | pattern predicate API tests |

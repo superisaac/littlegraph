@@ -452,6 +452,10 @@ fn plan_with_external_bindings(
         next_segments.push(segment_plan);
     }
 
+    for transaction in &query.transaction_subqueries {
+        validate_transaction_subquery(transaction, &bound_variables)?;
+    }
+
     Ok(Plan {
         options: query.options,
         graph_selection: query.graph_selection,
@@ -736,6 +740,7 @@ fn plan_call_subqueries(
                 })
                 .collect()
         };
+        validate_unique_subquery_outputs(&items, "subquery")?;
         validate_order_by(&call.order_by, &items, &call_return_bound_variables, true)?;
         validate_row_count("CALL WITH SKIP", call.with_skip.as_ref())?;
         validate_row_count("CALL WITH LIMIT", call.with_limit.as_ref())?;
@@ -1624,6 +1629,79 @@ fn conditional_output_name(item: &ReturnItem) -> Option<String> {
         ReturnExpression::Variable(variable) => Some(variable.clone()),
         _ => None,
     })
+}
+
+fn validate_unique_subquery_outputs(items: &[ReturnItem], context: &str) -> Result<()> {
+    let mut names = BTreeMap::<String, usize>::new();
+    for item in items {
+        if let Some(name) = conditional_output_name(item) {
+            let count = names.entry(name.clone()).or_default();
+            *count += 1;
+            if *count > 1 {
+                return Err(Error::Validation(format!(
+                    "{context} exposes duplicate output column `{name}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_transaction_subquery(
+    transaction: &crate::cypher::ast::TransactionSubquery,
+    bound_variables: &[String],
+) -> Result<()> {
+    if transaction.disjoint.is_some() && !transaction.concurrent {
+        return Err(Error::Validation(
+            "DISJOINT BY requires CONCURRENT TRANSACTIONS".to_owned(),
+        ));
+    }
+    if transaction.batch_size == Some(0) {
+        return Err(Error::Validation(
+            "transaction batch size must be positive".to_owned(),
+        ));
+    }
+    if transaction.concurrency == Some(0) {
+        return Err(Error::Validation(
+            "transaction concurrency must be positive".to_owned(),
+        ));
+    }
+    for expression in &transaction.disjoint_expressions {
+        validate_expression(expression, bound_variables)?;
+    }
+    if let Some(status) = &transaction.status_variable {
+        if bound_variables.iter().any(|variable| variable == status) {
+            return Err(Error::Validation(format!(
+                "transaction status column `{status}` conflicts with an existing binding"
+            )));
+        }
+    }
+    let nested = plan_with_external_bindings(
+        (*transaction.query).clone(),
+        bound_variables,
+        bound_variables,
+    )?;
+    let items = plan_output_items(&nested);
+    validate_unique_subquery_outputs(items, "transaction subquery")?;
+    for item in items {
+        if conditional_output_name(item).is_none() {
+            return Err(Error::Validation(
+                "RETURN expressions in a transaction subquery must use AS to name the output"
+                    .to_owned(),
+            ));
+        }
+    }
+    if let Some(status) = &transaction.status_variable {
+        if plan_output_columns(&nested)
+            .iter()
+            .any(|column| column == status)
+        {
+            return Err(Error::Validation(format!(
+                "transaction status column `{status}` conflicts with an existing binding"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_conditional_branch_outputs(plan: &Plan) -> Result<()> {

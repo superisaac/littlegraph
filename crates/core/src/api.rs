@@ -3430,6 +3430,30 @@ mod transaction_option_tests {
             .rows
             .iter()
             .any(|row| { row.values == [Value::Integer(1), Value::Integer(2)] }));
+
+        let exact = graph
+            .query(
+                "MATCH ((a:Quantified)-[:STEP]->(b:Quantified)){2} \
+                 RETURN a.id AS start_id, b.id AS end_id",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(exact
+            .rows
+            .iter()
+            .any(|row| row.values == [Value::Integer(1), Value::Integer(3)]));
+
+        let plus = graph
+            .query(
+                "MATCH ((a:Quantified)-[:STEP]->(b:Quantified))+ \
+                 RETURN a.id AS start_id, b.id AS end_id",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(plus
+            .rows
+            .iter()
+            .any(|row| row.values == [Value::Integer(1), Value::Integer(3)]));
     }
 
     #[test]
@@ -3570,6 +3594,105 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(status.columns, ["value", "status"]);
         assert!(matches!(status.rows[0].values[1], Value::Map(_)));
+    }
+
+    #[test]
+    fn subquery_outputs_and_transaction_options_are_validated() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        for query in [
+            "CYPHER 25 CALL () { RETURN 1 AS value, 2 AS value } RETURN value",
+            "CYPHER 25 OPTIONAL CALL () { RETURN 1 AS value, 2 AS value } RETURN value",
+            "CYPHER 25 CALL () { RETURN 1 AS value, 2 AS value } IN TRANSACTIONS OF 1 ROW",
+        ] {
+            let error = graph
+                .query(query, Params::new())
+                .expect_err("duplicate subquery output must be rejected");
+            assert!(
+                error.to_string().contains("duplicate output column"),
+                "{query}: {error}"
+            );
+        }
+
+        let unnamed = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 } IN TRANSACTIONS OF 1 ROW",
+                Params::new(),
+            )
+            .expect_err("transaction outputs must be named");
+        assert!(unnamed.to_string().contains("must use AS"), "{unnamed}");
+
+        let non_concurrent_disjoint = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 AS value } IN TRANSACTIONS \
+                 DISJOINT BY NONE",
+                Params::new(),
+            )
+            .expect_err("DISJOINT BY requires concurrent transactions");
+        assert!(non_concurrent_disjoint
+            .to_string()
+            .contains("CONCURRENT TRANSACTIONS"));
+
+        let unbound_disjoint = graph
+            .query(
+                "CYPHER 25 CALL () { MATCH (local) RETURN local AS value } \
+                 IN CONCURRENT TRANSACTIONS DISJOINT BY (local.id)",
+                Params::new(),
+            )
+            .expect_err("disjoint keys must reference outer bindings");
+        assert!(unbound_disjoint.to_string().contains("local"));
+
+        let zero_batch = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 AS value } IN TRANSACTIONS OF 0 ROWS",
+                Params::new(),
+            )
+            .expect_err("zero batch size must be rejected");
+        assert!(zero_batch.to_string().contains("batch size"));
+
+        let zero_concurrency = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 AS value } \
+                 IN 0 CONCURRENT TRANSACTIONS",
+                Params::new(),
+            )
+            .expect_err("zero concurrency must be rejected");
+        assert!(zero_concurrency.to_string().contains("concurrency"));
+
+        let status_conflict = graph
+            .query(
+                "CYPHER 25 WITH 1 AS status \
+                 CALL () { RETURN 2 AS value } \
+                 IN CONCURRENT TRANSACTIONS ON ERROR CONTINUE \
+                 REPORT STATUS AS status",
+                Params::new(),
+            )
+            .expect_err("status column cannot overwrite an outer binding");
+        assert!(status_conflict.to_string().contains("status"));
+
+        let output_status_conflict = graph
+            .query(
+                "CYPHER 25 CALL () { RETURN 1 AS result } \
+                 IN CONCURRENT TRANSACTIONS ON ERROR CONTINUE \
+                 REPORT STATUS AS result",
+                Params::new(),
+            )
+            .expect_err("status column cannot overwrite a subquery output");
+        assert!(output_status_conflict.to_string().contains("result"));
+
+        let valid_disjoint = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2] AS n \
+                 CALL () { RETURN n AS value } \
+                 IN CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY (n) \
+                 ON ERROR CONTINUE",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(valid_disjoint.rows.len(), 2);
     }
 
     #[test]

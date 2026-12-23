@@ -349,7 +349,13 @@ The repository currently has the following completed checkpoints.
 - `LOAD CSV` supports local files and HTTP URLs with list rows and header maps.
 - `START` supports node and relationship `ALL` and numeric ID lookups.
 - Concurrent transaction subqueries evaluate explicit `DISJOINT BY` expressions
-  per input row when scheduling read batches.
+  per input row when scheduling read batches, validate their outer bindings,
+  require concurrent mode, reject zero batch/concurrency values, and validate
+  transaction output naming, duplicate outputs, and status column conflicts.
+- Ordinary, optional, and transaction subqueries reject duplicate named output
+  columns.
+- Simple quantified path groups support bounded and open quantifiers (`+`,
+  `*`, `{n}`, `{n,m}`, `{n,}`, `{,m}`) and relationship direction.
 - Neo4j node property-existence constraint maps have deterministic codec
   coverage, while constraint dispatch and physical mutation remain pending.
 - Concurrent transaction status rows are column-aligned across all worker

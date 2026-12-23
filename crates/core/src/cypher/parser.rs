@@ -27,23 +27,98 @@ use crate::error::{Error, Result};
 use crate::value::Value;
 
 fn normalize_quantified_paths(input: &str) -> Result<String> {
-    let pattern =
-        Regex::new(r"\(\(([^()]*)\)-\[([^\]]*)\]->\(([^()]*)\)\)\{([0-9]+)(?:,([0-9]*))?\}")
-            .expect("quantified path regex");
+    let pattern = Regex::new(
+        r"\(\(([^()]*)\)\s*(<-|-)\s*\[([^\]]*)\]\s*(->|-)\s*\(([^()]*)\)\)\s*(\{[^}]*\}|[+*])",
+    )
+    .expect("quantified path regex");
     let mut output = input.to_owned();
     while let Some(captures) = pattern.captures(&output) {
         let whole = captures.get(0).expect("quantified path match");
-        let start = captures.get(1).map_or("", |value| value.as_str());
-        let relationship = captures.get(2).map_or("", |value| value.as_str());
-        let end = captures.get(3).map_or("", |value| value.as_str());
-        let min = captures.get(4).map_or("0", |value| value.as_str());
-        let max = captures.get(5).map(|value| value.as_str()).unwrap_or(min);
+        let start = captures.get(1).map_or("", |value| value.as_str()).trim();
+        let left = captures.get(2).map_or("", |value| value.as_str());
+        let relationship = captures.get(3).map_or("", |value| value.as_str()).trim();
+        let right = captures.get(4).map_or("", |value| value.as_str());
+        let end = captures.get(5).map_or("", |value| value.as_str()).trim();
+        let quantifier = captures.get(6).map_or("", |value| value.as_str()).trim();
         if start.is_empty() || end.is_empty() || relationship.is_empty() {
             return Err(Error::UnsupportedQueryFeature(
                 "quantified path requires a simple node and relationship group".to_owned(),
             ));
         }
-        let replacement = format!("({start})-[{relationship}*{min}..{max}]->({end})");
+        let (min, max) = match quantifier {
+            "+" => (Some(1), None),
+            "*" => (Some(0), None),
+            quantifier if quantifier.starts_with('{') => {
+                let bounds = quantifier
+                    .strip_prefix('{')
+                    .and_then(|value| value.strip_suffix('}'))
+                    .expect("quantified path bounds");
+                if let Some((start, end)) = bounds.split_once(',') {
+                    let start = start.trim();
+                    let end = end.trim();
+                    let min = if start.is_empty() {
+                        None
+                    } else {
+                        Some(start.parse::<u64>().map_err(|_| {
+                            Error::UnsupportedQueryFeature(
+                                "quantified path lower bound must be a non-negative integer"
+                                    .to_owned(),
+                            )
+                        })?)
+                    };
+                    let max = if end.is_empty() {
+                        None
+                    } else {
+                        Some(end.parse::<u64>().map_err(|_| {
+                            Error::UnsupportedQueryFeature(
+                                "quantified path upper bound must be a non-negative integer"
+                                    .to_owned(),
+                            )
+                        })?)
+                    };
+                    (min, max)
+                } else {
+                    let bound = bounds.trim().parse::<u64>().map_err(|_| {
+                        Error::UnsupportedQueryFeature(
+                            "quantified path bound must be a non-negative integer".to_owned(),
+                        )
+                    })?;
+                    (Some(bound), Some(bound))
+                }
+            }
+            _ => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "quantified path requires a simple quantifier".to_owned(),
+                ))
+            }
+        };
+        let range = match (min, max) {
+            (Some(min), Some(max)) => {
+                if min > max {
+                    return Err(Error::UnsupportedQueryFeature(
+                        "quantified path lower bound cannot exceed upper bound".to_owned(),
+                    ));
+                }
+                format!("{min}..{max}")
+            }
+            (Some(min), None) => format!("{min}.."),
+            (None, Some(max)) => format!("0..{max}"),
+            (None, None) => "0..".to_owned(),
+        };
+        let direction = match (left, right) {
+            ("-", "->") | ("<-", "-") => (left, right),
+            ("-", "-") => ("-", "-"),
+            _ => {
+                return Err(Error::UnsupportedQueryFeature(
+                    "quantified path requires a directed or undirected relationship group"
+                        .to_owned(),
+                ))
+            }
+        };
+        let replacement = format!(
+            "({start}){}[{relationship}*{range}]{}({end})",
+            direction.0, direction.1
+        );
         output.replace_range(whole.range(), &replacement);
     }
     Ok(output)
@@ -3098,11 +3173,32 @@ mod tests {
 
     #[test]
     fn normalizes_simple_quantified_path_patterns() {
-        let query = parse_query("MATCH ((a)-[:STEP]->(b)){1,3} RETURN a, b")
-            .expect("quantified path pattern");
-        assert!(query.pattern.chains[0].relationship.variable_length);
-        assert_eq!(query.pattern.chains[0].relationship.min_hops, 1);
-        assert_eq!(query.pattern.chains[0].relationship.max_hops, Some(3));
+        for (pattern, min, max) in [
+            ("{1,3}", 1, Some(3)),
+            ("{2}", 2, Some(2)),
+            ("{1,}", 1, None),
+            ("{,2}", 0, Some(2)),
+            ("+", 1, None),
+            ("*", 0, None),
+        ] {
+            let query = parse_query(&format!("MATCH ((a)-[:STEP]->(b)){pattern} RETURN a, b"))
+                .expect("quantified path pattern");
+            assert!(query.pattern.chains[0].relationship.variable_length);
+            assert_eq!(
+                query.pattern.chains[0].relationship.min_hops, min,
+                "{pattern}"
+            );
+            assert_eq!(
+                query.pattern.chains[0].relationship.max_hops, max,
+                "{pattern}"
+            );
+        }
+        let incoming = parse_query("MATCH ((a)<-[:STEP]-(b)){1,2} RETURN a, b")
+            .expect("incoming quantified path");
+        assert_eq!(
+            incoming.pattern.chains[0].relationship.direction,
+            crate::cypher::ast::Direction::Incoming
+        );
     }
 
     #[test]

@@ -44,7 +44,11 @@ capability error.
 
 Transaction subqueries support sequential batching, parameterized batch sizes,
 the concurrent syntax, `ON ERROR CONTINUE`/`BREAK`/`RETRY`, `REPORT STATUS`,
-and `DISJOINT BY`. Concurrent read batches use scoped worker threads. Disjoint
+and `DISJOINT BY`. Subquery outputs must be uniquely named, transaction outputs
+must use explicit names, positive batch sizes and concurrency are required,
+`DISJOINT BY` requires concurrent transactions, disjoint expressions must
+reference visible outer bindings, and status columns cannot overwrite existing
+bindings or outputs. Concurrent read batches use scoped worker threads. Disjoint
 explicit `DISJOINT BY` expressions are evaluated per input row so batches with
 overlapping resource keys remain in separate waves.
 
@@ -75,9 +79,10 @@ variable-length segments. Pattern comprehensions in write expressions remain
 limited to fixed, single-hop relationships.
 
 Simple quantified relationship groups such as
-`((a)-[:R]->(b)){1,3}` are normalized to the existing variable-length path
-matcher. Complex quantified groups and repeatable-element binding semantics
-remain unsupported.
+`((a)-[:R]->(b)){1,3}`, `{2}`, `{1,}`, `{,2}`, `+`, and `*` are normalized to
+the existing variable-length path matcher, including incoming and undirected
+single-relationship groups. Complex multi-segment quantified groups and
+repeatable-element binding semantics remain unsupported.
 
 ## Expressions And Projection
 
