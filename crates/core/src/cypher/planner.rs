@@ -387,7 +387,26 @@ fn plan_with_external_bindings(
                 )));
             }
         }
-        Some(RowUpdate::Merge(_)) => {}
+        Some(RowUpdate::Merge(merge)) => match merge {
+            crate::cypher::ast::MergeStatement::Node { node, .. } => {
+                if let Some(variable) = &node.variable {
+                    bound_variables.push(variable.clone());
+                }
+            }
+            crate::cypher::ast::MergeStatement::Relationship { pattern, .. } => {
+                if let Some(variable) = &pattern.start.variable {
+                    validate_return_variable(variable, &bound_variables)?;
+                }
+                for chain in &pattern.chains {
+                    if let Some(variable) = &chain.relationship.variable {
+                        bound_variables.push(variable.clone());
+                    }
+                    if let Some(variable) = &chain.node.variable {
+                        bound_variables.push(variable.clone());
+                    }
+                }
+            }
+        },
         None => {}
     }
     validate_match_predicates_from(

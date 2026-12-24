@@ -1822,7 +1822,16 @@ impl QueryBuilder {
             ));
         }
         self.distinct = clause.distinct;
-        self.returns = Some(convert_projection(clause)?);
+        let projection = convert_projection(clause)?;
+        if let Some(RowUpdate::Merge(merge)) = self.update.as_mut() {
+            match merge {
+                MergeStatement::Node { returns, .. }
+                | MergeStatement::Relationship { returns, .. } => {
+                    *returns = projection.clone();
+                }
+            }
+        }
+        self.returns = Some(projection);
         self.scope = Scope::Returned;
         self.predicate_target = None;
         Ok(())

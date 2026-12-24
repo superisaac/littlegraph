@@ -833,8 +833,9 @@ impl Graph {
             }
             Some(RowUpdate::Merge(merge)) => match merge {
                 MergeStatement::Node { .. } => {
-                    for _ in &rows {
-                        self.execute_merge(merge.clone(), params)?;
+                    let result = self.execute_merge(merge.clone(), params)?;
+                    if !plan.finish {
+                        return Ok(result);
                     }
                 }
                 MergeStatement::Relationship {
@@ -4040,6 +4041,23 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(0));
+    }
+
+    #[test]
+    fn conditional_merge_returns_merged_node_projection() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 WHEN true THEN MERGE (n:BranchMergeReturn {id: 7}) \
+                 RETURN n.id AS id",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["id"]);
+        assert_eq!(result.rows[0].values[0], Value::Integer(7));
     }
 
     #[test]
