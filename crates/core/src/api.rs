@@ -4019,6 +4019,36 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_set_applies_multiple_labels_and_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchLabelSet {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchLabelSet) RETURN n NEXT \
+                 WHEN true THEN SET n.first = 1, n:ExtraOne:ExtraTwo FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchLabelSet) RETURN labels(n) AS labels, n.first AS first",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[1], Value::Integer(1));
+        let Value::List(labels) = &result.rows[0].values[0] else {
+            panic!("labels should be a list");
+        };
+        assert!(labels.contains(&Value::String("ExtraOne".to_owned())));
+        assert!(labels.contains(&Value::String("ExtraTwo".to_owned())));
+    }
+
+    #[test]
     fn conditional_foreach_applies_set_items_per_list_value() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
