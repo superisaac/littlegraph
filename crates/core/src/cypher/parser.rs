@@ -448,7 +448,9 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
                 other => other,
             })
         }
-        Clause::Merge(merge_clause) => build_merge_statement(matches, merge_clause, trailing),
+        Clause::Merge(merge_clause) => {
+            build_merge_statement(matches, merge_clause, trailing, false)
+        }
         Clause::Set(set) => build_set_statement(matches, set, trailing),
         Clause::Foreach(foreach) => build_foreach_statement(matches, foreach, trailing),
         Clause::Remove(remove) => {
@@ -838,6 +840,7 @@ fn build_merge_statement(
     matches: Vec<MatchClause>,
     merge_clause: CypherMergeClause,
     trailing: Vec<Clause>,
+    allow_relationship_without_match: bool,
 ) -> Result<Statement> {
     let returns = convert_write_return(trailing)?;
     let pattern = convert_pattern(merge_clause.pattern)?;
@@ -858,6 +861,11 @@ fn build_merge_statement(
             actions,
             returns,
         }));
+    }
+    if matches.is_empty() && !allow_relationship_without_match {
+        return Err(Error::UnsupportedWriteQuery(
+            "relationship MERGE without MATCH".to_string(),
+        ));
     }
     Ok(Statement::Merge(MergeStatement::Relationship {
         matches,
@@ -1777,7 +1785,7 @@ impl QueryBuilder {
     }
 
     fn push_row_merge(&mut self, merge: cypher_rs_zk::MergeClause) -> Result<()> {
-        let statement = build_merge_statement(Vec::new(), merge, Vec::new())?;
+        let statement = build_merge_statement(Vec::new(), merge, Vec::new(), true)?;
         let Statement::Merge(merge) = statement else {
             return Err(Error::UnsupportedWriteQuery(
                 "conditional MERGE requires a graph pattern".to_owned(),
