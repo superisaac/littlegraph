@@ -26,7 +26,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | repeatable elements with independent bindings | partial | no | no | none | unsupported | stable unsupported-feature boundary |
 | variable-length paths | yes | yes | supported forms | record matcher | partial | parser/executor path tests |
 | pattern predicates | yes | yes | multi-hop and supported variable-length forms | shared record matcher | executable subset | pattern predicate API tests |
-| scalar/collection expressions | yes | yes | supported subset, including map-bound map projections | value executor | partial | expression parser/executor tests |
+| scalar/collection expressions | yes | yes | supported scalar, collection, map, list, pattern-comprehension, and map-bound projection subset | value executor | executable subset | expression parser/executor tests, `pattern_comprehension_projects_matched_path_values` |
 | temporal/spatial/vector constructors | yes | yes | tagged value-map construction | query value executor | executable subset | temporal/spatial/vector API test |
 | `INSERT` | yes | yes | create-like materialization | create backend | executable subset | insert API tests |
 | `REPLACE` | yes | yes | create-like materialization as a parser extension | create backend | executable subset | replace API tests; the Neo4j 2026.11.0 Cypher 25 grammar has no graph-pattern `REPLACE` clause |

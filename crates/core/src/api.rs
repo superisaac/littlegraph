@@ -3749,6 +3749,38 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn pattern_comprehension_projects_matched_path_values() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (a:PatternComp {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (b:PatternComp {id: 2})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:PatternComp {id: 1}), (b:PatternComp {id: 2}) \
+                 CREATE (a)-[:`NEXT`]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (a:PatternComp {id: 1}) \
+                 RETURN [(a)-[:`NEXT`]->(b) | b.id] AS ids",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::List(vec![Value::Integer(2)])]
+        );
+    }
+
+    #[test]
     fn map_projection_accepts_map_bindings() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

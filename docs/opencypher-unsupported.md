@@ -96,8 +96,9 @@ The following pattern features remain outside the public execution surface:
   variable-length and shortest-path implementation.
 
 Pattern predicates use the shared multi-segment matcher, including supported
-variable-length segments. Pattern comprehensions in write expressions remain
-limited to fixed, single-hop relationships.
+variable-length segments. Read projections support pattern comprehensions with
+fixed and variable-length path matching. Pattern comprehensions in write
+expressions remain limited to fixed, single-hop relationships.
 
 Simple quantified relationship groups such as
 `((a)-[:R]->(b)){1,3}`, `{2}`, `{1,}`, `{,2}`, `+`, and `*` are normalized to
@@ -110,7 +111,7 @@ repeatable-element binding semantics remain unsupported.
 The current adapter still does not expose every function or aggregate
 expression. `count()`, `collect()`, common numeric/string/list functions,
 `CASE`, list and pattern comprehensions, map projections, and dynamic property
-access have parser and partial executor coverage. Several Neo4j-specific
+access have parser and executable subset coverage. Several Neo4j-specific
 functions and expressions requiring a matched row remain outside the public
 surface.
 
