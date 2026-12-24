@@ -3970,6 +3970,40 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_delete_removes_mixed_node_and_relationship_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:DeleteMixedLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:DeleteMixedRight)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:DeleteMixedLeft), (b:DeleteMixedRight) CREATE (a)-[:DELETE_MIXED]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:DeleteMixedLeft)-[r:DELETE_MIXED]->(b:DeleteMixedRight) RETURN a, r NEXT \
+                 WHEN true THEN DETACH DELETE r, a FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:DeleteMixedLeft) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
+    }
+
+    #[test]
     fn conditional_set_updates_selected_graph_entities() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
