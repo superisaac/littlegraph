@@ -5997,6 +5997,36 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn matched_node_replace_rolls_back_with_the_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ReplaceRollbackOld {id: 1})", Params::new())
+            .unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "CYPHER 25 MATCH (n:ReplaceRollbackOld {id: 1}) \
+                 REPLACE (n:ReplaceRollbackNew {id: 1})",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(transaction
+            .query("CYPHER 25 RETURN missing_function()", Params::new())
+            .is_err());
+        transaction.rollback().unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:ReplaceRollbackOld) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
     fn matched_replace_replaces_relationship_type_and_properties() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
