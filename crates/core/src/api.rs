@@ -4354,6 +4354,40 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_remove_applies_multiple_labels_and_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query(
+                "CREATE (:RemoveLabelOne:RemoveLabelTwo {first: 1, second: 2})",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:RemoveLabelOne) RETURN n NEXT \
+                 WHEN true THEN REMOVE n.first, n.second, n:RemoveLabelOne:RemoveLabelTwo FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n) WHERE n.second IS NULL RETURN labels(n) AS labels, n.first AS first",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values[1], Value::Null);
+        let Value::List(labels) = &result.rows[0].values[0] else {
+            panic!("labels should be a list");
+        };
+        assert!(!labels.contains(&Value::String("RemoveLabelOne".to_owned())));
+        assert!(!labels.contains(&Value::String("RemoveLabelTwo".to_owned())));
+    }
+
+    #[test]
     fn conditional_relationship_create_uses_outer_node_bindings() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
