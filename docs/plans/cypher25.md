@@ -373,10 +373,12 @@ The repository currently has the following completed checkpoints.
 - Capability errors for unimplemented Cypher 25 backends are covered by public
   API tests that verify storage state remains unchanged.
 - Node and relationship `INSERT` use the existing create backends. Node and
-  relationship `REPLACE` retain distinct statement variants and currently use
-  the same graph-pattern materialization backend. Graph-pattern `REPLACE` is an
-  extension exposed by the parser dependency. The selected Neo4j grammar only
-  uses `REPLACE` in an administration command and as an identifier.
+  relationship `REPLACE` retain distinct statement variants. Matched node
+  replacement recreates the node, while matched relationship replacement
+  updates properties in place and rejects relationship-type changes before
+  mutation. Graph-pattern `REPLACE` is an extension exposed by the parser
+  dependency. The selected Neo4j grammar only uses `REPLACE` in an
+  administration command and as an identifier.
 - `EXISTS { ... }` and `COUNT { ... }` execute supported read query bodies in
   row context, including correlated outer bindings, `WITH`, pagination, nested
   subquery expressions, and omitted final `RETURN` clauses.
