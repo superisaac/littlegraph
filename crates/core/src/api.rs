@@ -6102,6 +6102,46 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn matched_relationship_replace_rolls_back_with_the_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ReplaceRelRollbackLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:ReplaceRelRollbackRight)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:ReplaceRelRollbackLeft), (b:ReplaceRelRollbackRight) \
+                 CREATE (a)-[:ROLLBACK_REPLACE {value: 1}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "CYPHER 25 MATCH (a:ReplaceRelRollbackLeft)-[r:ROLLBACK_REPLACE]->(b:ReplaceRelRollbackRight) \
+                 REPLACE (a)-[r:ROLLBACK_REPLACE {value: 2}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(transaction
+            .query("CYPHER 25 RETURN missing_function()", Params::new())
+            .is_err());
+        transaction.rollback().unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:ROLLBACK_REPLACE]->() RETURN r.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
     fn insert_supports_return_projection() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
