@@ -4150,6 +4150,40 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_foreach_updates_relationship_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ForeachRelLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:ForeachRelRight)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:ForeachRelLeft), (b:ForeachRelRight) CREATE (a)-[:FOREACH_REL]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:ForeachRelLeft)-[r:FOREACH_REL]->(b:ForeachRelRight) RETURN r NEXT \
+                 WHEN true THEN FOREACH (x IN [8, 9] | SET r.value = x) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:FOREACH_REL]->() RETURN r.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(9));
+    }
+
+    #[test]
     fn conditional_foreach_applies_set_items_per_list_value() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
