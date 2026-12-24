@@ -4281,6 +4281,29 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_relationship_insert_returns_created_relationship() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:InsertReturnLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:InsertReturnRight)", Params::new())
+            .unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (a:InsertReturnLeft), (b:InsertReturnRight) RETURN a, b NEXT \
+                 WHEN true THEN INSERT (a)-[r:INSERT_RETURN {value: 11}]->(b) RETURN r.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["value"]);
+        assert_eq!(result.rows[0].values[0], Value::Integer(11));
+    }
+
+    #[test]
     fn consecutive_create_writes_are_atomic() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
