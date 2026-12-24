@@ -444,7 +444,6 @@ The repository currently has the following completed checkpoints.
   the generated Neo4j schema fixture.
 
 The remaining implementation work includes additional conditional branch update
-operations, concurrent transaction writes and automatic disjoint-key inference,
-replacement-specific storage semantics, complex quantified path and repeatable
-element semantics,
-unsupported function/write combinations, and Neo4j conformance coverage.
+operations, replacement-specific storage semantics, complex quantified path and
+repeatable element semantics, unsupported function/write combinations, and
+broader Neo4j conformance coverage.

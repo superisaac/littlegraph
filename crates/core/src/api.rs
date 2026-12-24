@@ -947,7 +947,7 @@ impl Graph {
                         let relationship_variables =
                             relationship_variable.iter().cloned().collect::<Vec<_>>();
                         let return_items =
-                            create_relationship_returns(&returns, None, &relationship_variables)?;
+                            create_relationship_returns(returns, None, &relationship_variables)?;
                         let columns = return_items
                             .iter()
                             .map(create_return_column)
@@ -11354,7 +11354,7 @@ fn transaction_batch_waves(
         for row in batch {
             storage.check_query_control()?;
             for expression in &expressions {
-                let value = evaluate_row_expression(storage, row, &expression, params)?;
+                let value = evaluate_row_expression(storage, row, expression, params)?;
                 keys.insert(TransactionResourceKey::from(value));
             }
         }
