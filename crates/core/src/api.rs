@@ -4439,6 +4439,39 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_relationship_create_rolls_back_with_the_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:RollbackLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:RollbackRight)", Params::new())
+            .unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "CYPHER 25 MATCH (a:RollbackLeft), (b:RollbackRight) RETURN a, b NEXT \
+                 WHEN true THEN CREATE (a)-[:ROLLBACK_REL]->(b) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(transaction
+            .query("CYPHER 25 RETURN missing_function()", Params::new())
+            .is_err());
+        transaction.rollback().unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:ROLLBACK_REL]->() RETURN count(r) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
+    }
+
+    #[test]
     fn conditional_relationship_insert_returns_created_relationship() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
