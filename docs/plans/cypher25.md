@@ -378,7 +378,7 @@ The repository currently has the following completed checkpoints.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties and branch
   `RETURN` projections. Conditional `CREATE` and `INSERT` use the same node and relationship
-  binding and projection paths, including multiple relationship segments.
+  binding and projection paths, including multiple relationship segments for both `CREATE` and `INSERT`.
 - Independent consecutive write clauses execute in order inside the same public
   query transaction. A later validation or storage failure rolls back all
   earlier writes in that sequence.
