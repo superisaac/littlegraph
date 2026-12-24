@@ -4102,6 +4102,36 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_foreach_rolls_back_with_the_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchForeachRollback {id: 1})", Params::new())
+            .unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "CYPHER 25 MATCH (n:BranchForeachRollback) RETURN n NEXT \
+                 WHEN true THEN FOREACH (x IN [1, 2] | SET n.value = x) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(transaction
+            .query("CYPHER 25 RETURN missing_function()", Params::new())
+            .is_err());
+        transaction.rollback().unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchForeachRollback) RETURN n.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Null);
+    }
+
+    #[test]
     fn conditional_merge_creates_or_matches_a_node() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
