@@ -342,6 +342,11 @@ fn plan_with_external_bindings(
             for expression in relationships {
                 validate_expression(expression, &bound_variables)?;
             }
+            for chain in &pattern.chains {
+                if let Some(variable) = &chain.relationship.variable {
+                    bound_variables.push(variable.clone());
+                }
+            }
         }
         Some(RowUpdate::Delete { variable, .. }) => {
             validate_return_variable(variable, &bound_variables)?;

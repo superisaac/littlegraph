@@ -713,7 +713,7 @@ impl Graph {
                 RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern),
             ) => {
                 let create_patterns = relationship_create_patterns(pattern)?;
-                for row in &rows {
+                for row in &mut rows {
                     for create_pattern in &create_patterns {
                         let start = match row.get(&create_pattern.start_variable) {
                             Some(Binding::Node(id)) => *id,
@@ -750,12 +750,15 @@ impl Graph {
                             &create_pattern.relationship,
                             params,
                         )?;
-                        self.write_storage()?.create_relationship(
+                        let relationship_id = self.write_storage()?.create_relationship(
                             start,
                             end,
                             relationship_type,
                             properties,
                         )?;
+                        if let Some(variable) = &create_pattern.relationship.variable {
+                            row.insert(variable.clone(), Binding::Relationship(relationship_id));
+                        }
                     }
                 }
             }
@@ -4252,6 +4255,29 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(count.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
+    fn conditional_relationship_create_returns_created_relationship() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:CreateReturnLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:CreateReturnRight)", Params::new())
+            .unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (a:CreateReturnLeft), (b:CreateReturnRight) RETURN a, b NEXT \
+                 WHEN true THEN CREATE (a)-[r:CREATE_RETURN {value: 9}]->(b) RETURN r.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["value"]);
+        assert_eq!(result.rows[0].values[0], Value::Integer(9));
     }
 
     #[test]
