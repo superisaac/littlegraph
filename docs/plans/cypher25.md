@@ -363,6 +363,8 @@ The repository currently has the following completed checkpoints.
   their source order.
 - Conditional branches can apply multiple `REMOVE` items in one branch,
   preserving their source order.
+- Conditional branches can run list-based `FOREACH` updates with `SET` items,
+  including substitution of the iteration variable.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties.
 - Independent consecutive write clauses execute in order inside the same public
