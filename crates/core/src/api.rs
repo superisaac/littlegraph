@@ -4361,6 +4361,35 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_multi_relationship_insert_returns_each_relationship() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:InsertChainLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:InsertChainMiddle)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:InsertChainRight)", Params::new())
+            .unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (a:InsertChainLeft), (b:InsertChainMiddle), (c:InsertChainRight) RETURN a, b, c NEXT \
+                 WHEN true THEN INSERT (a)-[r:INSERT_CHAIN_AB {value: 3}]->(b)-[s:INSERT_CHAIN_BC {value: 4}]->(c) \
+                 RETURN r.value AS first, s.value AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(3), Value::Integer(4)]
+        );
+    }
+
+    #[test]
     fn consecutive_create_writes_are_atomic() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
