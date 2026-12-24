@@ -805,6 +805,23 @@ impl Graph {
                     apply_set_item(self.write_storage()?, &ids, entity_id, item, params)?;
                 }
             }
+            Some(RowUpdate::Remove(item)) => {
+                let variable = remove_item_variable(item);
+                for row in &rows {
+                    self.check_query_control()?;
+                    let entity_id = match row.get(&variable) {
+                        Some(Binding::Node(id)) => EntityId::Node(*id),
+                        Some(Binding::Relationship(id)) => EntityId::Relationship(*id),
+                        Some(Binding::Null) | None => continue,
+                        Some(Binding::Value(_)) | Some(Binding::Path(_)) => {
+                            return Err(Error::Validation(format!(
+                                "REMOVE variable `{variable}` is not a graph entity"
+                            )));
+                        }
+                    };
+                    apply_remove_item(self.write_storage()?, entity_id, item)?;
+                }
+            }
             None => unreachable!("row update plan is checked by caller"),
         }
         if plan.finish {
@@ -3705,6 +3722,31 @@ mod transaction_option_tests {
             .query("MATCH (n:BranchSet) RETURN n.value AS value", Params::new())
             .unwrap();
         assert_eq!(value.rows[0].values, [Value::Integer(3)]);
+    }
+
+    #[test]
+    fn conditional_remove_updates_selected_graph_entities() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchRemove {id: 1, stale: true})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchRemove) RETURN n NEXT \
+                 WHEN true THEN REMOVE n.stale FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchRemove) RETURN n.stale AS stale",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Null);
     }
 
     #[test]

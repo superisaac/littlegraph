@@ -292,6 +292,7 @@ pub enum RowUpdate {
     InsertRelationship(Pattern),
     Delete { variable: String, detach: bool },
     Set(SetItem),
+    Remove(RemoveItem),
 }
 
 #[derive(Clone, Debug, PartialEq)]

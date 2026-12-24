@@ -372,6 +372,13 @@ fn plan_with_external_bindings(
             validate_return_variable(variable, &bound_variables)?;
             validate_expression(expression, &bound_variables)?;
         }
+        Some(RowUpdate::Remove(item)) => {
+            let variable = match item {
+                crate::cypher::ast::RemoveItem::Property { variable, .. }
+                | crate::cypher::ast::RemoveItem::Label { variable, .. } => variable,
+            };
+            validate_return_variable(variable, &bound_variables)?;
+        }
         None => {}
     }
     validate_match_predicates_from(

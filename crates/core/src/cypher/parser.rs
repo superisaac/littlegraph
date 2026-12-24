@@ -1243,6 +1243,7 @@ impl QueryBuilder {
             }
             Clause::Delete(delete) if self.allow_row_updates => self.push_row_delete(delete),
             Clause::Set(set) if self.allow_row_updates => self.push_row_set(set),
+            Clause::Remove(remove) if self.allow_row_updates => self.push_row_remove(remove),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1714,6 +1715,18 @@ impl QueryBuilder {
         }
         self.update = Some(RowUpdate::Set(convert_set_item(
             set.items.into_iter().next().expect("one SET item"),
+        )?));
+        Ok(())
+    }
+
+    fn push_row_remove(&mut self, remove: cypher_rs_zk::RemoveClause) -> Result<()> {
+        if remove.items.len() != 1 {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional REMOVE supports one item per branch".to_owned(),
+            ));
+        }
+        self.update = Some(RowUpdate::Remove(convert_remove_item(
+            remove.items.into_iter().next().expect("one REMOVE item"),
         )?));
         Ok(())
     }
