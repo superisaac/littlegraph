@@ -3880,6 +3880,39 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn repeatable_elements_simple_pattern_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (a:Repeatable {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (b:Repeatable {id: 2})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:Repeatable {id: 1}), (b:Repeatable {id: 2}) \
+                 CREATE (a)-[:`NEXT`]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH REPEATABLE ELEMENTS (a)-[:`NEXT`]->(b) \
+                 RETURN a.id AS beginId, b.id AS endId",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(1), Value::Integer(2)]
+        );
+    }
+
+    #[test]
     fn optional_call_subquery_preserves_outer_rows() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

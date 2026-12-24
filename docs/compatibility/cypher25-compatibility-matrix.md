@@ -23,7 +23,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | `LOAD CSV` HTTPS URL | yes | yes | TLS 1.2+ client with webpki root certificates | filesystem / TLS HTTP reader | executable subset | HTTPS reader implementation and regression coverage |
 | `START` `ALL` / numeric IDs | yes | yes | nodes and relationships | record lookup | executable | `start_node_id_lookup_executes_through_public_api` |
 | simple quantified relationship groups | yes | yes | normalized variable-length matcher with bounds, `+`/`*`, direction, and anonymous patterns | record matcher | executable subset | `quantified_path_pattern_executes_through_public_api`, `quoted_and_commented_path_syntax_is_not_rewritten` |
-| repeatable elements with independent bindings | partial | no | no | none | unsupported | stable unsupported-feature boundary |
+| repeatable elements with independent bindings | yes for simple fixed patterns | yes | simple fixed one-hop patterns use the shared matcher | record matcher | executable subset | `normalizes_simple_repeatable_elements_patterns`, `repeatable_elements_simple_pattern_executes_through_public_api` |
 | variable-length paths | yes | yes | supported forms | record matcher | partial | parser/executor path tests |
 | pattern predicates | yes | yes | multi-hop and supported variable-length forms | shared record matcher | executable subset | pattern predicate API tests |
 | scalar/collection expressions | yes | yes | supported scalar, collection, map, list, pattern-comprehension, and map-bound projection subset | value executor | executable subset | expression parser/executor tests, `pattern_comprehension_projects_matched_path_values` |

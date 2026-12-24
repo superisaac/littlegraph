@@ -193,13 +193,38 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
     Ok(Cow::Owned(output))
 }
 
+fn normalize_repeatable_elements(input: &str) -> Result<Cow<'_, str>> {
+    static REPEATABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\brepeatable\s+elements\b").expect("repeatable elements regex")
+    });
+    let mask = mask_quoted_text_and_comments(input);
+    let mut output = String::new();
+    let mut copied_until = 0;
+    for capture in REPEATABLE.find_iter(&mask) {
+        let after = &mask[capture.end()..];
+        if !after.trim_start().starts_with('(') {
+            return Err(Error::UnsupportedQueryFeature(
+                "REPEATABLE ELEMENTS currently supports simple fixed patterns only".to_owned(),
+            ));
+        }
+        output.push_str(&input[copied_until..capture.start()]);
+        copied_until = capture.end();
+    }
+    if copied_until == 0 {
+        return Ok(Cow::Borrowed(input));
+    }
+    output.push_str(&input[copied_until..]);
+    Ok(Cow::Owned(output))
+}
+
 #[cfg(test)]
 pub fn parse_statement(input: &str) -> Result<Statement> {
     parse_statement_with_options(input).map(|(statement, _)| statement)
 }
 
 pub(crate) fn parse_statement_with_options(input: &str) -> Result<(Statement, QueryOptions)> {
-    let input = normalize_quantified_paths(input)?;
+    let quantified = normalize_quantified_paths(input)?;
+    let input = normalize_repeatable_elements(quantified.as_ref())?;
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
     let statement = build_query_statement(query.clauses, &options)?;
@@ -222,7 +247,8 @@ fn build_query_statement(clauses: Vec<Clause>, options: &QueryOptions) -> Result
 
 #[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
-    let input = normalize_quantified_paths(input)?;
+    let quantified = normalize_quantified_paths(input)?;
+    let input = normalize_repeatable_elements(quantified.as_ref())?;
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
     build_query_from_clauses(query.clauses, options)
@@ -3448,6 +3474,15 @@ mod tests {
         let query = parse_query(source).expect("path-like quoted literal");
         assert_eq!(return_items(&query).len(), 1);
         assert!(parse_query("MATCH p = ( () --> () ){2} RETURN p").is_ok());
+    }
+
+    #[test]
+    fn normalizes_simple_repeatable_elements_patterns() {
+        let query =
+            parse_query("CYPHER 25 MATCH REPEATABLE ELEMENTS (a)-[:`NEXT`]->(b) RETURN a, b")
+                .expect("simple repeatable elements pattern");
+        assert_eq!(query.pattern.chains.len(), 1);
+        assert!(parse_query("CYPHER 25 MATCH REPEATABLE ELEMENTS ANY (a)-->(b) RETURN a").is_err());
     }
 
     #[test]

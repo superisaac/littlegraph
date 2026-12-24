@@ -90,7 +90,8 @@ The public `Graph::query` path does not currently support:
 
 The following pattern features remain outside the public execution surface:
 
-- repeatable elements with independent per-iteration bindings;
+- repeatable elements with independent per-iteration bindings and complex match
+  modes;
 - pattern predicates requiring semantics outside the shared pattern matcher;
 - path forms that require planner/executor semantics beyond the current
   variable-length and shortest-path implementation.
@@ -104,7 +105,8 @@ Simple quantified relationship groups such as
 `((a)-[:R]->(b)){1,3}`, `{2}`, `{1,}`, `{,2}`, `+`, and `*` are normalized to
 the existing variable-length path matcher, including incoming and undirected
 single-relationship groups. Complex multi-segment quantified groups and
-repeatable-element binding semantics remain unsupported.
+repeatable-element binding semantics remain unsupported. Simple fixed
+`REPEATABLE ELEMENTS` patterns use the shared fixed-length matcher.
 
 ## Expressions And Projection
 

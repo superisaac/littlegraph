@@ -333,6 +333,9 @@ The repository currently has the following completed checkpoints.
 - `USE` evaluates static graph-selection expressions before execution, including
   string concatenation and supported scalar conversion functions, while still
   rejecting non-embedded graph names.
+- Simple fixed `REPEATABLE ELEMENTS` patterns are accepted and execute through
+  the shared fixed-length matcher. Match modes and complex repeated groups
+  remain separate planner work.
 - `LET` bindings execute sequentially within a clause, reject redeclaration
   of visible variables, and reject aggregate projections through public API
   tests. The sequential behavior is a littlegraph extension. In Neo4j 2026.11.0,
