@@ -371,6 +371,8 @@ The repository currently has the following completed checkpoints.
   outer nodes and reuse an existing matching relationship.
 - Conditional node and relationship `MERGE` branches execute both `ON CREATE`
   and `ON MATCH` property actions and roll back with their enclosing transaction.
+- Conditional node `MERGE` can project its merged entity through a branch
+  `RETURN` clause.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties.
 - Independent consecutive write clauses execute in order inside the same public
