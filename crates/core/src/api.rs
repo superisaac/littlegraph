@@ -831,6 +831,11 @@ impl Graph {
                     }
                 }
             }
+            Some(RowUpdate::Merge(merge)) => {
+                for _ in &rows {
+                    self.execute_merge(merge.clone(), params)?;
+                }
+            }
             None => unreachable!("row update plan is checked by caller"),
         }
         if plan.finish {
@@ -3830,6 +3835,33 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(2));
+    }
+
+    #[test]
+    fn conditional_merge_creates_or_matches_a_node() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query(
+                "CYPHER 25 WHEN true THEN MERGE (n:BranchMerge {id: 1}) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 WHEN true THEN MERGE (n:BranchMerge {id: 1}) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchMerge) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]

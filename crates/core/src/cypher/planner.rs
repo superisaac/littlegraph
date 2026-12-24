@@ -387,6 +387,7 @@ fn plan_with_external_bindings(
                 )));
             }
         }
+        Some(RowUpdate::Merge(_)) => {}
         None => {}
     }
     validate_match_predicates_from(

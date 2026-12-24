@@ -1245,6 +1245,7 @@ impl QueryBuilder {
             Clause::Set(set) if self.allow_row_updates => self.push_row_set(set),
             Clause::Remove(remove) if self.allow_row_updates => self.push_row_remove(remove),
             Clause::Foreach(foreach) if self.allow_row_updates => self.push_row_foreach(foreach),
+            Clause::Merge(merge) if self.allow_row_updates => self.push_row_merge(merge),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1777,6 +1778,22 @@ impl QueryBuilder {
             expression: convert_expression(foreach.expression)?,
             items,
         });
+        Ok(())
+    }
+
+    fn push_row_merge(&mut self, merge: cypher_rs_zk::MergeClause) -> Result<()> {
+        let statement = build_merge_statement(Vec::new(), merge, Vec::new())?;
+        let Statement::Merge(merge) = statement else {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional MERGE requires a graph pattern".to_owned(),
+            ));
+        };
+        if !matches!(merge, MergeStatement::Node { .. }) {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional MERGE currently supports node patterns".to_owned(),
+            ));
+        }
+        self.update = Some(RowUpdate::Merge(merge));
         Ok(())
     }
 

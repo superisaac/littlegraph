@@ -303,6 +303,7 @@ pub enum RowUpdate {
         expression: Expression,
         items: Vec<SetItem>,
     },
+    Merge(MergeStatement),
 }
 
 #[derive(Clone, Debug, PartialEq)]
