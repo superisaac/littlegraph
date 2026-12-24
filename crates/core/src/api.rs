@@ -3989,6 +3989,33 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_relationship_merge_applies_on_create_and_on_match_actions() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:MergeActionLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:MergeActionRight)", Params::new())
+            .unwrap();
+        let query = "CYPHER 25 MATCH (a:MergeActionLeft), (b:MergeActionRight) RETURN a, b NEXT \
+                     WHEN true THEN MERGE (a)-[r:MERGE_ACTION]->(b) \
+                     ON CREATE SET r.created = true ON MATCH SET r.matched = true FINISH";
+        graph.query(query, Params::new()).unwrap();
+        graph.query(query, Params::new()).unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:MERGE_ACTION]->() RETURN r.created AS created, r.matched AS matched",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Boolean(true));
+        assert_eq!(result.rows[0].values[1], Value::Boolean(true));
+    }
+
+    #[test]
     fn conditional_remove_updates_selected_graph_entities() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
