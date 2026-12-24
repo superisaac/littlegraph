@@ -370,6 +370,23 @@ fn plan_with_external_bindings(
                 validate_return_variable(variable, &bound_variables)?;
             }
         }
+        Some(RowUpdate::Foreach {
+            variable,
+            expression,
+            items,
+        }) => {
+            validate_expression(expression, &bound_variables)?;
+            let mut foreach_bindings = bound_variables.clone();
+            foreach_bindings.push(variable.clone());
+            for item in items {
+                validate_set_item(item, &foreach_bindings)?;
+            }
+            if bound_variables.contains(variable) {
+                return Err(Error::Validation(format!(
+                    "FOREACH variable `{variable}` is already bound"
+                )));
+            }
+        }
         None => {}
     }
     validate_match_predicates_from(

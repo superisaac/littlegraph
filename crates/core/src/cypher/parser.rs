@@ -1244,6 +1244,7 @@ impl QueryBuilder {
             Clause::Delete(delete) if self.allow_row_updates => self.push_row_delete(delete),
             Clause::Set(set) if self.allow_row_updates => self.push_row_set(set),
             Clause::Remove(remove) if self.allow_row_updates => self.push_row_remove(remove),
+            Clause::Foreach(foreach) if self.allow_row_updates => self.push_row_foreach(foreach),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1746,6 +1747,36 @@ impl QueryBuilder {
         } else {
             Some(RowUpdate::RemoveItems(items))
         };
+        Ok(())
+    }
+
+    fn push_row_foreach(&mut self, foreach: cypher_rs_zk::ForeachClause) -> Result<()> {
+        let mut items = Vec::new();
+        for clause in foreach.clauses {
+            match clause {
+                Clause::Set(set) => items.extend(
+                    set.items
+                        .into_iter()
+                        .map(convert_set_item)
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                _ => {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "conditional FOREACH currently supports SET items".to_owned(),
+                    ))
+                }
+            }
+        }
+        if items.is_empty() {
+            return Err(Error::UnsupportedWriteQuery(
+                "conditional FOREACH requires SET items".to_owned(),
+            ));
+        }
+        self.update = Some(RowUpdate::Foreach {
+            variable: foreach.variable,
+            expression: convert_expression(foreach.expression)?,
+            items,
+        });
         Ok(())
     }
 

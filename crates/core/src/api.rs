@@ -799,6 +799,38 @@ impl Graph {
             Some(RowUpdate::RemoveItems(items)) => {
                 self.execute_row_remove_items(&rows, items)?;
             }
+            Some(RowUpdate::Foreach {
+                variable,
+                expression,
+                items,
+            }) => {
+                for row in &rows {
+                    let value =
+                        evaluate_row_expression(&self.read_storage(), row, expression, params)?;
+                    let Value::List(values) = value else {
+                        return Err(Error::Validation(
+                            "FOREACH expression must evaluate to a list".to_owned(),
+                        ));
+                    };
+                    for value in values {
+                        for item in items {
+                            let variable_name = set_item_variable(item);
+                            let Some(entity_id) =
+                                row.get(&variable_name).and_then(|binding| match binding {
+                                    Binding::Node(id) => Some(EntityId::Node(*id)),
+                                    Binding::Relationship(id) => Some(EntityId::Relationship(*id)),
+                                    _ => None,
+                                })
+                            else {
+                                continue;
+                            };
+                            let ids = BTreeMap::from([(variable_name.clone(), entity_id)]);
+                            let item = substitute_set_item_value(item, variable, &value);
+                            apply_set_item(self.write_storage()?, &ids, entity_id, &item, params)?;
+                        }
+                    }
+                }
+            }
             None => unreachable!("row update plan is checked by caller"),
         }
         if plan.finish {
@@ -3773,6 +3805,31 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(1));
         assert_eq!(result.rows[0].values[1], Value::Integer(2));
+    }
+
+    #[test]
+    fn conditional_foreach_applies_set_items_per_list_value() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchForeach {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchForeach) RETURN n NEXT \
+                 WHEN true THEN FOREACH (x IN [1, 2] | SET n.value = x) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchForeach) RETURN n.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(2));
     }
 
     #[test]
