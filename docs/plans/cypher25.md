@@ -370,7 +370,7 @@ The repository currently has the following completed checkpoints.
 - Conditional branches can execute a single relationship `MERGE` between bound
   outer nodes and reuse an existing matching relationship.
 - Conditional node and relationship `MERGE` branches execute both `ON CREATE`
-  and `ON MATCH` property actions.
+  and `ON MATCH` property actions and roll back with their enclosing transaction.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties.
 - Independent consecutive write clauses execute in order inside the same public
