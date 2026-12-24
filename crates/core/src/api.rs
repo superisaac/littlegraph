@@ -4116,6 +4116,40 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_remove_updates_relationship_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:RemoveRelLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:RemoveRelRight)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:RemoveRelLeft), (b:RemoveRelRight) CREATE (a)-[:REMOVE_REL {first: 1, second: 2}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:RemoveRelLeft)-[r:REMOVE_REL]->(b:RemoveRelRight) RETURN r NEXT \
+                 WHEN true THEN REMOVE r.first, r.second FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:REMOVE_REL]->() RETURN r.first AS first, r.second AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values, [Value::Null, Value::Null]);
+    }
+
+    #[test]
     fn conditional_foreach_applies_set_items_per_list_value() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
