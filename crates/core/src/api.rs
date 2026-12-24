@@ -831,11 +831,81 @@ impl Graph {
                     }
                 }
             }
-            Some(RowUpdate::Merge(merge)) => {
-                for _ in &rows {
-                    self.execute_merge(merge.clone(), params)?;
+            Some(RowUpdate::Merge(merge)) => match merge {
+                MergeStatement::Node { .. } => {
+                    for _ in &rows {
+                        self.execute_merge(merge.clone(), params)?;
+                    }
                 }
-            }
+                MergeStatement::Relationship {
+                    pattern, actions, ..
+                } => {
+                    let merge_pattern = relationship_create_pattern(pattern)?;
+                    let start_variable = merge_pattern.start_variable.clone();
+                    let end_variable = merge_pattern.end_variable.clone();
+                    let relationship_variable = merge_pattern.relationship.variable.clone();
+                    let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
+                    for row in &rows {
+                        let start = match row.get(&start_variable) {
+                            Some(Binding::Node(id)) => *id,
+                            _ => {
+                                return Err(Error::Validation(format!(
+                                    "MERGE start `{start_variable}` must bind a node"
+                                )))
+                            }
+                        };
+                        let end = match row.get(&end_variable) {
+                            Some(Binding::Node(id)) => *id,
+                            _ => {
+                                return Err(Error::Validation(format!(
+                                    "MERGE end `{end_variable}` must bind a node"
+                                )))
+                            }
+                        };
+                        let direction = merge_pattern.relationship.direction;
+                        let (start, end) = relationship_write_endpoints(start, end, direction);
+                        let ids = BTreeMap::from([
+                            (start_variable.clone(), EntityId::Node(start)),
+                            (end_variable.clone(), EntityId::Node(end)),
+                        ]);
+                        let properties = relationship_properties_with_entities(
+                            &self.read_storage(),
+                            &ids,
+                            &merge_pattern.relationship,
+                            params,
+                        )?;
+                        let (relationship_id, created) = match find_merge_relationship(
+                            &self.read_storage(),
+                            start,
+                            end,
+                            direction,
+                            &merge_pattern.relationship.types,
+                            &properties,
+                        )? {
+                            Some(id) => (id, false),
+                            None => (
+                                self.write_storage()?.create_relationship(
+                                    start,
+                                    end,
+                                    relationship_type.clone(),
+                                    properties,
+                                )?,
+                                true,
+                            ),
+                        };
+                        if let Some(variable) = relationship_variable.as_deref() {
+                            apply_merge_actions(
+                                self.write_storage()?,
+                                EntityId::Relationship(relationship_id),
+                                variable,
+                                created,
+                                actions,
+                                params,
+                            )?;
+                        }
+                    }
+                }
+            },
             None => unreachable!("row update plan is checked by caller"),
         }
         if plan.finish {
@@ -3858,6 +3928,30 @@ mod transaction_option_tests {
         let result = graph
             .query(
                 "MATCH (n:BranchMerge) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
+    fn conditional_merge_creates_or_matches_a_relationship() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph.query("CREATE (:MergeLeft)", Params::new()).unwrap();
+        graph.query("CREATE (:MergeRight)", Params::new()).unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:MergeLeft), (b:MergeRight) RETURN a, b NEXT \
+                 WHEN true THEN MERGE (a)-[:MERGE_LINK]->(b) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (:MergeLeft)-[r:MERGE_LINK]->(:MergeRight) RETURN count(r) AS count",
                 Params::new(),
             )
             .unwrap();

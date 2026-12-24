@@ -859,11 +859,6 @@ fn build_merge_statement(
             returns,
         }));
     }
-    if matches.is_empty() {
-        return Err(Error::UnsupportedWriteQuery(
-            "relationship MERGE without MATCH".to_string(),
-        ));
-    }
     Ok(Statement::Merge(MergeStatement::Relationship {
         matches,
         pattern,
@@ -1788,11 +1783,6 @@ impl QueryBuilder {
                 "conditional MERGE requires a graph pattern".to_owned(),
             ));
         };
-        if !matches!(merge, MergeStatement::Node { .. }) {
-            return Err(Error::UnsupportedWriteQuery(
-                "conditional MERGE currently supports node patterns".to_owned(),
-            ));
-        }
         self.update = Some(RowUpdate::Merge(merge));
         Ok(())
     }
