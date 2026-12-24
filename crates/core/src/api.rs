@@ -4205,6 +4205,34 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_set_merges_node_properties_with_a_map() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:MapMergeNode {old: 1})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:MapMergeNode) RETURN n NEXT \
+                 WHEN true THEN SET n += {fresh: 2} FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:MapMergeNode) RETURN n.fresh AS fresh, n.old AS old",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(2), Value::Integer(1)]
+        );
+    }
+
+    #[test]
     fn conditional_foreach_updates_relationship_properties() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
