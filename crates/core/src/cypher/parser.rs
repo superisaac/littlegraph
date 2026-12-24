@@ -1690,25 +1690,32 @@ impl QueryBuilder {
     }
 
     fn push_row_delete(&mut self, delete: cypher_rs_zk::DeleteClause) -> Result<()> {
-        if delete.expressions.len() != 1 {
+        if delete.expressions.is_empty() {
             return Err(Error::UnsupportedWriteQuery(
-                "conditional DELETE supports one variable per branch".to_owned(),
+                "conditional DELETE requires at least one variable".to_owned(),
             ));
         }
-        let Expr::Variable(variable) = delete
+        let variables = delete
             .expressions
             .into_iter()
-            .next()
-            .expect("one expression")
-        else {
-            return Err(Error::UnsupportedWriteQuery(
-                "conditional DELETE supports variables".to_owned(),
-            ));
+            .map(|expression| match expression {
+                Expr::Variable(variable) => Ok(variable),
+                _ => Err(Error::UnsupportedWriteQuery(
+                    "conditional DELETE supports variables".to_owned(),
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.update = if variables.len() == 1 {
+            Some(RowUpdate::Delete {
+                variable: variables.into_iter().next().expect("one variable"),
+                detach: delete.detach,
+            })
+        } else {
+            Some(RowUpdate::DeleteItems {
+                variables,
+                detach: delete.detach,
+            })
         };
-        self.update = Some(RowUpdate::Delete {
-            variable,
-            detach: delete.detach,
-        });
         Ok(())
     }
 

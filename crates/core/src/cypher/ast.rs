@@ -294,6 +294,10 @@ pub enum RowUpdate {
         variable: String,
         detach: bool,
     },
+    DeleteItems {
+        variables: Vec<String>,
+        detach: bool,
+    },
     Set(SetItem),
     SetItems(Vec<SetItem>),
     Remove(RemoveItem),

@@ -790,6 +790,36 @@ impl Graph {
                     }
                 }
             }
+            Some(RowUpdate::DeleteItems { variables, detach }) => {
+                for row in &rows {
+                    self.check_query_control()?;
+                    for variable in variables {
+                        match row.get(variable) {
+                            Some(Binding::Node(id)) => {
+                                if *detach {
+                                    self.write_storage()?.detach_delete_node(*id)?;
+                                } else {
+                                    self.write_storage()?.delete_node(*id)?;
+                                }
+                            }
+                            Some(Binding::Relationship(id)) => {
+                                self.write_storage()?.delete_relationship(*id)?;
+                            }
+                            Some(Binding::Null) | None => {}
+                            Some(Binding::Value(_)) => {
+                                return Err(Error::Validation(format!(
+                                    "DELETE variable `{variable}` is not a graph entity"
+                                )));
+                            }
+                            Some(Binding::Path(_)) => {
+                                return Err(Error::Validation(format!(
+                                    "DELETE variable `{variable}` is a path, not a graph entity"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
             Some(RowUpdate::Set(item)) => {
                 self.execute_row_set_items(&rows, std::slice::from_ref(item), params)?;
             }
@@ -3873,6 +3903,34 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(remaining.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
+    fn conditional_delete_removes_multiple_bound_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:DeleteMulti {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:DeleteMulti {id: 2})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:DeleteMulti {id: 1}), (b:DeleteMulti {id: 2}) RETURN a, b NEXT \
+                 WHEN true THEN DETACH DELETE a, b FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:DeleteMulti) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
     }
 
     #[test]
