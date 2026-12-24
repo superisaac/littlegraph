@@ -1729,14 +1729,23 @@ impl QueryBuilder {
     }
 
     fn push_row_remove(&mut self, remove: cypher_rs_zk::RemoveClause) -> Result<()> {
-        if remove.items.len() != 1 {
+        if remove.items.is_empty() {
             return Err(Error::UnsupportedWriteQuery(
-                "conditional REMOVE supports one item per branch".to_owned(),
+                "conditional REMOVE requires at least one item".to_owned(),
             ));
         }
-        self.update = Some(RowUpdate::Remove(convert_remove_item(
-            remove.items.into_iter().next().expect("one REMOVE item"),
-        )?));
+        let items = remove
+            .items
+            .into_iter()
+            .map(convert_remove_item)
+            .collect::<Result<Vec<_>>>()?;
+        self.update = if items.len() == 1 {
+            Some(RowUpdate::Remove(
+                items.into_iter().next().expect("one REMOVE item"),
+            ))
+        } else {
+            Some(RowUpdate::RemoveItems(items))
+        };
         Ok(())
     }
 

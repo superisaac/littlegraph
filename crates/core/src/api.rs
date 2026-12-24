@@ -794,21 +794,10 @@ impl Graph {
                 self.execute_row_set_items(&rows, items, params)?;
             }
             Some(RowUpdate::Remove(item)) => {
-                let variable = remove_item_variable(item);
-                for row in &rows {
-                    self.check_query_control()?;
-                    let entity_id = match row.get(&variable) {
-                        Some(Binding::Node(id)) => EntityId::Node(*id),
-                        Some(Binding::Relationship(id)) => EntityId::Relationship(*id),
-                        Some(Binding::Null) | None => continue,
-                        Some(Binding::Value(_)) | Some(Binding::Path(_)) => {
-                            return Err(Error::Validation(format!(
-                                "REMOVE variable `{variable}` is not a graph entity"
-                            )));
-                        }
-                    };
-                    apply_remove_item(self.write_storage()?, entity_id, item)?;
-                }
+                self.execute_row_remove_items(&rows, std::slice::from_ref(item))?;
+            }
+            Some(RowUpdate::RemoveItems(items)) => {
+                self.execute_row_remove_items(&rows, items)?;
             }
             None => unreachable!("row update plan is checked by caller"),
         }
@@ -850,6 +839,27 @@ impl Graph {
                 };
                 let ids = BTreeMap::from([(variable.clone(), entity_id)]);
                 apply_set_item(self.write_storage()?, &ids, entity_id, item, params)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_row_remove_items(&mut self, rows: &[Row], items: &[RemoveItem]) -> Result<()> {
+        for item in items {
+            let variable = remove_item_variable(item);
+            for row in rows {
+                self.check_query_control()?;
+                let entity_id = match row.get(&variable) {
+                    Some(Binding::Node(id)) => EntityId::Node(*id),
+                    Some(Binding::Relationship(id)) => EntityId::Relationship(*id),
+                    Some(Binding::Null) | None => continue,
+                    Some(Binding::Value(_)) | Some(Binding::Path(_)) => {
+                        return Err(Error::Validation(format!(
+                            "REMOVE variable `{variable}` is not a graph entity"
+                        )));
+                    }
+                };
+                apply_remove_item(self.write_storage()?, entity_id, item)?;
             }
         }
         Ok(())
@@ -3788,6 +3798,34 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Null);
+    }
+
+    #[test]
+    fn conditional_remove_applies_multiple_items_per_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query(
+                "CREATE (:BranchMultiRemove {id: 1, first: true, second: true})",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchMultiRemove) RETURN n NEXT \
+                 WHEN true THEN REMOVE n.first, n.second FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchMultiRemove) RETURN n.first AS first, n.second AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values, [Value::Null, Value::Null]);
     }
 
     #[test]

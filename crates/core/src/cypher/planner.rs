@@ -361,6 +361,15 @@ fn plan_with_external_bindings(
             };
             validate_return_variable(variable, &bound_variables)?;
         }
+        Some(RowUpdate::RemoveItems(items)) => {
+            for item in items {
+                let variable = match item {
+                    crate::cypher::ast::RemoveItem::Property { variable, .. }
+                    | crate::cypher::ast::RemoveItem::Label { variable, .. } => variable,
+                };
+                validate_return_variable(variable, &bound_variables)?;
+            }
+        }
         None => {}
     }
     validate_match_predicates_from(

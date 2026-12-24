@@ -294,6 +294,7 @@ pub enum RowUpdate {
     Set(SetItem),
     SetItems(Vec<SetItem>),
     Remove(RemoveItem),
+    RemoveItems(Vec<RemoveItem>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
