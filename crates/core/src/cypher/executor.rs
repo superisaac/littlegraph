@@ -139,7 +139,7 @@ pub(crate) fn execute_with_rows(
                 .to_owned(),
         ));
     }
-    validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+    validate_graph_selection(storage, plan.graph_selection.as_ref(), params)?;
     let next_segments = std::mem::take(&mut plan.next_segments);
     let union_parts = std::mem::take(&mut plan.union_parts);
     let union_input = (!union_parts.is_empty()).then(|| initial_rows.clone());
@@ -254,21 +254,14 @@ pub(crate) fn query_result_to_rows(result: QueryResult) -> Vec<Row> {
 }
 
 pub(crate) fn validate_graph_selection(
+    storage: &dyn StorageInterface,
     selection: Option<&Expression>,
     params: &Params,
 ) -> Result<()> {
-    let selected = match selection {
-        None => return Ok(()),
-        Some(Expression::Literal(value)) => value,
-        Some(Expression::Parameter(name)) => params
-            .get(name)
-            .ok_or_else(|| Error::Validation(format!("missing parameter `{name}`")))?,
-        _ => {
-            return Err(Error::UnsupportedQueryFeature(
-                "dynamic USE graph expression".to_owned(),
-            ))
-        }
+    let Some(selection) = selection else {
+        return Ok(());
     };
+    let selected = evaluate_row_expression(storage, &Row::new(), selection, params)?;
     if !matches!(selected, Value::String(name) if name == "neo4j") {
         return Err(Error::UnsupportedQueryFeature(
             "USE only supports the embedded neo4j graph".to_owned(),

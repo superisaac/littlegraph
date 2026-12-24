@@ -635,7 +635,7 @@ impl Graph {
                 "transaction subqueries require a standalone query segment".to_owned(),
             ));
         }
-        validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+        validate_graph_selection(&self.read_storage(), plan.graph_selection.as_ref(), params)?;
         if !plan.union_parts.is_empty() {
             return execute_with_rows(&self.read_storage(), plan, params, input_rows);
         }
@@ -1353,7 +1353,7 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.transaction_subqueries.is_empty() {
-            validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+            validate_graph_selection(&self.read_storage(), plan.graph_selection.as_ref(), params)?;
             if plan.transaction_subqueries.len() != 1 {
                 return Err(Error::UnsupportedQueryFeature(
                     "multiple transaction subqueries in one query".to_owned(),
@@ -1367,7 +1367,7 @@ impl Graph {
         if !plan.admin_commands.is_empty() {
             return self.execute_admin_commands(&plan.admin_commands, params);
         }
-        validate_graph_selection(plan.graph_selection.as_ref(), params)?;
+        validate_graph_selection(&self.read_storage(), plan.graph_selection.as_ref(), params)?;
         if plan.update.is_some() {
             let has_next_segment = !plan.next_segments.is_empty();
             return self.execute_row_update(plan, params, vec![Row::new()], has_next_segment);
@@ -3012,6 +3012,13 @@ mod transaction_option_tests {
             .query("CYPHER 25 USE 'neo4j' RETURN 1 AS value", Params::new())
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(1));
+        let result = graph
+            .query(
+                "CYPHER 25 USE 'neo' + '4j' RETURN 1 AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
         let mut params = Params::new();
         params.insert("graph".to_owned(), Value::String("neo4j".to_owned()));
         let parameterized = graph
@@ -3027,14 +3034,16 @@ mod transaction_option_tests {
         let missing = graph
             .query("CYPHER 25 USE $missing RETURN 1 AS value", Params::new())
             .expect_err("missing graph parameter must be rejected");
-        assert!(missing.to_string().contains("missing parameter `missing`"));
+        assert!(
+            missing.to_string().contains("missing") && missing.to_string().contains("parameter")
+        );
         let dynamic = graph
             .query(
                 "CYPHER 25 USE toString('neo4j') RETURN 1 AS value",
                 Params::new(),
             )
-            .expect_err("dynamic graph expression is unsupported");
-        assert!(dynamic.to_string().contains("dynamic USE graph expression"));
+            .expect("static dynamic graph expression resolves to embedded neo4j");
+        assert_eq!(dynamic.rows[0].values, [Value::Integer(1)]);
     }
 
     #[test]
