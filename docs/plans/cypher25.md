@@ -330,6 +330,9 @@ The repository currently has the following completed checkpoints.
 - `USE 'neo4j'`, `FINISH`, optional subquery row preservation, wildcard
   projections, and the supported scalar, collection, path, metadata, and
   aggregate expressions have public API execution coverage.
+- `USE` evaluates static graph-selection expressions before execution, including
+  string concatenation and supported scalar conversion functions, while still
+  rejecting non-embedded graph names.
 - `LET` bindings execute sequentially within a clause, reject redeclaration
   of visible variables, and reject aggregate projections through public API
   tests. The sequential behavior is a littlegraph extension. In Neo4j 2026.11.0,

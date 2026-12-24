@@ -10,7 +10,7 @@ The matrix inputs are pinned in [cypher25-version-manifest.toml](cypher25-versio
 | Construct | Parser | Semantic/plan | Execution | Backend | Status | Reference |
 | --- | --- | --- | --- | --- | --- | --- |
 | `LET` | yes | yes | sequential bindings with redeclaration and aggregate checks | record backend | executable | `let_bindings_enforce_cypher25_scope_rules`; binding order within a clause follows this plan |
-| `USE` | yes | yes | embedded `neo4j` only | graph selection | partial | `api::transaction_option_tests::use_embedded_graph_executes_through_public_api` |
+| `USE` | yes | yes | static expression evaluation with embedded `neo4j` selection | graph selection | executable subset | `api::transaction_option_tests::use_embedded_graph_executes_through_public_api` |
 | `WHEN` / `ELSE` | yes | yes | per-row branches with named output alignment and node or relationship `CREATE`/`INSERT`, variable `DELETE`, or one-item `SET` | row executor / record writer | partial | Neo4j `GQL_42N3A_IncompatibleConditionalQueryTest`, `conditional_branches_enforce_column_and_scope_semantics`, `conditional_node_writes_share_the_statement_transaction`, `conditional_relationship_create_uses_outer_node_bindings`, `conditional_delete_updates_selected_rows_and_rolls_back_on_failure`, `conditional_set_updates_selected_graph_entities` |
 | `NEXT` | yes | yes | chained row propagation with branch column exports and preserved branch outer bindings | row executor | partial | `conditional_branches_enforce_column_and_scope_semantics` |
 | `FINISH` | yes | yes | yes | record backend | executable | `finish_terminates_query_with_empty_result` |
