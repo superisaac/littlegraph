@@ -524,6 +524,9 @@ impl Graph {
             Statement::Create(create) => self.execute_create(create, params),
             Statement::Insert(create) => self.execute_create(create, params),
             Statement::Replace(replace) => self.execute_replace(replace, params),
+            Statement::ReplaceMatchedNode(replace) => {
+                self.execute_replace_matched_node(replace, params)
+            }
             Statement::CreateRelationship(create) => {
                 self.execute_create_relationship(create, params)
             }
@@ -1504,6 +1507,57 @@ impl Graph {
         // using that existing implementation until replacement-specific
         // storage semantics are defined.
         self.execute_create(replace, params)
+    }
+
+    fn execute_replace_matched_node(
+        &mut self,
+        replace: crate::cypher::ast::ReplaceMatchedNodeStatement,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let variable = replace.node.variable.clone().ok_or_else(|| {
+            Error::Validation("matched REPLACE requires a node variable".to_owned())
+        })?;
+        let target_query = query_from_matches(
+            replace.matches,
+            ReturnProjection::Items(vec![ReturnItem {
+                expression: ReturnExpression::ElementId(variable.clone()),
+                alias: Some(variable.clone()),
+            }]),
+        )?;
+        let targets = self.execute_plan(plan(target_query)?, params)?;
+        let returns = create_returns(&replace.returns, Some(&variable))?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        for record in targets.rows {
+            let Some(Value::String(external_id)) = record.values.first() else {
+                continue;
+            };
+            let old_id = self
+                .read_storage()
+                .node_by_external_id(external_id)
+                .ok_or_else(|| {
+                    Error::Validation("REPLACE node is no longer available".to_owned())
+                })?;
+            self.write_storage()?.detach_delete_node(old_id)?;
+            let properties = create_properties(&self.read_storage(), &replace.node, params)?;
+            let new_id = self
+                .write_storage()?
+                .create_node(replace.node.labels.clone(), properties)?;
+            let values = returns
+                .iter()
+                .map(|item| {
+                    project_created_item(
+                        &self.read_storage(),
+                        new_id,
+                        Some(&variable),
+                        item,
+                        params,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            rows.push(Record { values });
+        }
+        Ok(QueryResult { columns, rows })
     }
 
     fn execute_create_relationship(
@@ -4682,6 +4736,38 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
+    fn matched_replace_replaces_node_properties_and_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ReplaceOld {id: 1, stale: true})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:ReplaceOld {id: 1}) \
+                 REPLACE (n:ReplaceNew {id: 1, fresh: true}) RETURN n",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:ReplaceNew) RETURN labels(n) AS labels, n.fresh AS fresh, n.stale AS stale",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values[1], Value::Boolean(true));
+        assert_eq!(result.rows[0].values[2], Value::Null);
+        assert!(graph
+            .query("MATCH (n:ReplaceOld) RETURN n", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
     }
 
     #[test]
@@ -10118,6 +10204,7 @@ fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<Que
                 Statement::Insert(write) => ("INSERT", Some(&write.returns)),
                 Statement::InsertRelationship(write) => ("INSERT", Some(&write.returns)),
                 Statement::Replace(write) => ("REPLACE", Some(&write.returns)),
+                Statement::ReplaceMatchedNode(write) => ("REPLACE", Some(&write.returns)),
                 Statement::ReplaceRelationship(write) => ("REPLACE", Some(&write.returns)),
                 Statement::Set(write) => ("SET", Some(&write.returns)),
                 Statement::Foreach(write) => ("FOREACH", Some(&write.returns)),

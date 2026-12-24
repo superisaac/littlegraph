@@ -336,6 +336,9 @@ The repository currently has the following completed checkpoints.
 - Simple fixed `REPEATABLE ELEMENTS` patterns are accepted and execute through
   the shared fixed-length matcher. Match modes and complex repeated groups
   remain separate planner work.
+- Matched node `REPLACE` deletes the selected node and recreates it with the
+  replacement labels and properties in the enclosing transaction. Relationship
+  replacement retains the existing dedicated dispatch boundary.
 - `LET` bindings execute sequentially within a clause, reject redeclaration
   of visible variables, and reject aggregate projections through public API
   tests. The sequential behavior is a littlegraph extension. In Neo4j 2026.11.0,

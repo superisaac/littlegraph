@@ -146,9 +146,9 @@ error.
 
 ## Writes
 
-`INSERT` and `REPLACE` retain distinct statement dispatch. Both currently use
-the existing graph-pattern materialization backend because littlegraph has no
-replacement-specific storage operation.
+`INSERT` and `REPLACE` retain distinct statement dispatch. Standalone `REPLACE`
+uses graph-pattern materialization, while matched node `REPLACE` removes and
+recreates the selected node with replacement labels and properties.
 
 Relationship `INSERT` and `REPLACE` use the existing relationship-create
 backend while retaining separate statement variants.

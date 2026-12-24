@@ -397,6 +397,30 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
             })
         }
         Clause::Replace(create) => {
+            if !matches.is_empty() {
+                let returns = convert_write_return(trailing.clone())?;
+                let mut patterns = create.patterns.clone();
+                if patterns.len() != 1 {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "REPLACE currently supports one pattern".to_owned(),
+                    ));
+                }
+                let pattern = convert_pattern(patterns.remove(0))?;
+                if pattern.chains.is_empty() {
+                    if pattern.start.variable.is_none() {
+                        return Err(Error::Validation(
+                            "matched REPLACE requires a node variable".to_owned(),
+                        ));
+                    }
+                    return Ok(Statement::ReplaceMatchedNode(
+                        crate::cypher::ast::ReplaceMatchedNodeStatement {
+                            matches,
+                            node: pattern.start,
+                            returns,
+                        },
+                    ));
+                }
+            }
             build_create_statement(matches, create, trailing).map(|statement| match statement {
                 Statement::Create(value) => Statement::Replace(value),
                 Statement::CreateRelationship(value) => Statement::ReplaceRelationship(value),
