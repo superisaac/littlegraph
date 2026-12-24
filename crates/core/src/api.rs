@@ -4512,6 +4512,32 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_node_insert_rolls_back_with_the_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let mut transaction = graph.transaction().unwrap();
+        transaction
+            .query(
+                "CYPHER 25 WHEN true THEN INSERT (:InsertRollback {id: 1}) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(transaction
+            .query("CYPHER 25 RETURN missing_function()", Params::new())
+            .is_err());
+        transaction.rollback().unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:InsertRollback) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
+    }
+
+    #[test]
     fn conditional_node_create_returns_created_node() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
