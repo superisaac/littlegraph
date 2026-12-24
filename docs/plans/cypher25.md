@@ -367,6 +367,8 @@ The repository currently has the following completed checkpoints.
   including substitution of the iteration variable.
 - Conditional branches can execute node `MERGE` and reuse an existing matching
   node across repeated branch execution.
+- Conditional branches can execute a single relationship `MERGE` between bound
+  outer nodes and reuse an existing matching relationship.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties.
 - Independent consecutive write clauses execute in order inside the same public
