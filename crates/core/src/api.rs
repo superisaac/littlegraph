@@ -3934,6 +3934,42 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_delete_removes_multiple_bound_relationships() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for label in [
+            "DeleteRelLeftOne",
+            "DeleteRelRightOne",
+            "DeleteRelLeftTwo",
+            "DeleteRelRightTwo",
+        ] {
+            graph
+                .query(&format!("CREATE (:{label})"), Params::new())
+                .unwrap();
+        }
+        graph
+            .query("MATCH (a:DeleteRelLeftOne), (b:DeleteRelRightOne) CREATE (a)-[:DELETE_REL_ONE]->(b)", Params::new())
+            .unwrap();
+        graph
+            .query("MATCH (a:DeleteRelLeftTwo), (b:DeleteRelRightTwo) CREATE (a)-[:DELETE_REL_TWO]->(b)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:DeleteRelLeftOne)-[r1:DELETE_REL_ONE]->(b:DeleteRelRightOne) \
+                 MATCH (c:DeleteRelLeftTwo)-[r2:DELETE_REL_TWO]->(d:DeleteRelRightTwo) \
+                 RETURN r1, r2 NEXT WHEN true THEN DELETE r1, r2 FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query("MATCH ()-[r]->() RETURN count(r) AS count", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(0));
+    }
+
+    #[test]
     fn conditional_set_updates_selected_graph_entities() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
