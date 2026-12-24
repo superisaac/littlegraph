@@ -374,7 +374,7 @@ The repository currently has the following completed checkpoints.
 - Conditional node `MERGE` can project its merged entity through a branch
   `RETURN` clause.
 - Conditional `MERGE` actions support multiple ordered `SET` items in both
-  `ON CREATE` and `ON MATCH` branches.
+  `ON CREATE` and `ON MATCH` branches for nodes and relationships.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties.
 - Independent consecutive write clauses execute in order inside the same public
