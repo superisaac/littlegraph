@@ -4041,6 +4041,36 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_relationship_merge_actions_apply_multiple_set_items() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:MergeMultiLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:MergeMultiRight)", Params::new())
+            .unwrap();
+        let query = "CYPHER 25 MATCH (a:MergeMultiLeft), (b:MergeMultiRight) RETURN a, b NEXT \
+                     WHEN true THEN MERGE (a)-[r:MERGE_MULTI]->(b) \
+                     ON CREATE SET r.first = 1, r.second = 2 \
+                     ON MATCH SET r.first = 3, r.second = 4 FINISH";
+        graph.query(query, Params::new()).unwrap();
+        graph.query(query, Params::new()).unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:MERGE_MULTI]->() RETURN r.first AS first, r.second AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(3), Value::Integer(4)]
+        );
+    }
+
+    #[test]
     fn conditional_merge_writes_roll_back_with_the_transaction() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
