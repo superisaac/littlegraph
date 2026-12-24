@@ -4074,6 +4074,34 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_foreach_applies_multiple_set_items() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchForeachMulti {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchForeachMulti) RETURN n NEXT \
+                 WHEN true THEN FOREACH (x IN [5, 6] | SET n.first = x, n.second = x + 1) FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchForeachMulti) RETURN n.first AS first, n.second AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(6), Value::Integer(7)]
+        );
+    }
+
+    #[test]
     fn conditional_merge_creates_or_matches_a_node() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
