@@ -357,6 +357,8 @@ The repository currently has the following completed checkpoints.
   enclosing transaction.
 - Conditional branches can apply one property-map, property, or label `SET`
   item to a bound node or relationship per selected row.
+- Conditional branches can apply one property or label `REMOVE` item to a bound
+  node or relationship per selected row.
 - Conditional branches can create a single fixed-length relationship between
   bound outer node variables, including relationship properties.
 - Independent consecutive write clauses execute in order inside the same public
