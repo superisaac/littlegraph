@@ -15,10 +15,10 @@ use crate::cypher::ast::{
     CreateStatement, DeleteStatement, Direction, Expression, ForeachStatement,
     InverseTrigonometricMode, MatchClause, MergeAction, MergeBranch, MergeStatement, NodePattern,
     Operand, Pattern, Predicate, Query, QueryOptions, RelationshipPattern, RemoveItem,
-    RemoveStatement, ReturnExpression, ReturnItem, ReturnProjection, RoundingMode, RowUpdate,
-    SchemaCommand, SetItem, SetStatement, ShowCommand, ShowFilter, Statement, StringOperator,
-    StringSliceMode, TransactionDisjoint, TransactionErrorFallback, TransactionErrorMode,
-    TrigonometricMode, TrimMode,
+    RemoveStatement, ReplaceMatchedRelationshipStatement, ReturnExpression, ReturnItem,
+    ReturnProjection, RoundingMode, RowUpdate, SchemaCommand, SetItem, SetStatement, ShowCommand,
+    ShowFilter, Statement, StringOperator, StringSliceMode, TransactionDisjoint,
+    TransactionErrorFallback, TransactionErrorMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
@@ -526,6 +526,9 @@ impl Graph {
             Statement::Replace(replace) => self.execute_replace(replace, params),
             Statement::ReplaceMatchedNode(replace) => {
                 self.execute_replace_matched_node(replace, params)
+            }
+            Statement::ReplaceMatchedRelationship(replace) => {
+                self.execute_replace_matched_relationship(replace, params)
             }
             Statement::CreateRelationship(create) => {
                 self.execute_create_relationship(create, params)
@@ -1553,6 +1556,98 @@ impl Graph {
                         item,
                         params,
                     )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            rows.push(Record { values });
+        }
+        Ok(QueryResult { columns, rows })
+    }
+
+    fn execute_replace_matched_relationship(
+        &mut self,
+        replace: ReplaceMatchedRelationshipStatement,
+        params: &Params,
+    ) -> Result<QueryResult> {
+        let create_patterns = relationship_create_patterns(&replace.pattern)?;
+        if create_patterns.len() != 1 {
+            return Err(Error::UnsupportedWriteQuery(
+                "matched relationship REPLACE supports one relationship".to_owned(),
+            ));
+        }
+        let create_pattern = &create_patterns[0];
+        let mut variables = vec![
+            create_pattern.start_variable.clone(),
+            create_pattern.end_variable.clone(),
+            replace.relationship_variable.clone(),
+        ];
+        variables.dedup();
+        let target_query = query_from_matches(
+            replace.matches,
+            ReturnProjection::Items(element_id_return_items(&variables)),
+        )?;
+        let targets = self.execute_plan(plan(target_query)?, params)?;
+        let relationship_variables = relationship_create_variables(&create_patterns);
+        let returns = create_relationship_returns(
+            &replace.returns,
+            replace.pattern.variable.as_deref(),
+            &relationship_variables,
+        )?;
+        let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        let relationship_set = BTreeSet::from([replace.relationship_variable.clone()]);
+        for record in targets.rows {
+            self.check_query_control()?;
+            let ids = entity_ids_from_row(
+                &self.read_storage(),
+                &targets.columns,
+                &record,
+                &relationship_set,
+            )?;
+            let old_id = match ids.get(&replace.relationship_variable) {
+                Some(EntityId::Relationship(id)) => *id,
+                _ => {
+                    return Err(Error::Validation(
+                        "matched relationship REPLACE target is not a relationship".to_owned(),
+                    ))
+                }
+            };
+            let relationship_type = relationship_create_type(&create_pattern.relationship)?;
+            let properties = relationship_properties_with_entities(
+                &self.read_storage(),
+                &ids,
+                &create_pattern.relationship,
+                params,
+            )?;
+            let old_type = self
+                .read_storage()
+                .relationship(old_id)
+                .map(|relationship| relationship.r#type.clone())
+                .ok_or_else(|| {
+                    Error::Validation("matched relationship no longer exists".to_owned())
+                })?;
+            if old_type != relationship_type {
+                return Err(Error::UnsupportedWriteQuery(
+                    "matched relationship REPLACE cannot change relationship type".to_owned(),
+                ));
+            }
+            self.write_storage()?
+                .replace_relationship_properties(old_id, properties)?;
+            let new_id = old_id;
+            let created = CreatedRelationshipRow {
+                relationships: BTreeMap::from([(
+                    create_pattern
+                        .relationship
+                        .variable
+                        .clone()
+                        .unwrap_or_else(|| replace.relationship_variable.clone()),
+                    new_id,
+                )]),
+                ..CreatedRelationshipRow::default()
+            };
+            let values = returns
+                .iter()
+                .map(|item| {
+                    project_created_relationships_item(&self.read_storage(), &created, item, params)
                 })
                 .collect::<Result<Vec<_>>>()?;
             rows.push(Record { values });
@@ -4768,6 +4863,44 @@ mod transaction_option_tests {
             .unwrap()
             .rows
             .is_empty());
+    }
+
+    #[test]
+    fn matched_replace_replaces_relationship_type_and_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ReplaceLeft {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:ReplaceRight {id: 2})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:ReplaceLeft), (b:ReplaceRight) CREATE (a)-[:OLD {stale: true}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:ReplaceLeft)-[old:OLD {stale: true}]->(b:ReplaceRight) \
+                 REPLACE (a)-[new:OLD {fresh: true}]->(b) RETURN new",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (:ReplaceLeft)-[r:OLD]->(:ReplaceRight) \
+                 RETURN type(r) AS kind, r.fresh AS fresh, r.stale AS stale",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values[0], Value::String("OLD".to_owned()));
+        assert_eq!(result.rows[0].values[1], Value::Boolean(true));
+        assert_eq!(result.rows[0].values[2], Value::Null);
     }
 
     #[test]
@@ -10205,6 +10338,7 @@ fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<Que
                 Statement::InsertRelationship(write) => ("INSERT", Some(&write.returns)),
                 Statement::Replace(write) => ("REPLACE", Some(&write.returns)),
                 Statement::ReplaceMatchedNode(write) => ("REPLACE", Some(&write.returns)),
+                Statement::ReplaceMatchedRelationship(write) => ("REPLACE", Some(&write.returns)),
                 Statement::ReplaceRelationship(write) => ("REPLACE", Some(&write.returns)),
                 Statement::Set(write) => ("SET", Some(&write.returns)),
                 Statement::Foreach(write) => ("FOREACH", Some(&write.returns)),

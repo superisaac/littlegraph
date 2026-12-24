@@ -13,6 +13,7 @@ pub enum Statement {
     Insert(CreateStatement),
     Replace(CreateStatement),
     ReplaceMatchedNode(ReplaceMatchedNodeStatement),
+    ReplaceMatchedRelationship(ReplaceMatchedRelationshipStatement),
     CreateRelationship(CreateRelationshipStatement),
     InsertRelationship(CreateRelationshipStatement),
     ReplaceRelationship(CreateRelationshipStatement),
@@ -40,6 +41,14 @@ pub struct CreateRelationshipStatement {
 pub struct ReplaceMatchedNodeStatement {
     pub matches: Vec<MatchClause>,
     pub node: NodePattern,
+    pub returns: ReturnProjection,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplaceMatchedRelationshipStatement {
+    pub matches: Vec<MatchClause>,
+    pub pattern: Pattern,
+    pub relationship_variable: String,
     pub returns: ReturnProjection,
 }
 

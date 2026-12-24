@@ -20,11 +20,11 @@ use crate::cypher::ast::{
     DeleteStatement, Direction, Expression, ForeachStatement, LoadCsvClause, MatchClause,
     MergeAction, MergeBranch, MergeStatement, NodePattern, Operand, OrderDirection, OrderItem,
     Pattern, PatternChain, Predicate, ProcedureCall, ProcedureYield, PropertyPredicate, Query,
-    QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement, ReturnExpression, ReturnItem,
-    ReturnProjection, RowCount, RowUpdate, SchemaCommand, SetItem, SetStatement, StartClause,
-    StartEntity, StartLookup, Statement, StringOperator, TransactionDisjoint,
-    TransactionErrorFallback, TransactionErrorMode, TransactionSubquery, UnwindClause, WhenBranch,
-    WithProjection,
+    QueryOptions, RelationshipPattern, RemoveItem, RemoveStatement,
+    ReplaceMatchedRelationshipStatement, ReturnExpression, ReturnItem, ReturnProjection, RowCount,
+    RowUpdate, SchemaCommand, SetItem, SetStatement, StartClause, StartEntity, StartLookup,
+    Statement, StringOperator, TransactionDisjoint, TransactionErrorFallback, TransactionErrorMode,
+    TransactionSubquery, UnwindClause, WhenBranch, WithProjection,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -416,6 +416,27 @@ fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statem
                         crate::cypher::ast::ReplaceMatchedNodeStatement {
                             matches,
                             node: pattern.start,
+                            returns,
+                        },
+                    ));
+                }
+                if pattern.chains.len() == 1 && pattern.chains[0].relationship.variable.is_some() {
+                    let relationship_variable = matches
+                        .iter()
+                        .flat_map(|clause| clause.patterns.iter())
+                        .flat_map(|matched| matched.chains.iter())
+                        .find_map(|chain| chain.relationship.variable.clone())
+                        .ok_or_else(|| {
+                            Error::Validation(
+                                "matched relationship REPLACE requires a relationship variable"
+                                    .to_owned(),
+                            )
+                        })?;
+                    return Ok(Statement::ReplaceMatchedRelationship(
+                        ReplaceMatchedRelationshipStatement {
+                            matches,
+                            pattern,
+                            relationship_variable,
                             returns,
                         },
                     ));
