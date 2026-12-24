@@ -4018,6 +4018,29 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_merge_actions_apply_multiple_set_items() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let query = "CYPHER 25 WHEN true THEN MERGE (n:BranchMergeMultiAction {id: 1}) \
+                     ON CREATE SET n.first = 1, n.second = 2 \
+                     ON MATCH SET n.first = 3, n.second = 4 FINISH";
+        graph.query(query, Params::new()).unwrap();
+        graph.query(query, Params::new()).unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchMergeMultiAction) RETURN n.first AS first, n.second AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(3), Value::Integer(4)]
+        );
+    }
+
+    #[test]
     fn conditional_merge_writes_roll_back_with_the_transaction() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
