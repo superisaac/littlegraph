@@ -839,13 +839,17 @@ impl Graph {
                     }
                 }
                 MergeStatement::Relationship {
-                    pattern, actions, ..
+                    pattern,
+                    actions,
+                    returns,
+                    ..
                 } => {
                     let merge_pattern = relationship_create_pattern(pattern)?;
                     let start_variable = merge_pattern.start_variable.clone();
                     let end_variable = merge_pattern.end_variable.clone();
                     let relationship_variable = merge_pattern.relationship.variable.clone();
                     let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
+                    let mut relationship_ids = Vec::new();
                     for row in &rows {
                         let start = match row.get(&start_variable) {
                             Some(Binding::Node(id)) => *id,
@@ -904,6 +908,39 @@ impl Graph {
                                 params,
                             )?;
                         }
+                        relationship_ids.push(relationship_id);
+                    }
+                    if !plan.finish {
+                        let relationship_variables =
+                            relationship_variable.iter().cloned().collect::<Vec<_>>();
+                        let return_items =
+                            create_relationship_returns(&returns, None, &relationship_variables)?;
+                        let columns = return_items
+                            .iter()
+                            .map(create_return_column)
+                            .collect::<Vec<_>>();
+                        let output_rows = relationship_ids
+                            .iter()
+                            .map(|relationship_id| {
+                                return_items
+                                    .iter()
+                                    .map(|item| {
+                                        project_created_relationship_item(
+                                            &self.read_storage(),
+                                            *relationship_id,
+                                            relationship_variable.as_deref(),
+                                            item,
+                                            params,
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>>>()
+                                    .map(|values| Record { values })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        return Ok(QueryResult {
+                            columns,
+                            rows: output_rows,
+                        });
                     }
                 }
             },
@@ -4068,6 +4105,29 @@ mod transaction_option_tests {
             result.rows[0].values,
             [Value::Integer(3), Value::Integer(4)]
         );
+    }
+
+    #[test]
+    fn conditional_relationship_merge_returns_relationship_projection() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:MergeReturnLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:MergeReturnRight)", Params::new())
+            .unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (a:MergeReturnLeft), (b:MergeReturnRight) RETURN a, b NEXT \
+                 WHEN true THEN MERGE (a)-[r:MERGE_RETURN {value: 7}]->(b) RETURN r.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["value"]);
+        assert_eq!(result.rows[0].values[0], Value::Integer(7));
     }
 
     #[test]
