@@ -6035,6 +6035,43 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn matched_relationship_replace_rejects_type_changes_before_mutation() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ReplaceTypeLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:ReplaceTypeRight)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:ReplaceTypeLeft), (b:ReplaceTypeRight) CREATE (a)-[:OLD_TYPE {value: 1}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let error = graph
+            .query(
+                "CYPHER 25 MATCH (a:ReplaceTypeLeft)-[r:OLD_TYPE]->(b:ReplaceTypeRight) \
+                 REPLACE (a)-[r:NEW_TYPE {value: 2}]->(b)",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("cannot change relationship type"));
+        let result = graph
+            .query(
+                "MATCH ()-[r:OLD_TYPE]->() RETURN r.value AS value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+    }
+
+    #[test]
     fn insert_supports_return_projection() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
