@@ -4233,6 +4233,43 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_set_merges_relationship_properties_with_a_map() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:MapMergeRelLeft)", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:MapMergeRelRight)", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:MapMergeRelLeft), (b:MapMergeRelRight) CREATE (a)-[:MAP_MERGE_REL {old: 1}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (a:MapMergeRelLeft)-[r:MAP_MERGE_REL]->(b:MapMergeRelRight) RETURN r NEXT \
+                 WHEN true THEN SET r += {fresh: 2} FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH ()-[r:MAP_MERGE_REL]->() RETURN r.fresh AS fresh, r.old AS old",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(2), Value::Integer(1)]
+        );
+    }
+
+    #[test]
     fn conditional_foreach_updates_relationship_properties() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
