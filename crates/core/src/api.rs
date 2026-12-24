@@ -868,7 +868,7 @@ impl Graph {
             .collect::<Vec<_>>();
         let mut results = Vec::new();
         let mut stopped = false;
-        if transaction.concurrent {
+        if transaction.concurrent && !writes {
             let waves = transaction_batch_waves(
                 &batches,
                 concurrency,
@@ -4048,6 +4048,35 @@ mod transaction_option_tests {
                 .collect::<Vec<_>>(),
             [vec![Value::Float(6.0)], vec![Value::Float(12.0)]],
         );
+    }
+
+    #[test]
+    fn concurrent_transaction_subquery_writes_commit_disjoint_batches() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 UNWIND [1, 2, 3] AS n \
+                 CALL (n) { CREATE (:ConcurrentWrite {id: n}) RETURN n AS value } \
+                 IN 2 CONCURRENT TRANSACTIONS OF 1 ROW DISJOINT BY (n) \
+                 REPORT STATUS AS status RETURN value, status ORDER BY value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 3);
+        assert!(result
+            .rows
+            .iter()
+            .all(|row| matches!(row.values[1], Value::Map(_))));
+        let count = graph
+            .query(
+                "MATCH (n:ConcurrentWrite) RETURN count(n) AS count",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(3)]);
     }
 
     #[test]

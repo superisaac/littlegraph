@@ -65,8 +65,8 @@ through implicit `Graph::query` execution. Each successful batch commits
 independently. A failed batch rolls back its writes, and `CONTINUE` or `BREAK`
 can report failure or skipped status alongside the outer row. `RETRY` retries
 transient record transaction conflicts up to the specified duration.
-Concurrent writes and transaction-backed callers require a separate
-batch-dispatch path.
+Concurrent write bodies use the same disjoint batch scheduler and independent
+record transactions. Physical commits are serialized by the embedded writer.
 
 Structured `SHOW` queries can filter, sort, paginate, and project the catalog
 columns exposed by the embedded backend. Index and constraint type filters

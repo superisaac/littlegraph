@@ -353,6 +353,10 @@ The repository currently has the following completed checkpoints.
 - Independent consecutive write clauses execute in order inside the same public
   query transaction. A later validation or storage failure rolls back all
   earlier writes in that sequence.
+- `IN CONCURRENT TRANSACTIONS` supports write bodies through disjoint scheduled
+  batches. Each batch uses an independent record transaction and publishes
+  status after commit. The embedded writer serializes physical commits to
+  preserve record-store consistency.
 - `NEXT` segments plan and execute as chained column scopes, with conditional
   segments exporting only their branch output columns.
 - Parser, planner, executor, storage, Bolt, Python, and integration tests pass

@@ -1656,11 +1656,6 @@ fn plan_transaction_subquery(
     mut transaction: TransactionSubquery,
     bound_variables: &[String],
 ) -> Result<TransactionSubquery<Box<Plan>>> {
-    if transaction.concurrent && transaction.query.has_row_update() {
-        return Err(Error::UnsupportedWriteQuery(
-            "concurrent transaction subquery writes require independent record writers".to_owned(),
-        ));
-    }
     if transaction.disjoint.is_some() && !transaction.concurrent {
         return Err(Error::Validation(
             "DISJOINT BY requires CONCURRENT TRANSACTIONS".to_owned(),
