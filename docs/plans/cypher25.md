@@ -417,6 +417,8 @@ The repository currently has the following completed checkpoints.
   coverage, while constraint dispatch and physical mutation remain pending.
 - Concurrent transaction status rows are column-aligned across all worker
   batches, and retry applies inside each concurrent worker.
+- `DISJOINT BY AUTO` derives scheduling keys from imported transaction variables
+  and serializes batches that share a key.
 - Sequential transaction subqueries preserve outer rows and execute each body
   per input row. Node creation and insertion use independently committed
   batches through the implicit Rust query API. Failure and skipped status,
