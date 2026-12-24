@@ -3935,6 +3935,36 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_merge_applies_on_create_and_on_match_actions() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query(
+                "CYPHER 25 WHEN true THEN MERGE (n:BranchMergeAction {id: 1}) \
+                 ON CREATE SET n.created = true ON MATCH SET n.matched = true FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 WHEN true THEN MERGE (n:BranchMergeAction {id: 1}) \
+                 ON CREATE SET n.created = true ON MATCH SET n.matched = true FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchMergeAction) RETURN n.created AS created, n.matched AS matched",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Boolean(true));
+        assert_eq!(result.rows[0].values[1], Value::Boolean(true));
+    }
+
+    #[test]
     fn conditional_merge_creates_or_matches_a_relationship() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
