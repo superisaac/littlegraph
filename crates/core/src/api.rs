@@ -1028,6 +1028,7 @@ impl Graph {
                 &batches,
                 concurrency,
                 transaction.disjoint.as_ref(),
+                &Some(imports.to_vec()),
                 &self.read_storage(),
                 params,
             )?;
@@ -4840,8 +4841,15 @@ mod transaction_option_tests {
                 .map(|name| Expression::Operand(Operand::Variable(name.to_owned())))
                 .to_vec(),
         );
-        let waves =
-            transaction_batch_waves(&batches, 3, Some(&policy), &storage, &Params::new()).unwrap();
+        let waves = transaction_batch_waves(
+            &batches,
+            3,
+            Some(&policy),
+            &Some(vec!["left".to_owned(), "right".to_owned()]),
+            &storage,
+            &Params::new(),
+        )
+        .unwrap();
         assert_eq!(
             waves,
             [
@@ -4850,6 +4858,40 @@ mod transaction_option_tests {
                 vec![batches[2].clone()],
             ],
         );
+    }
+
+    #[test]
+    fn transaction_disjoint_auto_uses_imported_variables() {
+        let storage = CancellingStorage {
+            checks: Cell::new(0),
+            cancel_at: usize::MAX,
+        };
+        let batches = vec![
+            vec![Row::from([(
+                "key".to_owned(),
+                Binding::Value(Value::Integer(1)),
+            )])],
+            vec![Row::from([(
+                "key".to_owned(),
+                Binding::Value(Value::Integer(1)),
+            )])],
+            vec![Row::from([(
+                "key".to_owned(),
+                Binding::Value(Value::Integer(2)),
+            )])],
+        ];
+        let waves = transaction_batch_waves(
+            &batches,
+            3,
+            Some(&TransactionDisjoint::Auto),
+            &Some(vec!["key".to_owned()]),
+            &storage,
+            &Params::new(),
+        )
+        .unwrap();
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], vec![batches[0].clone(), batches[2].clone()]);
+        assert_eq!(waves[1], vec![batches[1].clone()]);
     }
 
     #[test]
@@ -10580,23 +10622,37 @@ fn transaction_batch_waves(
     batches: &[Vec<Row>],
     concurrency: usize,
     disjoint: Option<&TransactionDisjoint>,
+    imports: &Option<Vec<String>>,
     storage: &dyn StorageInterface,
     params: &Params,
 ) -> Result<Vec<Vec<Vec<Row>>>> {
-    let Some(TransactionDisjoint::Expressions(expressions)) = disjoint else {
+    let expressions = match disjoint {
+        Some(TransactionDisjoint::Expressions(expressions)) => expressions.clone(),
+        Some(TransactionDisjoint::Auto) => imports
+            .as_ref()
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|name| Expression::Operand(Operand::Variable(name.clone())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if expressions.is_empty() {
         return Ok(batches
             .chunks(concurrency)
             .map(|wave| wave.to_vec())
             .collect());
-    };
+    }
 
     let mut pending = Vec::with_capacity(batches.len());
     for batch in batches {
         let mut keys = BTreeSet::new();
         for row in batch {
             storage.check_query_control()?;
-            for expression in expressions {
-                let value = evaluate_row_expression(storage, row, expression, params)?;
+            for expression in &expressions {
+                let value = evaluate_row_expression(storage, row, &expression, params)?;
                 keys.insert(TransactionResourceKey::from(value));
             }
         }
