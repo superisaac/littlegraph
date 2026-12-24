@@ -352,8 +352,8 @@ The repository currently has the following completed checkpoints.
 - Conditional branches can create or insert a single node per selected row.
   Branch writes share the enclosing transaction and roll back on a later
   statement error.
-- Conditional branches can delete one bound node or relationship per selected
-  row. `DETACH DELETE` is supported for node bindings and participates in the
+- Conditional branches can delete one or more bound nodes or relationships
+  per selected row. `DETACH DELETE` is supported for node bindings and participates in the
   enclosing transaction.
 - Conditional branches can apply one property-map, property, or label `SET`
   item to a bound node or relationship per selected row.
