@@ -347,30 +347,12 @@ fn plan_with_external_bindings(
             validate_return_variable(variable, &bound_variables)?;
         }
         Some(RowUpdate::Set(item)) => {
-            let (variable, expression) = match item {
-                crate::cypher::ast::SetItem::Property {
-                    variable,
-                    expression,
-                    ..
-                }
-                | crate::cypher::ast::SetItem::PropertiesMerge {
-                    variable,
-                    expression,
-                }
-                | crate::cypher::ast::SetItem::PropertiesReplace {
-                    variable,
-                    expression,
-                } => (variable, expression),
-                crate::cypher::ast::SetItem::Label { variable, .. } => {
-                    validate_return_variable(variable, &bound_variables)?;
-                    (
-                        variable,
-                        &crate::cypher::ast::Expression::Literal(crate::value::Value::Null),
-                    )
-                }
-            };
-            validate_return_variable(variable, &bound_variables)?;
-            validate_expression(expression, &bound_variables)?;
+            validate_set_item(item, &bound_variables)?;
+        }
+        Some(RowUpdate::SetItems(items)) => {
+            for item in items {
+                validate_set_item(item, &bound_variables)?;
+            }
         }
         Some(RowUpdate::Remove(item)) => {
             let variable = match item {
@@ -1160,6 +1142,30 @@ fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Resul
             "RETURN variable `{variable}` is not bound by the MATCH pattern"
         )))
     }
+}
+
+fn validate_set_item(item: &crate::cypher::ast::SetItem, bound_variables: &[String]) -> Result<()> {
+    let (variable, expression) = match item {
+        crate::cypher::ast::SetItem::Property {
+            variable,
+            expression,
+            ..
+        }
+        | crate::cypher::ast::SetItem::PropertiesMerge {
+            variable,
+            expression,
+        }
+        | crate::cypher::ast::SetItem::PropertiesReplace {
+            variable,
+            expression,
+        } => (variable, expression),
+        crate::cypher::ast::SetItem::Label { variable, .. } => {
+            validate_return_variable(variable, bound_variables)?;
+            return Ok(());
+        }
+    };
+    validate_return_variable(variable, bound_variables)?;
+    validate_expression(expression, bound_variables)
 }
 
 fn validate_order_by(

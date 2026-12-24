@@ -788,22 +788,10 @@ impl Graph {
                 }
             }
             Some(RowUpdate::Set(item)) => {
-                let variable = set_item_variable(item);
-                for row in &rows {
-                    self.check_query_control()?;
-                    let entity_id = match row.get(&variable) {
-                        Some(Binding::Node(id)) => EntityId::Node(*id),
-                        Some(Binding::Relationship(id)) => EntityId::Relationship(*id),
-                        Some(Binding::Null) | None => continue,
-                        Some(Binding::Value(_)) | Some(Binding::Path(_)) => {
-                            return Err(Error::Validation(format!(
-                                "SET variable `{variable}` is not a graph entity"
-                            )));
-                        }
-                    };
-                    let ids = BTreeMap::from([(variable.clone(), entity_id)]);
-                    apply_set_item(self.write_storage()?, &ids, entity_id, item, params)?;
-                }
+                self.execute_row_set_items(&rows, std::slice::from_ref(item), params)?;
+            }
+            Some(RowUpdate::SetItems(items)) => {
+                self.execute_row_set_items(&rows, items, params)?;
             }
             Some(RowUpdate::Remove(item)) => {
                 let variable = remove_item_variable(item);
@@ -838,6 +826,33 @@ impl Graph {
             });
         }
         project_plan_rows(&self.read_storage(), &plan, params, rows)
+    }
+
+    fn execute_row_set_items(
+        &mut self,
+        rows: &[Row],
+        items: &[SetItem],
+        params: &Params,
+    ) -> Result<()> {
+        for item in items {
+            let variable = set_item_variable(item);
+            for row in rows {
+                self.check_query_control()?;
+                let entity_id = match row.get(&variable) {
+                    Some(Binding::Node(id)) => EntityId::Node(*id),
+                    Some(Binding::Relationship(id)) => EntityId::Relationship(*id),
+                    Some(Binding::Null) | None => continue,
+                    Some(Binding::Value(_)) | Some(Binding::Path(_)) => {
+                        return Err(Error::Validation(format!(
+                            "SET variable `{variable}` is not a graph entity"
+                        )));
+                    }
+                };
+                let ids = BTreeMap::from([(variable.clone(), entity_id)]);
+                apply_set_item(self.write_storage()?, &ids, entity_id, item, params)?;
+            }
+        }
+        Ok(())
     }
 
     fn execute_transaction_subquery(
@@ -3722,6 +3737,32 @@ mod transaction_option_tests {
             .query("MATCH (n:BranchSet) RETURN n.value AS value", Params::new())
             .unwrap();
         assert_eq!(value.rows[0].values, [Value::Integer(3)]);
+    }
+
+    #[test]
+    fn conditional_set_applies_multiple_items_per_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:BranchMultiSet {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "CYPHER 25 MATCH (n:BranchMultiSet) RETURN n NEXT \
+                 WHEN true THEN SET n.first = 1, n.second = 2 FINISH",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:BranchMultiSet) RETURN n.first AS first, n.second AS second",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0].values[0], Value::Integer(1));
+        assert_eq!(result.rows[0].values[1], Value::Integer(2));
     }
 
     #[test]

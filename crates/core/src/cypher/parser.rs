@@ -1708,14 +1708,23 @@ impl QueryBuilder {
     }
 
     fn push_row_set(&mut self, set: cypher_rs_zk::SetClause) -> Result<()> {
-        if set.items.len() != 1 {
+        if set.items.is_empty() {
             return Err(Error::UnsupportedWriteQuery(
-                "conditional SET supports one assignment per branch".to_owned(),
+                "conditional SET requires at least one assignment".to_owned(),
             ));
         }
-        self.update = Some(RowUpdate::Set(convert_set_item(
-            set.items.into_iter().next().expect("one SET item"),
-        )?));
+        let items = set
+            .items
+            .into_iter()
+            .map(convert_set_item)
+            .collect::<Result<Vec<_>>>()?;
+        self.update = if items.len() == 1 {
+            Some(RowUpdate::Set(
+                items.into_iter().next().expect("one SET item"),
+            ))
+        } else {
+            Some(RowUpdate::SetItems(items))
+        };
         Ok(())
     }
 
