@@ -195,22 +195,40 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
 
 fn normalize_repeatable_elements(input: &str) -> Result<Cow<'_, str>> {
     static REPEATABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\bmatch\s+repeatable\s+elements\b").expect("repeatable elements regex")
+        Regex::new(
+            r"(?i)\bmatch\s+(repeatable\s+elements?|different\s+relationships?)(?:\s+bindings)?\b",
+        )
+        .expect("match mode regex")
     });
+    if input.contains('\0') {
+        return Err(Error::Parse(
+            "NUL is not a valid query character".to_owned(),
+        ));
+    }
     let mask = mask_quoted_text_and_comments(input);
     let mut output = String::new();
     let mut copied_until = 0;
-    for capture in REPEATABLE.find_iter(&mask) {
-        let after = &mask[capture.end()..];
-        if !after.trim_start().starts_with('(') {
+    for captures in REPEATABLE.captures_iter(&mask) {
+        let capture = captures.get(0).expect("matched mode");
+        let mode = captures.get(1).expect("mode name");
+        let after = mask[capture.end()..].trim_start();
+        if !after.starts_with('(')
+            && !after.split_once('=').is_some_and(|(name, body)| {
+                !name.trim().is_empty()
+                    && name.trim().chars().all(|c| c == '_' || c.is_alphanumeric())
+                    && body.trim_start().starts_with('(')
+            })
+        {
             return Err(Error::UnsupportedQueryFeature(
-                "REPEATABLE ELEMENTS currently supports simple fixed patterns only".to_owned(),
+                "match mode requires a simple path pattern".to_owned(),
             ));
         }
-        output.push_str(&input[copied_until..capture.start()]);
-        // The dependency lacks match modes. A private zero-hop part carries
-        // the mode to convert_match, including inside nested queries.
-        output.push_str("MATCH (`\0repeatable`), ");
+        output.push_str(&input[copied_until..mode.start()]);
+        if mode.as_str().to_ascii_lowercase().starts_with("repeatable") {
+            // The dependency has no match-mode field. Remove the private
+            // zero-hop marker during clause conversion, before scope analysis.
+            output.push_str("(`\0repeatable`), ");
+        }
         copied_until = capture.end();
     }
     if copied_until == 0 {
