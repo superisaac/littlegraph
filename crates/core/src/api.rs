@@ -890,16 +890,9 @@ impl Graph {
                             ),
                         };
                         if let Some(variable) = relationship_variable.as_deref() {
-                            apply_merge_actions(
-                                self.write_storage()?,
-                                EntityId::Relationship(relationship_id),
-                                variable,
-                                created,
-                                actions,
-                                params,
-                            )?;
                             row.insert(variable.to_owned(), Binding::Relationship(relationship_id));
                         }
+                        self.execute_row_merge_actions(row, created, actions, params)?;
                     }
                 }
             },
@@ -5245,6 +5238,24 @@ mod transaction_option_tests {
         assert!(result.rows.is_empty());
         let result = graph
             .query("MATCH (n:RowMerged) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(8)]);
+    }
+
+    #[test]
+    fn conditional_relationship_actions_read_endpoints() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN MERGE (n)-[r:PEER_ACTION]->(m) ON CREATE SET r.v = m.id + k FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH ()-[n:PEER_ACTION]->() RETURN n.v", Params::new())
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(8)]);
