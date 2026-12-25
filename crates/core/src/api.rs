@@ -642,6 +642,7 @@ impl Graph {
             ));
         }
         validate_graph_selection(&self.read_storage(), plan.graph_selection.as_ref(), params)?;
+        let wrote = self.invoke_segment_writes(&mut plan, params, &input_rows)?;
         let segments = std::mem::take(&mut plan.next_segments);
         let mut result = if !plan.union_parts.is_empty() {
             execute_with_rows(&self.read_storage(), plan, params, input_rows)?
@@ -652,7 +653,7 @@ impl Graph {
             self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?
         } else if plan.update.is_some() {
             self.execute_row_update(plan, params, input_rows, !segments.is_empty())?
-        } else if plan.finish {
+        } else if plan.finish || (wrote && plan.returns.is_empty()) {
             QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -1578,12 +1579,22 @@ impl Graph {
             let has_next_segment = !plan.next_segments.is_empty();
             return self.execute_row_update(plan, params, vec![Row::new()], has_next_segment);
         }
-        if plan.finish {
+        let wrote = self.invoke_segment_writes(&mut plan, params, &[Row::new()])?;
+        if plan.finish || plan.returns.is_empty() && wrote {
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
             });
         }
+        execute(&self.read_storage(), plan, params)
+    }
+
+    fn invoke_segment_writes(
+        &mut self,
+        plan: &mut crate::cypher::planner::Plan,
+        params: &Params,
+        input: &[Row],
+    ) -> Result<bool> {
         let procedure_stages = [
             &plan.procedure_calls,
             &plan.post_with_procedure_calls,
@@ -1613,8 +1624,12 @@ impl Graph {
                     "WRITE procedures in multiple query stages are not supported".to_owned(),
                 ));
             }
-            let invocations =
-                evaluate_write_procedure_invocations(&self.read_storage(), params, &plan)?;
+            let invocations = evaluate_write_procedure_invocations(
+                &self.read_storage(),
+                params,
+                input.to_vec(),
+                plan,
+            )?;
             let calls = match invocations.stage {
                 WriteProcedureStage::Initial => &plan.procedure_calls,
                 WriteProcedureStage::PostWith => &plan.post_with_procedure_calls,
@@ -1633,19 +1648,13 @@ impl Graph {
                     handler(self.write_storage()?, &arguments)?;
                 }
             }
-            if plan.returns.is_empty() {
-                return Ok(QueryResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                });
-            }
             match invocations.stage {
                 WriteProcedureStage::Initial => plan.procedure_calls.clear(),
                 WriteProcedureStage::PostWith => plan.post_with_procedure_calls.clear(),
                 WriteProcedureStage::PostSecondWith => plan.post_with_with_procedure_calls.clear(),
             }
         }
-        execute(&self.read_storage(), plan, params)
+        Ok(has_write)
     }
 
     fn check_query_control(&self) -> Result<()> {
@@ -6983,6 +6992,25 @@ mod transaction_option_tests {
             .collect::<Vec<_>>();
         assert!(!property_keys.contains(&Value::String("rollbackOne".to_owned())));
         assert!(!property_keys.contains(&Value::String("rollbackTwo".to_owned())));
+    }
+
+    #[test]
+    fn next_write_procedures_receive_union_inputs_and_rollback() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let mut tx = graph.transaction().unwrap();
+        let result = tx.query("CYPHER 25 RETURN 'FirstNext' AS k UNION ALL RETURN 'SecondNext' AS k NEXT CALL db.createProperty(k) RETURN k", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 2);
+        let keys = tx.query("CALL db.propertyKeys()", Params::new()).unwrap();
+        assert_eq!(keys.rows.len(), 2);
+        tx.rollback().unwrap();
+        assert!(graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap()
+            .rows
+            .is_empty());
     }
 
     #[test]

@@ -725,6 +725,7 @@ pub(crate) struct WriteProcedureInvocations {
 pub(crate) fn evaluate_write_procedure_invocations(
     storage: &dyn StorageInterface,
     params: &Params,
+    mut rows: Vec<Row>,
     plan: &Plan,
 ) -> Result<WriteProcedureInvocations> {
     storage.check_query_control()?;
@@ -736,7 +737,6 @@ pub(crate) fn evaluate_write_procedure_invocations(
         validate_predicate_params(clause.predicate.as_ref(), params)?;
     }
 
-    let mut rows = vec![Row::new()];
     for clause in &match_clauses {
         rows = apply_match_clause(storage, params, rows, clause)?;
     }
