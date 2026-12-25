@@ -1693,7 +1693,8 @@ fn match_multi_segment_shortest_path_pattern(
         .variable
         .clone()
         .unwrap_or_else(shortest_path_internal_variable);
-    let mut regular_pattern = path_bindable_pattern(pattern, &path_variable);
+    let mut regular_pattern = pattern.clone();
+    regular_pattern.variable = Some(path_variable.clone());
     regular_pattern.shortest_path = None;
 
     let rows = match_pattern(storage, params, input_row, &regular_pattern)?;
@@ -1726,42 +1727,8 @@ fn match_multi_segment_shortest_path_pattern(
     Ok(output_rows)
 }
 
-fn path_bindable_pattern(pattern: &Pattern, path_variable: &str) -> Pattern {
-    let mut pattern = pattern.clone();
-    pattern.variable = Some(path_variable.to_string());
-
-    if pattern.start.variable.is_none() {
-        pattern.start.variable = Some(shortest_path_internal_node_variable(0));
-    }
-    let mut left_variable = pattern.start.variable.clone();
-    let chain_count = pattern.chains.len();
-
-    for (index, chain) in pattern.chains.iter_mut().enumerate() {
-        chain.left_variable = left_variable.clone();
-        if chain.node.variable.is_none() {
-            chain.node.variable = Some(shortest_path_internal_node_variable(index + 1));
-        }
-        if chain.relationship.variable.is_none() && !chain.relationship.variable_length {
-            chain.relationship.variable = Some(shortest_path_internal_relationship_variable(index));
-        }
-        if index + 1 < chain_count {
-            left_variable = chain.node.variable.clone();
-        }
-    }
-
-    pattern
-}
-
 fn shortest_path_internal_variable() -> String {
-    "__littlegraph_shortest_path".to_string()
-}
-
-fn shortest_path_internal_node_variable(index: usize) -> String {
-    format!("__littlegraph_shortest_path_node_{index}")
-}
-
-fn shortest_path_internal_relationship_variable(index: usize) -> String {
-    format!("__littlegraph_shortest_path_rel_{index}")
+    "\0shortest_path".to_owned()
 }
 
 fn fixed_length_shortest_paths_from(
