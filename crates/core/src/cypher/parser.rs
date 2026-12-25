@@ -140,7 +140,8 @@ fn quantified_range(quantifier: &str) -> Result<String> {
 
 fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
     static POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(-\[[^\]]*\])(->)\s*(\{[^}]*\}|[+*])\s*\(").expect("relationship quantifier")
+        Regex::new(r"((?:<-|-)\[[^\]]*\])(->|-)\s*(\{[^}]*\}|[+*])\s*\(")
+            .expect("relationship quantifier")
     });
     if !input.contains(['{', '+', '*']) {
         return Ok(Cow::Borrowed(input));
@@ -151,6 +152,11 @@ fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
     for captures in POSTFIX.captures_iter(&mask) {
         let whole = captures.get(0).expect("quantified relationship");
         let edge = captures.get(1).expect("relationship details");
+        if edge.as_str().starts_with("<-") && &captures[2] == "->" {
+            return Err(Error::Validation(
+                "a quantified relationship cannot point both ways".into(),
+            ));
+        }
         if edge.as_str().contains('*') {
             return Err(Error::Validation(
                 "relationship cannot have two quantifiers".to_owned(),
