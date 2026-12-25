@@ -1449,13 +1449,13 @@ fn match_pattern(
     }
 
     if pattern.variable.is_some() && single_variable_length_path_variable.is_none() {
-        rows = rows
-            .into_iter()
-            .map(|mut row| {
-                bind_path(storage, &mut row, &pattern)?;
-                Ok(row)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut compatible = Vec::new();
+        for mut row in rows {
+            if bind_path(storage, &mut row, &pattern)? {
+                compatible.push(row);
+            }
+        }
+        rows = compatible;
     }
 
     for row in &mut rows {
@@ -4763,9 +4763,9 @@ fn bind_relationship(
     bind(row, variable, Binding::Relationship(relationship_id))
 }
 
-fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -> Result<()> {
+fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -> Result<bool> {
     let Some(variable) = &pattern.variable else {
-        return Ok(());
+        return Ok(true);
     };
     let mut nodes = Vec::new();
     let mut relationships = Vec::new();
@@ -4814,8 +4814,7 @@ fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -
             nodes,
             relationships,
         }),
-    )?;
-    Ok(())
+    )
 }
 
 fn variable_length_path_segment_variable(index: usize) -> String {
