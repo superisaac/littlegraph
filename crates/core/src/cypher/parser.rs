@@ -2002,6 +2002,13 @@ fn convert_match(clause: CypherMatchClause) -> Result<MatchClause> {
         .first()
         .is_some_and(|part| part.start.variable.as_deref() == Some("\0repeatable"))
     {
+        if patterns.iter().flat_map(|part| &part.chains).any(|chain| {
+            chain.relationship.variable_length && chain.relationship.max_hops.is_none()
+        }) {
+            return Err(Error::UnsupportedQueryFeature(
+                "REPEATABLE ELEMENTS requires a finite upper bound".to_owned(),
+            ));
+        }
         patterns.remove(0);
         for part in &mut patterns {
             part.repeatable = true;

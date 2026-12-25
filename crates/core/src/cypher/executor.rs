@@ -1441,6 +1441,7 @@ fn match_pattern(
                     chain,
                     row,
                     source_id,
+                    pattern.repeatable,
                     single_variable_length_path_variable
                         .or(variable_length_path_segment_variable.as_deref()),
                     &mut next_rows,
@@ -2324,12 +2325,14 @@ fn bind_relationship_list(
     bind(row, variable, Binding::Value(Value::List(values)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_variable_length_chain(
     storage: &dyn StorageInterface,
     params: &Params,
     chain: &crate::cypher::ast::PatternChain,
     row: &Row,
     source_id: NodeId,
+    repeatable: bool,
     path_variable: Option<&str>,
     next_rows: &mut Vec<Row>,
 ) -> Result<()> {
@@ -2341,6 +2344,7 @@ fn expand_variable_length_chain(
         chain,
         row,
         source_id,
+        repeatable,
         &mut nodes,
         &mut relationships,
         path_variable,
@@ -2355,6 +2359,7 @@ fn expand_variable_length_from(
     chain: &crate::cypher::ast::PatternChain,
     row: &Row,
     source_id: NodeId,
+    repeatable: bool,
     nodes: &mut Vec<NodeId>,
     relationships: &mut Vec<RelationshipId>,
     path_variable: Option<&str>,
@@ -2403,7 +2408,7 @@ fn expand_variable_length_from(
     for relationship_id in
         relationship_ids_for_direction(storage, source_id, chain.relationship.direction)
     {
-        if path_contains_relationship(storage, relationships, relationship_id)? {
+        if !repeatable && path_contains_relationship(storage, relationships, relationship_id)? {
             continue;
         }
 
@@ -2430,6 +2435,7 @@ fn expand_variable_length_from(
             chain,
             row,
             endpoint_id,
+            repeatable,
             nodes,
             relationships,
             path_variable,
