@@ -1538,7 +1538,7 @@ fn match_shortest_path_pattern(
         let paths = if chain.relationship.variable_length {
             shortest_paths_from(storage, params, input_row, chain, start_id, best_length)?
         } else {
-            fixed_length_shortest_paths_from(storage, params, chain, start_id)?
+            fixed_length_shortest_paths_from(storage, params, input_row, chain, start_id)?
         };
         for path in paths {
             storage.check_query_control()?;
@@ -1720,6 +1720,7 @@ fn shortest_path_internal_relationship_variable(index: usize) -> String {
 fn fixed_length_shortest_paths_from(
     storage: &dyn StorageInterface,
     params: &Params,
+    input_row: &Row,
     chain: &crate::cypher::ast::PatternChain,
     start_id: NodeId,
 ) -> Result<Vec<ShortestPathState>> {
@@ -1731,7 +1732,7 @@ fn fixed_length_shortest_paths_from(
         let relationship = storage_relationship(storage, relationship_id)?;
         if !relationship_matches(
             storage,
-            &Row::new(),
+            input_row,
             relationship,
             &chain.relationship,
             params,
@@ -1746,13 +1747,15 @@ fn fixed_length_shortest_paths_from(
                 relationship.id, start_id
             )));
         };
-        if !node_matches(
-            storage,
-            &Row::new(),
-            storage_node(storage, endpoint_id)?,
-            &chain.node,
-            params,
-        )? {
+        if !endpoint_in_scope(input_row, &chain.node, endpoint_id)
+            || !node_matches(
+                storage,
+                input_row,
+                storage_node(storage, endpoint_id)?,
+                &chain.node,
+                params,
+            )?
+        {
             continue;
         }
 
