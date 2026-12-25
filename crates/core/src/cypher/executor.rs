@@ -1549,16 +1549,6 @@ fn match_shortest_path_pattern(
         for path in paths {
             storage.check_query_control()?;
             let length = path.relationships.len();
-            match best_length {
-                Some(best) if length > best => continue,
-                Some(best) if length < best => {
-                    output_rows.clear();
-                    best_length = Some(length);
-                }
-                None => best_length = Some(length),
-                _ => {}
-            }
-
             let mut row = input_row.clone();
             if !bind_node(&mut row, pattern.start.variable.as_ref(), start_id)? {
                 continue;
@@ -1597,6 +1587,16 @@ fn match_shortest_path_pattern(
                 )? {
                     continue;
                 }
+            }
+
+            match best_length {
+                Some(best) if length > best => continue,
+                Some(best) if length < best => {
+                    output_rows.clear();
+                    best_length = Some(length);
+                }
+                None => best_length = Some(length),
+                _ => {}
             }
 
             output_rows.push(row);
