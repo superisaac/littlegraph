@@ -1600,12 +1600,11 @@ fn match_shortest_path_pattern(
             }
 
             output_rows.push(row);
-            if mode == ShortestPathMode::Single {
-                return Ok(output_rows);
-            }
         }
     }
-
+    if mode == ShortestPathMode::Single {
+        output_rows.truncate(1);
+    }
     Ok(output_rows)
 }
 
