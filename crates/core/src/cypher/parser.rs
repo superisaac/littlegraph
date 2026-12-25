@@ -380,7 +380,83 @@ fn build_query_from_clauses_with_options(
         first.next_segments = parsed;
         return Ok(first);
     }
+    let projection_count = clauses
+        .iter()
+        .filter(|clause| matches!(clause, Clause::With(_) | Clause::Let(_)))
+        .count();
+    if projection_count > 2 {
+        return build_segmented_query(
+            clauses,
+            options,
+            allow_missing_return,
+            allow_row_updates,
+        );
+    }
     build_union_segment(clauses, options, allow_missing_return, allow_row_updates)
+}
+
+fn build_segmented_query(
+    clauses: Vec<Clause>,
+    options: QueryOptions,
+    allow_missing_return: bool,
+    allow_row_updates: bool,
+) -> Result<Query> {
+    if clauses
+        .iter()
+        .any(|clause| matches!(clause, Clause::Union(_) | Clause::Next))
+    {
+        return Err(Error::UnsupportedQueryFeature(
+            "multiple projection segments with UNION or NEXT".to_owned(),
+        ));
+    }
+    let mut groups: Vec<Vec<Clause>> = Vec::new();
+    let mut current = Vec::new();
+    let mut index = 0;
+    while index < clauses.len() {
+        let clause = clauses[index].clone();
+        let is_projection = matches!(clause, Clause::With(_) | Clause::Let(_));
+        current.push(clause);
+        if is_projection {
+            while index + 1 < clauses.len()
+                && matches!(
+                    clauses[index + 1],
+                    Clause::Where(_)
+                        | Clause::OrderBy(_)
+                        | Clause::Skip(_)
+                        | Clause::Limit(_)
+                )
+            {
+                index += 1;
+                current.push(clauses[index].clone());
+            }
+            groups.push(std::mem::take(&mut current));
+        }
+        index += 1;
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    let group_count = groups.len();
+    let mut queries = Vec::with_capacity(group_count);
+    for (index, group) in groups.into_iter().enumerate() {
+        let builder = QueryBuilder {
+            allow_missing_return: if index + 1 == group_count {
+                allow_missing_return
+            } else {
+                true
+            },
+            allow_row_updates: allow_row_updates && index + 1 == group_count,
+            ..QueryBuilder::default()
+        };
+        queries.push(builder.build_with_options(group, options.clone())?);
+    }
+    let mut iter = queries.into_iter();
+    let mut first = iter.next().ok_or_else(|| {
+        Error::Parse("query requires at least one query segment".to_owned())
+    })?;
+    first.next = true;
+    first.next_segments = iter.collect();
+    Ok(first)
 }
 
 fn build_union_segment(
@@ -475,6 +551,13 @@ fn build_specialized_statement(clauses: Vec<Clause>, options: QueryOptions) -> R
         .collect::<Vec<_>>();
 
     let Some(&write_index) = write_indexes.first() else {
+        let projection_count = clauses
+            .iter()
+            .filter(|clause| matches!(clause, Clause::With(_) | Clause::Let(_)))
+            .count();
+        if projection_count > 2 {
+            return build_segmented_query(clauses, options, false, false).map(Statement::Single);
+        }
         return QueryBuilder::default()
             .build_with_options(clauses, options)
             .map(Statement::Single);

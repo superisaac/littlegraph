@@ -3570,6 +3570,61 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn cypher25_arbitrary_projection_segments_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let chained = graph
+            .query(
+                "UNWIND [1, 2, 3] AS x WITH x WITH x * 2 AS y WITH y + 1 AS z \
+                 RETURN z ORDER BY z",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            chained.rows.iter().map(|row| row.values[0].clone()).collect::<Vec<_>>(),
+            [
+                Value::Integer(3),
+                Value::Integer(5),
+                Value::Integer(7)
+            ]
+        );
+
+        graph.query("CREATE (:SegA {id: 1})", Params::new()).unwrap();
+        graph.query("CREATE (:SegA {id: 2})", Params::new()).unwrap();
+        graph.query("CREATE (:SegB {id: 10})", Params::new()).unwrap();
+        let interleaved = graph
+            .query(
+                "MATCH (a:SegA) WITH a MATCH (b:SegB) WITH a.id AS a, b.id AS b \
+                 MATCH (c:SegA) WHERE c.id = a RETURN a, b, c.id AS c ORDER BY a, c",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(interleaved.rows.len(), 2);
+        assert_eq!(
+            interleaved.rows[0].values,
+            [
+                Value::Integer(1),
+                Value::Integer(10),
+                Value::Integer(1)
+            ]
+        );
+
+        let lets = graph
+            .query(
+                "LET 1 AS a LET a + 1 AS b LET b + 1 AS c RETURN a, b, c",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            lets.rows[0].values,
+            [Value::Integer(1), Value::Integer(2), Value::Integer(3)]
+        );
+    }
+
+    #[test]
     fn wildcard_projections_execute_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
