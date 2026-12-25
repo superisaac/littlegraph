@@ -1111,8 +1111,48 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
         RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
             validate_row_node_creation(node, bound_variables)?
         }
+        RowUpdate::ReplaceNode(node) => {
+            if let Some(property_map) = &node.property_map {
+                validate_expression(property_map, bound_variables)?;
+            }
+            for property in &node.properties {
+                validate_expression(&property.expression, bound_variables)?;
+            }
+            if let Some(variable) = &node.variable {
+                if !bound_variables.contains(variable) {
+                    return Err(Error::Validation(format!(
+                        "REPLACE target variable `{variable}` is not bound"
+                    )));
+                }
+            } else {
+                return Err(Error::Validation(
+                    "REPLACE requires a node variable".to_owned(),
+                ));
+            }
+        }
         RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern) => {
             validate_row_relationship_creation(pattern, bound_variables)?
+        }
+        RowUpdate::ReplaceRelationship(pattern) => {
+            if pattern.chains.len() != 1 {
+                return Err(Error::Validation(
+                    "REPLACE requires one relationship pattern".to_owned(),
+                ));
+            }
+            for chain in &pattern.chains {
+                for property in &chain.relationship.properties {
+                    validate_expression(&property.expression, bound_variables)?;
+                }
+                if let Some(property_map) = &chain.relationship.property_map {
+                    validate_expression(property_map, bound_variables)?;
+                }
+                let variable = chain.relationship.variable.as_ref().ok_or_else(|| {
+                    Error::Validation(
+                        "REPLACE relationship requires a relationship variable".to_owned(),
+                    )
+                })?;
+                validate_return_variable(variable, bound_variables)?;
+            }
         }
         RowUpdate::DeleteItems { variables, .. } => {
             for variable in variables {

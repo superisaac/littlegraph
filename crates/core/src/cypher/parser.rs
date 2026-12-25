@@ -1313,6 +1313,7 @@ impl QueryBuilder {
                     | Clause::Merge(_)
                     | Clause::Delete(_)
                     | Clause::Foreach(_)
+                    | Clause::Replace(_)
             )
         {
             let previous = self.update.take().expect("preceding update");
@@ -1362,6 +1363,7 @@ impl QueryBuilder {
             Clause::Remove(remove) if self.allow_row_updates => self.push_row_remove(remove),
             Clause::Foreach(foreach) if self.allow_row_updates => self.push_row_foreach(foreach),
             Clause::Merge(merge) if self.allow_row_updates => self.push_row_merge(merge),
+            Clause::Replace(replace) if self.allow_row_updates => self.push_row_replace(replace),
             Clause::Create(_) => Err(Error::UnsupportedWriteQuery("CREATE".to_string())),
             Clause::Insert(_) => Err(Error::UnsupportedWriteQuery("INSERT".to_string())),
             Clause::Replace(_) => Err(Error::UnsupportedWriteQuery("REPLACE".to_string())),
@@ -1779,6 +1781,34 @@ impl QueryBuilder {
         Ok(())
     }
 
+    fn push_row_replace(&mut self, replace: CypherCreateClause) -> Result<()> {
+        let mut updates = Vec::new();
+        for raw in replace.patterns {
+            let pattern = convert_pattern(raw)?;
+            if pattern.chains.is_empty()
+                && pattern.variable.is_none()
+                && pattern.shortest_path.is_none()
+            {
+                updates.push(RowUpdate::ReplaceNode(pattern.start));
+            } else {
+                if pattern.chains.len() != 1
+                    || pattern.chains[0].relationship.variable.is_none()
+                {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "conditional REPLACE supports a node or one bound relationship".to_owned(),
+                    ));
+                }
+                updates.push(RowUpdate::ReplaceRelationship(pattern));
+            }
+        }
+        self.update = Some(match updates.len() {
+            0 => return Err(Error::Validation("REPLACE requires a pattern".to_owned())),
+            1 => updates.pop().expect("one pattern"),
+            _ => RowUpdate::Sequence(updates),
+        });
+        Ok(())
+    }
+
     fn push_row_create(
         &mut self,
         create: CypherCreateClause,
@@ -1884,6 +1914,7 @@ impl QueryBuilder {
                     RowUpdate::CreateNode,
                     RowUpdate::CreateRelationship,
                 )?,
+                Clause::Replace(replace) => self.push_row_replace(replace)?,
                 Clause::Merge(merge) => self.push_row_merge(merge)?,
                 Clause::Foreach(nested) => self.push_row_foreach(nested)?,
                 Clause::Delete(delete) => self.push_row_delete(delete)?,

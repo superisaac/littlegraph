@@ -828,6 +828,82 @@ impl Graph {
                     self.create_row_relationships(row, pattern, params)?;
                 }
             }
+            RowUpdate::ReplaceNode(node) => {
+                let variable = node.variable.clone().ok_or_else(|| {
+                    Error::Validation("REPLACE requires a node variable".to_owned())
+                })?;
+                for row in rows {
+                    self.check_query_control()?;
+                    let old_id = match row.get(&variable) {
+                        Some(Binding::Node(id)) => Some(*id),
+                        Some(Binding::Null) | None => None,
+                        _ => {
+                            return Err(Error::Validation(format!(
+                                "REPLACE variable `{variable}` is not a node"
+                            )))
+                        }
+                    };
+                    let mut properties = self.evaluate_row_properties(
+                        row,
+                        &node.properties,
+                        node.property_map.as_deref(),
+                        params,
+                    )?;
+                    properties.retain(|_, value| !matches!(value, Value::Null));
+                    if let Some(old_id) = old_id {
+                        self.write_storage()?.detach_delete_node(old_id)?;
+                    }
+                    let new_id = self
+                        .write_storage()?
+                        .create_node(node.labels.clone(), properties)?;
+                    row.insert(variable.clone(), Binding::Node(new_id));
+                }
+            }
+            RowUpdate::ReplaceRelationship(pattern) => {
+                let chain = pattern.chains.first().ok_or_else(|| {
+                    Error::Validation("REPLACE requires a relationship pattern".to_owned())
+                })?;
+                let variable = chain.relationship.variable.clone().ok_or_else(|| {
+                    Error::Validation(
+                        "REPLACE relationship requires a relationship variable".to_owned(),
+                    )
+                })?;
+                for row in rows {
+                    self.check_query_control()?;
+                    let relationship_id = match row.get(&variable) {
+                        Some(Binding::Relationship(id)) => *id,
+                        _ => {
+                            return Err(Error::Validation(format!(
+                                "REPLACE variable `{variable}` is not a relationship"
+                            )))
+                        }
+                    };
+                    let old_type = self
+                        .read_storage()
+                        .relationship(relationship_id)
+                        .map(|relationship| relationship.r#type.clone())
+                        .ok_or_else(|| {
+                            Error::Validation("REPLACE relationship no longer exists".to_owned())
+                        })?;
+                    if !chain.relationship.types.is_empty()
+                        && !chain.relationship.types.contains(&old_type)
+                    {
+                        return Err(Error::UnsupportedWriteQuery(
+                            "matched relationship REPLACE cannot change relationship type"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut properties = self.evaluate_row_properties(
+                        row,
+                        &chain.relationship.properties,
+                        chain.relationship.property_map.as_deref(),
+                        params,
+                    )?;
+                    properties.retain(|_, value| !matches!(value, Value::Null));
+                    self.write_storage()?
+                        .replace_relationship_properties(relationship_id, properties)?;
+                }
+            }
             RowUpdate::DeleteItems { variables, detach } => {
                 let mut nodes = BTreeSet::new();
                 let mut relationships = BTreeSet::new();
@@ -3306,6 +3382,63 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(unmatched.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
+    fn conditional_replace_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ReplaceItem {id: 1, name: 'old'})", Params::new())
+            .unwrap();
+        let replaced = graph
+            .query(
+                "CYPHER 25 MATCH (n:ReplaceItem {id: 1}) \
+                 WHEN true THEN REPLACE (n:ReplaceItem {name: 'new'}) \
+                 RETURN n.name AS name, n.id AS id",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            replaced.rows[0].values,
+            [Value::String("new".to_owned()), Value::Null]
+        );
+
+        graph
+            .query("CREATE (:ReplaceNode {name: 'a'})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:ReplaceNode {name: 'b'})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:ReplaceNode {name: 'a'}), (b:ReplaceNode {name: 'b'}) \
+                 CREATE (a)-[:REPLACE_LINK {since: 1}]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let replaced_relationship = graph
+            .query(
+                "CYPHER 25 MATCH (a)-[r:REPLACE_LINK]->(b) \
+                 WHEN true THEN REPLACE (a)-[r:REPLACE_LINK {since: 2}]->(b) \
+                 RETURN r.since AS since",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(replaced_relationship.rows[0].values, [Value::Integer(2)]);
+        let type_change = graph
+            .query(
+                "CYPHER 25 MATCH (a)-[r:REPLACE_LINK]->(b) \
+                 WHEN true THEN REPLACE (a)-[r:OTHER_LINK {since: 2}]->(b) \
+                 RETURN r",
+                Params::new(),
+            )
+            .expect_err("relationship type changes are rejected");
+        assert!(type_change
+            .to_string()
+            .contains("cannot change relationship type"));
     }
 
     #[test]

@@ -289,8 +289,10 @@ pub enum RowUpdate {
     Sequence(Vec<RowUpdate>),
     CreateNode(NodePattern),
     InsertNode(NodePattern),
+    ReplaceNode(NodePattern),
     CreateRelationship(Pattern),
     InsertRelationship(Pattern),
+    ReplaceRelationship(Pattern),
     DeleteItems {
         variables: Vec<String>,
         detach: bool,

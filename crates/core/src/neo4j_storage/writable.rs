@@ -3950,6 +3950,9 @@ impl TransactionalStorage for Neo4jWritableStorage {
                     count_increments.push((-1, global_delta));
                 }
                 for (label_id, increment) in &transaction.node_label_count_deltas {
+                    if *increment == 0 {
+                        continue;
+                    }
                     let label_id = i32::try_from(*label_id).map_err(|_| {
                         Error::UnsupportedWriteQuery(format!(
                             "label token ID {label_id} exceeds counts key range"
@@ -3970,6 +3973,7 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 let relationship_count_deltas = transaction
                     .relationship_count_deltas
                     .iter()
+                    .filter(|(_, delta)| **delta != 0)
                     .map(|(key, delta)| (*key, *delta))
                     .collect::<Vec<_>>();
                 if !count_increments.is_empty() || !relationship_count_deltas.is_empty() {
@@ -3991,17 +3995,20 @@ impl TransactionalStorage for Neo4jWritableStorage {
                 let deltas = transaction
                     .relationship_group_degree_deltas
                     .iter()
+                    .filter(|(_, delta)| **delta != 0)
                     .map(|(key, delta)| (*key, *delta))
                     .collect::<Vec<_>>();
-                let update = super::counts::prepare_relationship_group_degree_changes(
-                    &database_directory.join(RELATIONSHIP_GROUP_DEGREE_STORE),
-                    &deltas,
-                )?;
-                change_set.overwrite(
-                    RELATIONSHIP_GROUP_DEGREE_STORE,
-                    update.root_page_offset,
-                    update.root_page,
-                )?;
+                if !deltas.is_empty() {
+                    let update = super::counts::prepare_relationship_group_degree_changes(
+                        &database_directory.join(RELATIONSHIP_GROUP_DEGREE_STORE),
+                        &deltas,
+                    )?;
+                    change_set.overwrite(
+                        RELATIONSHIP_GROUP_DEGREE_STORE,
+                        update.root_page_offset,
+                        update.root_page,
+                    )?;
+                }
             }
             if transaction.allocated_node_label_records > 0 {
                 let allocation = super::id_generator::allocate_high_ids(
