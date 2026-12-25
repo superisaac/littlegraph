@@ -830,11 +830,11 @@ impl Graph {
                         self.check_query_control()?;
                         let properties =
                             self.evaluate_row_properties(row, &node.properties, params)?;
-                        let id =
-                            self.merge_node_with_properties(node, actions, properties, params)?;
+                        let (id, created) = self.merge_node_with_properties(node, properties)?;
                         if let Some(variable) = &node.variable {
                             row.insert(variable.clone(), Binding::Node(id));
                         }
+                        self.execute_row_merge_actions(row, created, actions, params)?;
                     }
                 }
                 MergeStatement::Relationship {
@@ -2253,10 +2253,8 @@ impl Graph {
     fn merge_node_with_properties(
         &mut self,
         node: &NodePattern,
-        actions: &[MergeAction],
         properties: Properties,
-        params: &Params,
-    ) -> Result<NodeId> {
+    ) -> Result<(NodeId, bool)> {
         let (node_id, created) = match find_merge_node(&self.read_storage(), node, &properties)? {
             Some(node_id) => (node_id, false),
             None => (
@@ -2265,21 +2263,25 @@ impl Graph {
                 true,
             ),
         };
-        if let Some(variable) = node.variable.as_deref() {
-            apply_merge_actions(
-                self.write_storage()?,
-                EntityId::Node(node_id),
-                variable,
-                created,
-                actions,
-                params,
-            )?;
-        } else if !actions.is_empty() {
-            return Err(Error::Validation(
-                "MERGE actions require a pattern variable".to_string(),
-            ));
+        Ok((node_id, created))
+    }
+
+    fn execute_row_merge_actions(
+        &mut self,
+        row: &Row,
+        created: bool,
+        actions: &[MergeAction],
+        params: &Params,
+    ) -> Result<()> {
+        let branch = if created {
+            MergeBranch::OnCreate
+        } else {
+            MergeBranch::OnMatch
+        };
+        for action in actions.iter().filter(|action| action.branch == branch) {
+            self.execute_row_set_items(std::slice::from_ref(row), &action.items, params)?;
         }
-        Ok(node_id)
+        Ok(())
     }
 
     fn execute_merge_node(
@@ -2291,7 +2293,21 @@ impl Graph {
     ) -> Result<QueryResult> {
         let variable = node.variable.clone();
         let properties = create_properties(&self.read_storage(), &node, params)?;
-        let node_id = self.merge_node_with_properties(&node, &actions, properties, params)?;
+        let (node_id, created) = self.merge_node_with_properties(&node, properties)?;
+        if let Some(variable) = variable.as_deref() {
+            apply_merge_actions(
+                self.write_storage()?,
+                EntityId::Node(node_id),
+                variable,
+                created,
+                &actions,
+                params,
+            )?;
+        } else if !actions.is_empty() {
+            return Err(Error::Validation(
+                "MERGE actions require a pattern variable".to_string(),
+            ));
+        }
         let returns = create_returns(&returns, variable.as_deref())?;
         let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
         let row = returns
@@ -5214,6 +5230,24 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
+    fn conditional_merge_node_actions_read_imported_values() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN MERGE (x:RowMerged {id: k}) ON CREATE SET x.v = m.id + k FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH (n:RowMerged) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(8)]);
     }
 
     #[test]
