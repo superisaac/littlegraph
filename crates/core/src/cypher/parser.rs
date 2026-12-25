@@ -2526,11 +2526,6 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             .collect::<Result<BTreeMap<_, _>>>()
             .map(Expression::Map),
         Expr::MapProjection { base, items } => {
-            let Expr::Variable(variable) = *base else {
-                return Err(Error::UnsupportedQueryFeature(
-                    "map projection on a non-variable expression".to_string(),
-                ));
-            };
             let items = items
                 .into_iter()
                 .map(|item| match item {
@@ -2551,8 +2546,51 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Expression::MapProjection { variable, items })
+            match *base {
+                Expr::Variable(variable) => Ok(Expression::MapProjection { variable, items }),
+                base => Ok(Expression::MapProjectionExpression {
+                    base: Box::new(convert_expression(base)?),
+                    items,
+                }),
+            }
         }
+        Expr::Filter {
+            variable,
+            source,
+            predicate,
+        } => {
+            let predicate = predicate
+                .map(|value| convert_predicate(*value).map(Box::new))
+                .transpose()?;
+            Ok(Expression::ListComprehension {
+                variable: variable.clone(),
+                list: Box::new(convert_expression(*source)?),
+                predicate,
+                projection: Box::new(Expression::Operand(Operand::Variable(variable))),
+            })
+        }
+        Expr::Extract {
+            variable,
+            source,
+            projection,
+        } => Ok(Expression::ListComprehension {
+            variable: variable.clone(),
+            list: Box::new(convert_expression(*source)?),
+            predicate: None,
+            projection: Box::new(
+                projection
+                    .map(|value| convert_expression(*value))
+                    .transpose()?
+                    .unwrap_or_else(|| Expression::Operand(Operand::Variable(variable))),
+            ),
+        }),
+        Expr::LabelPredicate {
+            expression,
+            labels,
+        } => Ok(Expression::Predicate(Box::new(Predicate::LabelPredicate {
+            expression: convert_expression(*expression)?,
+            labels,
+        }))),
         Expr::PatternComprehension {
             pattern,
             predicate,
@@ -2577,13 +2615,17 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             expression,
         } => {
             let expression = expression
-                .ok_or_else(|| Error::Parse("REDUCE expression is missing its body".to_string()))?;
+                .map(|value| convert_expression(*value))
+                .transpose()?
+                .unwrap_or_else(|| {
+                    Expression::Operand(Operand::Variable(accumulator.clone()))
+                });
             Ok(Expression::Reduce {
                 accumulator,
                 initial: Box::new(convert_expression(*initial)?),
                 variable,
                 list: Box::new(convert_expression(*source)?),
-                expression: Box::new(convert_expression(*expression)?),
+                expression: Box::new(expression),
             })
         }
         Expr::Subquery {
@@ -2999,6 +3041,32 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 .transpose()?
                 .map(Box::new),
         }),
+        Expr::ComparisonChain {
+            operators,
+            arguments,
+        } => {
+            let mut arguments = arguments.into_iter();
+            let mut left = convert_expression(arguments.next().ok_or_else(|| {
+                Error::Parse("comparison chain requires at least two operands".to_string())
+            })?)?;
+            let mut predicate: Option<Predicate> = None;
+            for (operator, argument) in operators.into_iter().zip(arguments) {
+                let right = convert_expression(argument)?;
+                let comparison = Predicate::Comparison {
+                    left: left.clone(),
+                    operator: comparison_operator(operator)?,
+                    right: right.clone(),
+                };
+                predicate = Some(match predicate {
+                    Some(previous) => Predicate::And(Box::new(previous), Box::new(comparison)),
+                    None => comparison,
+                });
+                left = right;
+            }
+            Ok(Expression::Predicate(Box::new(predicate.ok_or_else(|| {
+                Error::Parse("comparison chain requires at least one operator".to_string())
+            })?)))
+        }
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => Ok(Expression::Predicate(
             Box::new(convert_binary_predicate(op, *lhs, *rhs)?),
         )),
@@ -3011,7 +3079,10 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 CypherBinOp::Mul => Ok(Expression::Multiply(lhs, rhs)),
                 CypherBinOp::Div => Ok(Expression::Divide(lhs, rhs)),
                 CypherBinOp::Mod => Ok(Expression::Modulo(lhs, rhs)),
-                _ => unreachable!(),
+                CypherBinOp::Pow => Ok(Expression::Power(lhs, rhs)),
+                _ => Err(Error::Parse(format!(
+                    "unexpected binary operator `{op:?}` in scalar expression"
+                ))),
             }
         }
         Expr::Unary { op, operand } => match op {
@@ -3059,11 +3130,44 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
         ))),
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Count,
-            ..
-        } => Err(Error::UnsupportedQueryFeature(
-            "COUNT subquery expressions".to_string(),
-        )),
+            clauses,
+        } => Ok(Predicate::Boolean(Expression::CountSubquery(Box::new(
+            build_subquery_expression_query(clauses)?,
+        )))),
         Expr::PatternExpression { pattern } => Ok(Predicate::Pattern(convert_pattern(*pattern)?)),
+        Expr::LabelPredicate {
+            expression,
+            labels,
+        } => Ok(Predicate::LabelPredicate {
+            expression: convert_expression(*expression)?,
+            labels,
+        }),
+        Expr::ComparisonChain {
+            operators,
+            arguments,
+        } => {
+            let mut arguments = arguments.into_iter();
+            let mut left = convert_expression(arguments.next().ok_or_else(|| {
+                Error::Parse("comparison chain requires at least two operands".to_string())
+            })?)?;
+            let mut predicate: Option<Predicate> = None;
+            for (operator, argument) in operators.into_iter().zip(arguments) {
+                let right = convert_expression(argument)?;
+                let comparison = Predicate::Comparison {
+                    left: left.clone(),
+                    operator: comparison_operator(operator)?,
+                    right: right.clone(),
+                };
+                predicate = Some(match predicate {
+                    Some(previous) => Predicate::And(Box::new(previous), Box::new(comparison)),
+                    None => comparison,
+                });
+                left = right;
+            }
+            predicate.ok_or_else(|| {
+                Error::Parse("comparison chain requires at least one operator".to_string())
+            })
+        }
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => {
             convert_binary_predicate(op, *lhs, *rhs)
         }
@@ -3079,6 +3183,22 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
     }
 }
 
+fn comparison_operator(op: CypherBinOp) -> Result<ComparisonOperator> {
+    Ok(match op {
+        CypherBinOp::Eq => ComparisonOperator::Equal,
+        CypherBinOp::Neq => ComparisonOperator::NotEqual,
+        CypherBinOp::Lt => ComparisonOperator::LessThan,
+        CypherBinOp::Lte => ComparisonOperator::LessThanOrEqual,
+        CypherBinOp::Gt => ComparisonOperator::GreaterThan,
+        CypherBinOp::Gte => ComparisonOperator::GreaterThanOrEqual,
+        _ => {
+            return Err(Error::Parse(format!(
+                "operator `{op:?}` cannot form a comparison chain"
+            )))
+        }
+    })
+}
+
 fn convert_binary_predicate(op: CypherBinOp, lhs: Expr, rhs: Expr) -> Result<Predicate> {
     match op {
         CypherBinOp::And => Ok(Predicate::And(
@@ -3089,6 +3209,15 @@ fn convert_binary_predicate(op: CypherBinOp, lhs: Expr, rhs: Expr) -> Result<Pre
             Box::new(convert_predicate(lhs)?),
             Box::new(convert_predicate(rhs)?),
         )),
+        CypherBinOp::Xor => Ok(Predicate::Xor(
+            Box::new(convert_predicate(lhs)?),
+            Box::new(convert_predicate(rhs)?),
+        )),
+        CypherBinOp::RegexMatch => Ok(Predicate::StringMatch {
+            left: convert_expression(lhs)?,
+            operator: StringOperator::Regex,
+            right: convert_expression(rhs)?,
+        }),
         CypherBinOp::In => Ok(Predicate::In {
             item: convert_expression(lhs)?,
             list: convert_expression(rhs)?,
@@ -3153,6 +3282,8 @@ fn is_predicate_binary(op: CypherBinOp) -> bool {
             | CypherBinOp::Gte
             | CypherBinOp::And
             | CypherBinOp::Or
+            | CypherBinOp::Xor
+            | CypherBinOp::RegexMatch
             | CypherBinOp::In
             | CypherBinOp::StartsWith
             | CypherBinOp::EndsWith

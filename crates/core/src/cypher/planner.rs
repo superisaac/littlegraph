@@ -1569,7 +1569,8 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
         | crate::cypher::ast::Expression::Subtract(left, right)
         | crate::cypher::ast::Expression::Multiply(left, right)
         | crate::cypher::ast::Expression::Divide(left, right)
-        | crate::cypher::ast::Expression::Modulo(left, right) => {
+        | crate::cypher::ast::Expression::Modulo(left, right)
+        | crate::cypher::ast::Expression::Power(left, right) => {
             validate_static_expression(left)?;
             validate_static_expression(right)
         }
@@ -1688,9 +1689,12 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
             }
             Ok(())
         }
-        crate::cypher::ast::Expression::MapProjection { .. } => Err(Error::Validation(
-            "row count expressions cannot depend on map projections".to_string(),
-        )),
+        crate::cypher::ast::Expression::MapProjection { .. }
+        | crate::cypher::ast::Expression::MapProjectionExpression { .. } => {
+            Err(Error::Validation(
+                "row count expressions cannot depend on map projections".to_string(),
+            ))
+        }
         crate::cypher::ast::Expression::Coalesce(items) => {
             for item in items {
                 validate_static_expression(item)?;
@@ -1747,6 +1751,7 @@ fn validate_conditional_predicate(expression: &Expression) -> Result<()> {
         ) | Expression::List(_)
             | Expression::Map(_)
             | Expression::MapProjection { .. }
+            | Expression::MapProjectionExpression { .. }
             | Expression::ListComprehension { .. }
             | Expression::PatternComprehension { .. }
             | Expression::Range { .. }
@@ -1755,6 +1760,7 @@ fn validate_conditional_predicate(expression: &Expression) -> Result<()> {
             | Expression::Multiply(_, _)
             | Expression::Divide(_, _)
             | Expression::Modulo(_, _)
+            | Expression::Power(_, _)
             | Expression::CountSubquery(_)
     );
     if definitely_non_boolean {
@@ -2063,6 +2069,13 @@ fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> Stri
                 scalar_expression_column(right)
             )
         }
+        crate::cypher::ast::Expression::Power(left, right) => {
+            format!(
+                "{} ^ {}",
+                scalar_expression_column(left),
+                scalar_expression_column(right)
+            )
+        }
         crate::cypher::ast::Expression::List(items) => {
             let items = items
                 .iter()
@@ -2093,6 +2106,21 @@ fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> Stri
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{variable} {{ {items} }}")
+        }
+        crate::cypher::ast::Expression::MapProjectionExpression { base, items } => {
+            let items = items
+                .iter()
+                .map(|item| match item {
+                    crate::cypher::ast::MapProjectionItem::AllProperties => ".*".to_string(),
+                    crate::cypher::ast::MapProjectionItem::Property(key) => format!(".{key}"),
+                    crate::cypher::ast::MapProjectionItem::Variable(variable) => variable.clone(),
+                    crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                        format!("{key}: {}", scalar_expression_column(expression))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} {{ {items} }}", scalar_expression_column(base))
         }
         crate::cypher::ast::Expression::PatternComprehension { projection, .. } => {
             format!("[pattern | {}]", scalar_expression_column(projection))
@@ -2460,6 +2488,9 @@ fn validate_predicate(predicate: &Predicate, bound_variables: &[String]) -> Resu
         Predicate::IsNull(expression) | Predicate::IsNotNull(expression) => {
             validate_expression(expression, bound_variables)
         }
+        Predicate::LabelPredicate { expression, .. } => {
+            validate_expression(expression, bound_variables)
+        }
         Predicate::Exists(operand) => validate_operand(operand, bound_variables),
         Predicate::ExistsSubquery(query) => validate_subquery_expression(query, bound_variables),
         Predicate::Boolean(expression) => validate_expression(expression, bound_variables),
@@ -2532,7 +2563,8 @@ fn validate_expression(
         crate::cypher::ast::Expression::Subtract(left, right)
         | crate::cypher::ast::Expression::Multiply(left, right)
         | crate::cypher::ast::Expression::Divide(left, right)
-        | crate::cypher::ast::Expression::Modulo(left, right) => {
+        | crate::cypher::ast::Expression::Modulo(left, right)
+        | crate::cypher::ast::Expression::Power(left, right) => {
             validate_expression(left, bound_variables)?;
             validate_expression(right, bound_variables)
         }
@@ -2720,6 +2752,22 @@ fn validate_expression(
         }
         crate::cypher::ast::Expression::MapProjection { variable, items } => {
             validate_return_variable(variable, bound_variables)?;
+            for item in items {
+                match item {
+                    crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                        validate_return_variable(variable, bound_variables)?;
+                    }
+                    crate::cypher::ast::MapProjectionItem::Expression { expression, .. } => {
+                        validate_expression(expression, bound_variables)?;
+                    }
+                    crate::cypher::ast::MapProjectionItem::AllProperties
+                    | crate::cypher::ast::MapProjectionItem::Property(_) => {}
+                }
+            }
+            Ok(())
+        }
+        crate::cypher::ast::Expression::MapProjectionExpression { base, items } => {
+            validate_expression(base, bound_variables)?;
             for item in items {
                 match item {
                     crate::cypher::ast::MapProjectionItem::Variable(variable) => {

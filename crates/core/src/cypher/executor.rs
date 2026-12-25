@@ -1963,6 +1963,9 @@ fn validate_predicate_parameter_refs(predicate: &Predicate, params: &Params) -> 
         Predicate::IsNull(expression) | Predicate::IsNotNull(expression) => {
             validate_expression_parameter_refs(expression, params)
         }
+        Predicate::LabelPredicate { expression, .. } => {
+            validate_expression_parameter_refs(expression, params)
+        }
         Predicate::Exists(operand) => validate_operand_parameter_refs(operand, params),
         Predicate::ExistsSubquery(_) => Ok(()),
         Predicate::Boolean(expression) => validate_expression_parameter_refs(expression, params),
@@ -1994,7 +1997,8 @@ fn validate_expression_parameter_refs(expression: &Expression, params: &Params) 
         | Expression::Subtract(left, right)
         | Expression::Multiply(left, right)
         | Expression::Divide(left, right)
-        | Expression::Modulo(left, right) => {
+        | Expression::Modulo(left, right)
+        | Expression::Power(left, right) => {
             validate_expression_parameter_refs(left, params)?;
             validate_expression_parameter_refs(right, params)
         }
@@ -2108,6 +2112,15 @@ fn validate_expression_parameter_refs(expression: &Expression, params: &Params) 
             Ok(())
         }
         Expression::MapProjection { items, .. } => {
+            for item in items {
+                if let crate::cypher::ast::MapProjectionItem::Expression { expression, .. } = item {
+                    validate_expression_parameter_refs(expression, params)?;
+                }
+            }
+            Ok(())
+        }
+        Expression::MapProjectionExpression { base, items } => {
+            validate_expression_parameter_refs(base, params)?;
             for item in items {
                 if let crate::cypher::ast::MapProjectionItem::Expression { expression, .. } = item {
                     validate_expression_parameter_refs(expression, params)?;
@@ -2575,6 +2588,11 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
             let right = evaluate_expression(right, params)?;
             evaluate_arithmetic_values(&left, &right, ArithmeticOperator::Modulo)
         }
+        Expression::Power(left, right) => {
+            let left = evaluate_expression(left, params)?;
+            let right = evaluate_expression(right, params)?;
+            evaluate_arithmetic_values(&left, &right, ArithmeticOperator::Power)
+        }
         Expression::List(items) => items
             .iter()
             .map(|item| evaluate_expression(item, params))
@@ -2587,7 +2605,8 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
             })
             .collect::<Result<BTreeMap<_, _>>>()
             .map(Value::Map),
-        Expression::MapProjection { .. } => Err(Error::UnsupportedQueryFeature(
+        Expression::MapProjection { .. }
+        | Expression::MapProjectionExpression { .. } => Err(Error::UnsupportedQueryFeature(
             "map projection requires a matched row".to_string(),
         )),
         Expression::PatternComprehension { .. } => Err(Error::UnsupportedQueryFeature(
@@ -2875,6 +2894,9 @@ fn evaluate_static_predicate(predicate: &Predicate, params: &Params) -> Result<b
         Predicate::IsNotNull(expression) => {
             Ok(evaluate_expression(expression, params)? != Value::Null)
         }
+        Predicate::LabelPredicate { expression, labels } => {
+            evaluate_label_predicate_value(evaluate_expression(expression, params)?, labels)
+        }
         Predicate::Boolean(expression) => match evaluate_expression(expression, params)? {
             Value::Boolean(value) => Ok(value),
             Value::Null => Ok(false),
@@ -2949,6 +2971,11 @@ pub(crate) fn evaluate_row_expression(
             let right = evaluate_row_expression(storage, row, right, params)?;
             evaluate_arithmetic_values(&left, &right, ArithmeticOperator::Modulo)
         }
+        Expression::Power(left, right) => {
+            let left = evaluate_row_expression(storage, row, left, params)?;
+            let right = evaluate_row_expression(storage, row, right, params)?;
+            evaluate_arithmetic_values(&left, &right, ArithmeticOperator::Power)
+        }
         Expression::List(items) => items
             .iter()
             .map(|item| evaluate_row_expression(storage, row, item, params))
@@ -2964,6 +2991,10 @@ pub(crate) fn evaluate_row_expression(
             .map(Value::Map),
         Expression::MapProjection { variable, items } => {
             evaluate_map_projection_value(storage, row, variable, items, params)
+        }
+        Expression::MapProjectionExpression { base, items } => {
+            let value = evaluate_row_expression(storage, row, base, params)?;
+            evaluate_map_projection_from_value(storage, row, value, items, params)
         }
         Expression::Coalesce(items) => {
             for item in items {
@@ -3467,31 +3498,49 @@ fn evaluate_range_value(
 }
 
 fn evaluate_list_index_value(value: Value, index: Value) -> Result<Value> {
+    evaluate_subscript_value(value, index)
+}
+
+fn evaluate_subscript_value(value: Value, index: Value) -> Result<Value> {
     if matches!(value, Value::Null) || matches!(index, Value::Null) {
         return Ok(Value::Null);
     }
 
-    let Value::List(values) = value else {
-        return Err(Error::Validation(
-            "list index expression requires a list value".to_string(),
-        ));
-    };
-    let Value::Integer(index) = index else {
-        return Err(Error::Validation(
+    match (value, index) {
+        (Value::List(values), Value::Integer(index)) => {
+            let index = if index < 0 {
+                values.len() as i64 + index
+            } else {
+                index
+            };
+            if index < 0 {
+                return Ok(Value::Null);
+            }
+            Ok(values.get(index as usize).cloned().unwrap_or(Value::Null))
+        }
+        (Value::Map(values), Value::String(key)) => {
+            Ok(values.get(&key).cloned().unwrap_or(Value::Null))
+        }
+        (Value::Node(node), Value::String(key)) => {
+            Ok(node.properties.get(&key).cloned().unwrap_or(Value::Null))
+        }
+        (Value::Relationship(relationship), Value::String(key)) => Ok(relationship
+            .properties
+            .get(&key)
+            .cloned()
+            .unwrap_or(Value::Null)),
+        (Value::List(_), _) => Err(Error::Validation(
             "list index expression requires an integer index".to_string(),
-        ));
-    };
-
-    let index = if index < 0 {
-        values.len() as i64 + index
-    } else {
-        index
-    };
-    if index < 0 {
-        return Ok(Value::Null);
+        )),
+        (Value::Map(_), _) | (Value::Node(_), _) | (Value::Relationship(_), _) => {
+            Err(Error::Validation(
+                "property lookup requires a string key".to_string(),
+            ))
+        }
+        _ => Err(Error::Validation(
+            "subscript expression requires a list, map, node, or relationship".to_string(),
+        )),
     }
-
-    Ok(values.get(index as usize).cloned().unwrap_or(Value::Null))
 }
 
 fn evaluate_list_slice_value(
@@ -3955,6 +4004,7 @@ enum ArithmeticOperator {
     Multiply,
     Divide,
     Modulo,
+    Power,
 }
 
 fn evaluate_arithmetic_values(
@@ -3998,6 +4048,13 @@ fn evaluate_arithmetic_values(
         (Value::Integer(left), Value::Integer(right), ArithmeticOperator::Modulo) => {
             Ok(Value::Integer(left % right))
         }
+        (Value::Integer(left), Value::Integer(right), ArithmeticOperator::Power)
+            if *right >= 0 && u32::try_from(*right).is_ok() =>
+        {
+            left.checked_pow(*right as u32).map(Value::Integer).ok_or_else(|| {
+                Error::Execution("integer exponentiation result exceeds i64 range".to_string())
+            })
+        }
         (Value::Integer(left), Value::Float(right), operator) => {
             evaluate_float_arithmetic(*left as f64, *right, operator)
         }
@@ -4026,6 +4083,7 @@ fn evaluate_float_arithmetic(left: f64, right: f64, operator: ArithmeticOperator
             Err(Error::Validation("modulo by zero".to_string()))
         }
         ArithmeticOperator::Modulo => Ok(Value::Float(left % right)),
+        ArithmeticOperator::Power => Ok(Value::Float(left.powf(right))),
     }
 }
 
@@ -4074,6 +4132,10 @@ fn evaluate_predicate(
         Predicate::IsNotNull(expression) => {
             Ok(evaluate_row_expression(storage, row, expression, params)? != Value::Null)
         }
+        Predicate::LabelPredicate { expression, labels } => evaluate_label_predicate_value(
+            evaluate_row_expression(storage, row, expression, params)?,
+            labels,
+        ),
         Predicate::Exists(operand) => {
             Ok(evaluate_operand(storage, row, operand, params)? != Value::Null)
         }
@@ -4322,6 +4384,10 @@ fn evaluate_row_predicate_with_local(
         Predicate::IsNotNull(expression) => Ok(evaluate_row_expression_with_local(
             storage, row, expression, variable, value, params,
         )? != Value::Null),
+        Predicate::LabelPredicate { expression, labels } => evaluate_label_predicate_value(
+            evaluate_row_expression_with_local(storage, row, expression, variable, value, params)?,
+            labels,
+        ),
         Predicate::Exists(operand) => Ok(evaluate_row_operand_with_local(
             storage, row, operand, variable, value, params,
         )? != Value::Null),
@@ -4415,6 +4481,10 @@ fn evaluate_predicate_with_local(
         Predicate::IsNotNull(expression) => {
             Ok(evaluate_expression_with_local(expression, variable, value, params)? != Value::Null)
         }
+        Predicate::LabelPredicate { expression, labels } => evaluate_label_predicate_value(
+            evaluate_expression_with_local(expression, variable, value, params)?,
+            labels,
+        ),
         Predicate::Exists(operand) => {
             Ok(evaluate_operand_with_local(operand, variable, value, params)? != Value::Null)
         }
@@ -4430,6 +4500,16 @@ fn evaluate_predicate_with_local(
                 )),
             }
         }
+    }
+}
+
+fn evaluate_label_predicate_value(value: Value, labels: &[String]) -> Result<bool> {
+    match value {
+        Value::Node(node) => Ok(labels.iter().all(|label| node.labels.contains(label))),
+        Value::Null => Ok(false),
+        _ => Err(Error::Validation(
+            "label predicate requires a node value".to_string(),
+        )),
     }
 }
 
@@ -4467,12 +4547,8 @@ fn evaluate_operand(
         Operand::Property { variable, key } => property_value(storage, row, variable, key),
         Operand::DynamicProperty { variable, key } => {
             let key = evaluate_row_expression(storage, row, key, params)?;
-            let Value::String(key) = key else {
-                return Err(Error::Validation(
-                    "dynamic property keys must evaluate to strings".to_string(),
-                ));
-            };
-            property_value(storage, row, variable, &key)
+            let value = binding_value(storage, row, variable)?;
+            evaluate_subscript_value(value, key)
         }
         Operand::Variable(variable) => binding_value(storage, row, variable),
     }
@@ -6114,6 +6190,45 @@ fn evaluate_map_projection_value(
     Ok(Value::Map(values))
 }
 
+fn evaluate_map_projection_from_value(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    value: Value,
+    items: &[crate::cypher::ast::MapProjectionItem],
+    params: &Params,
+) -> Result<Value> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let binding = Binding::Value(value);
+    let mut values = BTreeMap::new();
+    for item in items {
+        match item {
+            crate::cypher::ast::MapProjectionItem::AllProperties => {
+                values.extend(binding_properties(storage, &binding)?);
+            }
+            crate::cypher::ast::MapProjectionItem::Property(key) => {
+                values.insert(key.clone(), binding_property_value(storage, &binding, key)?);
+            }
+            crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                let binding = row.get(variable).ok_or_else(|| {
+                    Error::Execution(format!(
+                        "map projection variable selector `{variable}` is not bound in the current row"
+                    ))
+                })?;
+                values.insert(variable.clone(), binding_entity_value(storage, binding)?);
+            }
+            crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                values.insert(
+                    key.clone(),
+                    evaluate_row_expression(storage, row, expression, params)?,
+                );
+            }
+        }
+    }
+    Ok(Value::Map(values))
+}
+
 fn binding_properties(
     storage: &dyn StorageInterface,
     binding: &Binding,
@@ -6130,6 +6245,10 @@ fn binding_properties(
             "map projection requires a node or relationship variable".to_string(),
         )),
         Binding::Value(Value::Map(values)) => Ok(values.clone()),
+        Binding::Value(Value::Node(node)) => Ok(node.properties.clone()),
+        Binding::Value(Value::Relationship(relationship)) => {
+            Ok(relationship.properties.clone())
+        }
         Binding::Value(_) => Err(Error::Validation(
             "map projection requires a node, relationship, or map variable".to_string(),
         )),
@@ -6310,6 +6429,14 @@ fn binding_property_value(
         Binding::Value(Value::Map(values)) => {
             Ok(values.get(property).cloned().unwrap_or(Value::Null))
         }
+        Binding::Value(Value::Node(node)) => {
+            Ok(node.properties.get(property).cloned().unwrap_or(Value::Null))
+        }
+        Binding::Value(Value::Relationship(relationship)) => Ok(relationship
+            .properties
+            .get(property)
+            .cloned()
+            .unwrap_or(Value::Null)),
         Binding::Value(_) => Ok(Value::Null),
     }
 }
@@ -6455,6 +6582,13 @@ fn scalar_expression_column(expression: &Expression) -> String {
                 scalar_expression_column(right)
             )
         }
+        Expression::Power(left, right) => {
+            format!(
+                "{} ^ {}",
+                scalar_expression_column(left),
+                scalar_expression_column(right)
+            )
+        }
         Expression::List(items) => {
             let items = items
                 .iter()
@@ -6485,6 +6619,21 @@ fn scalar_expression_column(expression: &Expression) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{variable} {{ {items} }}")
+        }
+        Expression::MapProjectionExpression { base, items } => {
+            let items = items
+                .iter()
+                .map(|item| match item {
+                    crate::cypher::ast::MapProjectionItem::AllProperties => ".*".to_string(),
+                    crate::cypher::ast::MapProjectionItem::Property(key) => format!(".{key}"),
+                    crate::cypher::ast::MapProjectionItem::Variable(variable) => variable.clone(),
+                    crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                        format!("{key}: {}", scalar_expression_column(expression))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} {{ {items} }}", scalar_expression_column(base))
         }
         Expression::PatternComprehension { projection, .. } => {
             format!("[pattern | {}]", scalar_expression_column(projection))

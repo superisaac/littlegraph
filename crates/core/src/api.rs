@@ -3146,6 +3146,77 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn cypher25_operator_and_collection_expressions_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:ExprOp {name: 'Alice', score: 3})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:ExprOp {name: 'Bob', score: 1})", Params::new())
+            .unwrap();
+
+        let result = graph
+            .query(
+                "MATCH (n:ExprOp {name: 'Alice'}) RETURN \
+                 2 ^ 3 ^ 2 AS pow_value, \
+                 n.name =~ 'A.*' AS regex_value, \
+                 true XOR false AS xor_value, \
+                 0 < n.score < 5 AS chain_value, \
+                 n:ExprOp AS is_label, \
+                 FILTER(x IN [1, 2, 3, 4] WHERE x % 2 = 0) AS filtered, \
+                 EXTRACT(x IN [1, 2, 3] | x * 2) AS extracted, \
+                 REDUCE(total = 0, x IN [1, 2, 3] | total + x) AS total, \
+                 {a: 1, b: 2}['a'] AS map_value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [
+                Value::Integer(512),
+                Value::Boolean(true),
+                Value::Boolean(true),
+                Value::Boolean(true),
+                Value::Boolean(true),
+                Value::List(vec![Value::Integer(2), Value::Integer(4)]),
+                Value::List(vec![
+                    Value::Integer(2),
+                    Value::Integer(4),
+                    Value::Integer(6)
+                ]),
+                Value::Integer(6),
+                Value::Integer(1),
+            ]
+        );
+
+        let labels = graph
+            .query(
+                "MATCH (n:ExprOp) WHERE n:ExprOp AND NOT n:Missing RETURN count(n) AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(labels.rows[0].values[0], Value::Integer(2));
+
+        let dynamic = graph
+            .query(
+                "WITH [10, 20, 30] AS xs, {answer: 42} AS m RETURN xs[1] AS list_value, m['answer'] AS map_value, m.answer AS property_value",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            dynamic.rows[0].values,
+            [
+                Value::Integer(20),
+                Value::Integer(42),
+                Value::Integer(42)
+            ]
+        );
+    }
+
+    #[test]
     fn wildcard_projections_execute_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -9025,7 +9096,8 @@ fn collect_expression_variables_inner(expression: &Expression, variables: &mut B
         | Expression::Subtract(left, right)
         | Expression::Multiply(left, right)
         | Expression::Divide(left, right)
-        | Expression::Modulo(left, right) => {
+        | Expression::Modulo(left, right)
+        | Expression::Power(left, right) => {
             collect_expression_variables_inner(left, variables);
             collect_expression_variables_inner(right, variables);
         }
@@ -9044,6 +9116,14 @@ fn collect_expression_variables_inner(expression: &Expression, variables: &mut B
             items,
         } => {
             variables.insert(projection_variable.clone());
+            for item in items {
+                if let crate::cypher::ast::MapProjectionItem::Expression { expression, .. } = item {
+                    collect_expression_variables_inner(expression, variables);
+                }
+            }
+        }
+        Expression::MapProjectionExpression { base, items } => {
+            collect_expression_variables_inner(base, variables);
             for item in items {
                 if let crate::cypher::ast::MapProjectionItem::Expression { expression, .. } = item {
                     collect_expression_variables_inner(expression, variables);
@@ -9250,6 +9330,9 @@ fn collect_predicate_variables(predicate: &Predicate, variables: &mut BTreeSet<S
         Predicate::IsNull(expression) | Predicate::IsNotNull(expression) => {
             collect_expression_variables_inner(expression, variables)
         }
+        Predicate::LabelPredicate { expression, .. } => {
+            collect_expression_variables_inner(expression, variables)
+        }
         Predicate::Boolean(expression) => collect_expression_variables_inner(expression, variables),
         Predicate::Exists(operand) => collect_operand_variables(operand, variables),
         Predicate::ExistsSubquery(_) => {}
@@ -9339,6 +9422,10 @@ fn substitute_expression_value(
             Box::new(substitute_expression_value(left, variable, value)),
             Box::new(substitute_expression_value(right, variable, value)),
         ),
+        Expression::Power(left, right) => Expression::Power(
+            Box::new(substitute_expression_value(left, variable, value)),
+            Box::new(substitute_expression_value(right, variable, value)),
+        ),
         Expression::List(items) => Expression::List(
             items
                 .iter()
@@ -9361,6 +9448,29 @@ fn substitute_expression_value(
             items,
         } => Expression::MapProjection {
             variable: projection_variable.clone(),
+            items: items
+                .iter()
+                .map(|item| match item {
+                    crate::cypher::ast::MapProjectionItem::AllProperties => {
+                        crate::cypher::ast::MapProjectionItem::AllProperties
+                    }
+                    crate::cypher::ast::MapProjectionItem::Property(key) => {
+                        crate::cypher::ast::MapProjectionItem::Property(key.clone())
+                    }
+                    crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                        crate::cypher::ast::MapProjectionItem::Variable(variable.clone())
+                    }
+                    crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                        crate::cypher::ast::MapProjectionItem::Expression {
+                            key: key.clone(),
+                            expression: substitute_expression_value(expression, variable, value),
+                        }
+                    }
+                })
+                .collect(),
+        },
+        Expression::MapProjectionExpression { base, items } => Expression::MapProjectionExpression {
+            base: Box::new(substitute_expression_value(base, variable, value)),
             items: items
                 .iter()
                 .map(|item| match item {
@@ -9730,6 +9840,10 @@ fn substitute_predicate_value(predicate: &Predicate, variable: &str, value: &Val
         Predicate::IsNotNull(expression) => {
             Predicate::IsNotNull(substitute_expression_value(expression, variable, value))
         }
+        Predicate::LabelPredicate { expression, labels } => Predicate::LabelPredicate {
+            expression: substitute_expression_value(expression, variable, value),
+            labels: labels.clone(),
+        },
         Predicate::Exists(operand) => {
             Predicate::Exists(substitute_operand_value(operand, variable, value))
         }
@@ -10227,6 +10341,12 @@ fn evaluate_write_expression(expression: &Expression, params: &Params) -> Result
             WriteArithmeticOperator::Modulo,
             params,
         ),
+        Expression::Power(left, right) => evaluate_write_arithmetic_expression(
+            left,
+            right,
+            WriteArithmeticOperator::Power,
+            params,
+        ),
         Expression::ToLower(expression) => evaluate_write_string_case_value(
             evaluate_write_expression(expression, params)?,
             WriteStringCaseFunction::Lower,
@@ -10530,6 +10650,16 @@ fn evaluate_contextless_write_predicate(predicate: &Predicate, params: &Params) 
         Predicate::IsNotNull(expression) => {
             Ok(evaluate_write_expression(expression, params)? != Value::Null)
         }
+        Predicate::LabelPredicate { expression, labels } => {
+            let value = evaluate_write_expression(expression, params)?;
+            match value {
+                Value::Node(node) => Ok(labels.iter().all(|label| node.labels.contains(label))),
+                Value::Null => Ok(false),
+                _ => Err(Error::Validation(
+                    "label predicate requires a node value".to_string(),
+                )),
+            }
+        }
         Predicate::Exists(operand) => {
             Ok(evaluate_contextless_write_operand(operand, params)? != Value::Null)
         }
@@ -10617,6 +10747,14 @@ fn evaluate_write_expression_with_entities(
             left,
             right,
             WriteArithmeticOperator::Modulo,
+            params,
+        ),
+        Expression::Power(left, right) => evaluate_write_arithmetic_expression_with_entities(
+            storage,
+            ids,
+            left,
+            right,
+            WriteArithmeticOperator::Power,
             params,
         ),
         Expression::ToLower(expression) => evaluate_write_string_case_value(
@@ -10849,6 +10987,41 @@ fn evaluate_write_expression_with_entities(
             .map(Value::Map),
         Expression::MapProjection { variable, items } => {
             evaluate_write_map_projection(storage, ids, variable, items, params)
+        }
+        Expression::MapProjectionExpression { base, items } => {
+            let value = evaluate_write_expression_with_entities(storage, ids, base, params)?;
+            let Value::Map(mut values) = value else {
+                return Err(Error::Validation(
+                    "map projection requires a map, node, or relationship value".to_string(),
+                ));
+            };
+            for item in items {
+                match item {
+                    crate::cypher::ast::MapProjectionItem::AllProperties => {}
+                    crate::cypher::ast::MapProjectionItem::Property(key) => {
+                        values.insert(
+                            key.clone(),
+                            values.get(key).cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                    crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                        let value = evaluate_write_operand(
+                            storage,
+                            ids,
+                            &Operand::Variable(variable.clone()),
+                            params,
+                        )?;
+                        values.insert(variable.clone(), value);
+                    }
+                    crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                        let value = evaluate_write_expression_with_entities(
+                            storage, ids, expression, params,
+                        )?;
+                        values.insert(key.clone(), value);
+                    }
+                }
+            }
+            Ok(Value::Map(values))
         }
         Expression::PatternComprehension {
             pattern,
@@ -11355,6 +11528,16 @@ fn evaluate_write_predicate(
         Predicate::IsNotNull(expression) => Ok(evaluate_write_expression_with_entities(
             storage, ids, expression, params,
         )? != Value::Null),
+        Predicate::LabelPredicate { expression, labels } => {
+            let value = evaluate_write_expression_with_entities(storage, ids, expression, params)?;
+            match value {
+                Value::Node(node) => Ok(labels.iter().all(|label| node.labels.contains(label))),
+                Value::Null => Ok(false),
+                _ => Err(Error::Validation(
+                    "label predicate requires a node value".to_string(),
+                )),
+            }
+        }
         Predicate::Exists(operand) => {
             Ok(evaluate_write_operand(storage, ids, operand, params)? != Value::Null)
         }
@@ -11590,6 +11773,7 @@ enum WriteArithmeticOperator {
     Multiply,
     Divide,
     Modulo,
+    Power,
 }
 
 #[derive(Clone, Copy)]
@@ -12462,6 +12646,13 @@ fn evaluate_write_arithmetic_values(
         (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Modulo) => {
             Ok(Value::Integer(left % right))
         }
+        (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Power)
+            if *right >= 0 && u32::try_from(*right).is_ok() =>
+        {
+            left.checked_pow(*right as u32).map(Value::Integer).ok_or_else(|| {
+                Error::Execution("integer exponentiation result exceeds i64 range".to_string())
+            })
+        }
         (Value::Integer(left), Value::Float(right), operator) => {
             evaluate_write_float_arithmetic(*left as f64, *right, operator)
         }
@@ -12494,6 +12685,7 @@ fn evaluate_write_float_arithmetic(
             Err(Error::Validation("modulo by zero".to_string()))
         }
         WriteArithmeticOperator::Modulo => Ok(Value::Float(left % right)),
+        WriteArithmeticOperator::Power => Ok(Value::Float(left.powf(right))),
     }
 }
 

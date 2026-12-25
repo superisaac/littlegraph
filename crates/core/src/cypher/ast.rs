@@ -561,10 +561,15 @@ pub enum Expression {
     Multiply(Box<Expression>, Box<Expression>),
     Divide(Box<Expression>, Box<Expression>),
     Modulo(Box<Expression>, Box<Expression>),
+    Power(Box<Expression>, Box<Expression>),
     List(Vec<Expression>),
     Map(BTreeMap<String, Expression>),
     MapProjection {
         variable: String,
+        items: Vec<MapProjectionItem>,
+    },
+    MapProjectionExpression {
+        base: Box<Expression>,
         items: Vec<MapProjectionItem>,
     },
     Coalesce(Vec<Expression>),
@@ -779,6 +784,10 @@ pub enum Predicate {
     Pattern(Pattern),
     IsNull(Expression),
     IsNotNull(Expression),
+    LabelPredicate {
+        expression: Expression,
+        labels: Vec<String>,
+    },
     Exists(Operand),
     ExistsSubquery(Box<Query>),
     Boolean(Expression),
