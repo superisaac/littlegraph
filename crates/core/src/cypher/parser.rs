@@ -1701,12 +1701,10 @@ impl QueryBuilder {
         let mut updates = Vec::new();
         for raw in create.patterns {
             let pattern = convert_pattern(raw)?;
-            if pattern.chains.is_empty() {
-                if pattern.variable.is_some() || pattern.shortest_path.is_some() {
-                    return Err(Error::UnsupportedWriteQuery(
-                        "conditional CREATE supports an unnamed node pattern".to_owned(),
-                    ));
-                }
+            if pattern.chains.is_empty()
+                && pattern.variable.is_none()
+                && pattern.shortest_path.is_none()
+            {
                 updates.push(node_update(pattern.start));
             } else {
                 updates.push(relationship_update(pattern));
