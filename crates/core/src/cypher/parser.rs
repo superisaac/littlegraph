@@ -138,6 +138,20 @@ fn quantified_range(quantifier: &str) -> Result<String> {
     })
 }
 
+fn quantified_edge(input: &str, details: Option<regex::Match<'_>>, range: &str) -> Result<String> {
+    let Some(part) = details else {
+        return Ok(format!("[*{range}]"));
+    };
+    let split = part.as_str().find('{').unwrap_or(part.len());
+    if part.as_str()[..split].contains('*') {
+        return Err(Error::Validation(
+            "relationship cannot have two quantifiers".to_owned(),
+        ));
+    }
+    let (head, map) = input[part.range()].split_at(split);
+    Ok(format!("[{head}*{range} {map}]"))
+}
+
 fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
     static POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(\)\s*(?:<-|-))\s*(?:\[([^\]]*)\]\s*)?(->|-)\s*(\{[^}]*\}|[+*])\s*\(")
@@ -159,19 +173,10 @@ fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
                 "a quantified relationship cannot point both ways".into(),
             ));
         }
-        if details.is_some_and(|part| part.as_str().contains('*')) {
-            return Err(Error::Validation(
-                "relationship cannot have two quantifiers".to_owned(),
-            ));
-        }
         let range = quantified_range(&captures[4])?;
         output.push_str(&input[offset..left.end()]);
-        let detail = details.map_or("", |part| &input[part.range()]);
-        let properties = details
-            .and_then(|part| part.as_str().find('{'))
-            .unwrap_or(detail.len());
-        let (head, map) = detail.split_at(properties);
-        output.push_str(&format!("[{head}*{range} {map}]{right}"));
+        let edge = quantified_edge(input, details, &range)?;
+        output.push_str(&format!("{edge}{right}"));
         offset = whole.end() - 1;
     }
     if offset == 0 {
@@ -204,7 +209,7 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
         };
         let start = capture(1);
         let left = capture(2);
-        let relationship = capture(3);
+
         let right = capture(4);
         let end = capture(5);
         let quantifier = captures
@@ -223,10 +228,8 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
                 ))
             }
         };
-        let replacement = format!(
-            "({start}){}[{relationship}*{range}]{}({end})",
-            direction.0, direction.1
-        );
+        let edge = quantified_edge(input, captures.get(3), &range)?;
+        let replacement = format!("({start}){}{edge}{}({end})", direction.0, direction.1);
         output.push_str(&input[copied_until..whole.start()]);
         output.push_str(&replacement);
         copied_until = whole.end();
