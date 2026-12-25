@@ -276,11 +276,25 @@ pub(crate) fn evaluate_plan_rows(
     params: &Params,
     initial_rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
-    let match_clauses = validate_row_inputs(storage, plan, params)?;
-    let rows = evaluate_initial_inputs(storage, plan, params, initial_rows, match_clauses)?;
+    let rows = evaluate_initial_inputs(storage, plan, params, initial_rows)?;
+    let rows = apply_read_calls(storage, params, rows, &plan.procedure_calls)?;
     let rows = evaluate_first_with_inputs(storage, plan, params, rows)?;
+    let rows = apply_read_calls(storage, params, rows, &plan.post_with_procedure_calls)?;
     let rows = evaluate_second_with_inputs(storage, plan, params, rows)?;
+    let rows = apply_read_calls(storage, params, rows, &plan.post_with_with_procedure_calls)?;
     evaluate_remaining_inputs(storage, plan, params, rows)
+}
+
+fn apply_read_calls(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    mut rows: Vec<Row>,
+    calls: &[crate::cypher::planner::PlannedProcedureCall],
+) -> Result<Vec<Row>> {
+    for call in calls {
+        rows = apply_procedure_call(storage, params, rows, call)?;
+    }
+    Ok(rows)
 }
 
 fn validate_row_inputs(
@@ -310,13 +324,13 @@ fn validate_row_inputs(
     Ok(match_clauses)
 }
 
-fn evaluate_initial_inputs(
+pub(crate) fn evaluate_initial_inputs(
     storage: &dyn StorageInterface,
     plan: &Plan,
     params: &Params,
     initial_rows: Vec<Row>,
-    match_clauses: Vec<MatchClause>,
 ) -> Result<Vec<Row>> {
+    let match_clauses = validate_row_inputs(storage, plan, params)?;
     let mut rows = initial_rows;
     for clause in &match_clauses {
         rows = apply_match_clause(storage, params, rows, clause)?;
@@ -344,15 +358,12 @@ fn evaluate_initial_inputs(
     Ok(rows)
 }
 
-fn evaluate_first_with_inputs(
+pub(crate) fn evaluate_first_with_inputs(
     storage: &dyn StorageInterface,
     plan: &Plan,
     params: &Params,
     mut rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
-    for call in &plan.procedure_calls {
-        rows = apply_procedure_call(storage, params, rows, call)?;
-    }
     for unwind in &plan.post_procedure_unwinds {
         validate_expression_parameter_refs(&unwind.expression, params)?;
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
@@ -382,15 +393,12 @@ fn evaluate_first_with_inputs(
     Ok(rows)
 }
 
-fn evaluate_second_with_inputs(
+pub(crate) fn evaluate_second_with_inputs(
     storage: &dyn StorageInterface,
     plan: &Plan,
     params: &Params,
     mut rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
-    for call in &plan.post_with_procedure_calls {
-        rows = apply_procedure_call(storage, params, rows, call)?;
-    }
     for unwind in &plan.post_with_procedure_unwinds {
         validate_expression_parameter_refs(&unwind.expression, params)?;
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
@@ -422,15 +430,12 @@ fn evaluate_second_with_inputs(
     Ok(rows)
 }
 
-fn evaluate_remaining_inputs(
+pub(crate) fn evaluate_remaining_inputs(
     storage: &dyn StorageInterface,
     plan: &Plan,
     params: &Params,
     mut rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
-    for call in &plan.post_with_with_procedure_calls {
-        rows = apply_procedure_call(storage, params, rows, call)?;
-    }
     for unwind in &plan.post_with_with_procedure_unwinds {
         validate_expression_parameter_refs(&unwind.expression, params)?;
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
@@ -757,55 +762,6 @@ fn apply_procedure_call(
     }
 
     Ok(output_rows)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteProcedureStage {
-    Initial,
-    PostWith,
-    PostSecondWith,
-}
-
-pub(crate) fn prepare_write_rows(
-    storage: &dyn StorageInterface,
-    params: &Params,
-    input: Vec<Row>,
-    plan: &Plan,
-) -> Result<(WriteProcedureStage, Vec<Row>)> {
-    let clauses = validate_row_inputs(storage, plan, params)?;
-    let rows = evaluate_initial_inputs(storage, plan, params, input, clauses)?;
-    if !plan.procedure_calls.is_empty() {
-        return Ok((WriteProcedureStage::Initial, rows));
-    }
-    let rows = evaluate_first_with_inputs(storage, plan, params, rows)?;
-    if !plan.post_with_procedure_calls.is_empty() {
-        return Ok((WriteProcedureStage::PostWith, rows));
-    }
-    let rows = evaluate_second_with_inputs(storage, plan, params, rows)?;
-    Ok((WriteProcedureStage::PostSecondWith, rows))
-}
-
-pub(crate) fn resume_write_rows(
-    storage: &dyn StorageInterface,
-    params: &Params,
-    plan: &Plan,
-    stage: WriteProcedureStage,
-    mut rows: Vec<Row>,
-) -> Result<QueryResult> {
-    if stage == WriteProcedureStage::Initial {
-        rows = evaluate_first_with_inputs(storage, plan, params, rows)?;
-    }
-    if stage != WriteProcedureStage::PostSecondWith {
-        rows = evaluate_second_with_inputs(storage, plan, params, rows)?;
-    }
-    rows = evaluate_remaining_inputs(storage, plan, params, rows)?;
-    if plan.finish || plan.returns.is_empty() {
-        return Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-        });
-    }
-    project_plan_rows(storage, plan, params, rows)
 }
 
 pub(crate) fn evaluate_write_calls(

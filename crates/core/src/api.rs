@@ -21,10 +21,11 @@ use crate::cypher::ast::{
     TransactionErrorFallback, TransactionErrorMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
-    evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
-    evaluate_write_calls, execute, execute_with_rows, pattern_matches, prepare_write_rows,
-    project_plan_rows, query_result_to_rows, reorder_record, resume_write_rows, select_when_branch,
-    validate_graph_selection, Binding, Row, WriteProcedureStage,
+    evaluate_count_query, evaluate_exists_query, evaluate_first_with_inputs,
+    evaluate_initial_inputs, evaluate_plan_rows, evaluate_remaining_inputs,
+    evaluate_row_expression, evaluate_second_with_inputs, evaluate_write_calls, execute,
+    execute_with_rows, pattern_matches, project_plan_rows, query_result_to_rows, reorder_record,
+    select_when_branch, validate_graph_selection, Binding, Row,
 };
 use crate::cypher::parser::parse_statement_with_options;
 use crate::cypher::planner::{plan, plan_output_columns};
@@ -1603,7 +1604,7 @@ impl Graph {
 
     fn execute_segment_writes(
         &mut self,
-        mut plan: crate::cypher::planner::Plan,
+        plan: crate::cypher::planner::Plan,
         params: &Params,
         input: Vec<Row>,
     ) -> Result<QueryResult> {
@@ -1621,23 +1622,29 @@ impl Graph {
                 "mixing READ and WRITE procedures in one query is not supported".to_owned(),
             ));
         }
-        if procedure_stages
-            .iter()
-            .filter(|calls| !calls.is_empty())
-            .count()
-            != 1
-        {
-            return Err(Error::Validation(
-                "WRITE procedures in multiple query stages are not supported".to_owned(),
-            ));
+        let rows = evaluate_initial_inputs(&self.read_storage(), &plan, params, input)?;
+        self.run_write_calls(&plan.procedure_calls, params, &rows)?;
+        let rows = evaluate_first_with_inputs(&self.read_storage(), &plan, params, rows)?;
+        self.run_write_calls(&plan.post_with_procedure_calls, params, &rows)?;
+        let rows = evaluate_second_with_inputs(&self.read_storage(), &plan, params, rows)?;
+        self.run_write_calls(&plan.post_with_with_procedure_calls, params, &rows)?;
+        let rows = evaluate_remaining_inputs(&self.read_storage(), &plan, params, rows)?;
+        if plan.finish || plan.returns.is_empty() {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
         }
-        let (stage, rows) = prepare_write_rows(&self.read_storage(), params, input, &plan)?;
-        let calls = match stage {
-            WriteProcedureStage::Initial => &plan.procedure_calls,
-            WriteProcedureStage::PostWith => &plan.post_with_procedure_calls,
-            WriteProcedureStage::PostSecondWith => &plan.post_with_with_procedure_calls,
-        };
-        let arguments = evaluate_write_calls(&self.read_storage(), params, &rows, calls)?;
+        project_plan_rows(&self.read_storage(), &plan, params, rows)
+    }
+
+    fn run_write_calls(
+        &mut self,
+        calls: &[crate::cypher::planner::PlannedProcedureCall],
+        params: &Params,
+        rows: &[Row],
+    ) -> Result<()> {
+        let arguments = evaluate_write_calls(&self.read_storage(), params, rows, calls)?;
         for (call, arguments_by_row) in calls.iter().zip(arguments) {
             let signature = resolve_procedure(&call.name)?;
             let ProcedureHandler::Write(handler) = signature.handler else {
@@ -1651,12 +1658,7 @@ impl Graph {
                 handler(self.write_storage()?, &arguments)?;
             }
         }
-        match stage {
-            WriteProcedureStage::Initial => plan.procedure_calls.clear(),
-            WriteProcedureStage::PostWith => plan.post_with_procedure_calls.clear(),
-            WriteProcedureStage::PostSecondWith => plan.post_with_with_procedure_calls.clear(),
-        }
-        resume_write_rows(&self.read_storage(), params, &plan, stage, rows)
+        Ok(())
     }
 
     fn check_query_control(&self) -> Result<()> {
@@ -7117,6 +7119,21 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn write_procedures_span_three_stages_with_filtered_inputs() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 UNWIND ['One','Two'] AS k CALL db.createProperty(k) WITH k WHERE k = 'Two' CALL db.createProperty(k + 'B') WITH k AS name CALL db.createProperty(name + 'C') RETURN name", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::String("Two".into())]);
+        let keys = graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap();
+        assert_eq!(keys.rows.len(), 4);
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -7151,17 +7168,12 @@ mod transaction_option_tests {
             .unwrap();
         transaction.rollback().unwrap();
 
-        for query in [
-            "CALL db.ping() YIELD success WITH success \
-             CALL db.createProperty('mixedMode') RETURN success",
-            "CALL db.createProperty('firstStage') WITH 1 AS n \
-             CALL db.createProperty('secondStage') RETURN n",
-        ] {
-            assert!(matches!(
-                graph.query(query, Params::new()),
-                Err(Error::Validation(_))
-            ));
-        }
+        let query = "CALL db.ping() YIELD success WITH success \
+             CALL db.createProperty('mixedMode') RETURN success";
+        assert!(matches!(
+            graph.query(query, Params::new()),
+            Err(Error::Validation(_))
+        ));
 
         let property_keys = graph
             .query("CALL db.propertyKeys()", Params::new())
@@ -7173,13 +7185,7 @@ mod transaction_option_tests {
         for expected in ["afterWithOne", "afterWithTwo", "afterSecondWith"] {
             assert!(property_keys.contains(&Value::String(expected.to_owned())));
         }
-        for absent in [
-            "lateRollbackOne",
-            "lateRollbackTwo",
-            "mixedMode",
-            "firstStage",
-            "secondStage",
-        ] {
+        for absent in ["lateRollbackOne", "lateRollbackTwo", "mixedMode"] {
             assert!(!property_keys.contains(&Value::String(absent.to_owned())));
         }
     }
