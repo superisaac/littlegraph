@@ -1388,7 +1388,7 @@ fn match_pattern(
         return match_shortest_path_pattern(storage, params, input_row, pattern, mode);
     }
 
-    let (pattern, internal_variables) = bind_anonymous_pattern_nodes(pattern);
+    let (pattern, mut internal_variables) = bind_anonymous_pattern_nodes(pattern);
 
     let mut rows = Vec::new();
     for node_id in start_node_ids_for_row(storage, input_row, &pattern.start)? {
@@ -1417,6 +1417,11 @@ fn match_pattern(
             && chain.relationship.variable_length)
             .then(|| variable_length_path_segment_variable(chain_index));
 
+        if let Some(name) = &variable_length_path_segment_variable {
+            if single_variable_length_path_variable.is_none() {
+                internal_variables.push(name.clone());
+            }
+        }
         for row in &rows {
             storage.check_query_control()?;
             let left_variable = chain.left_variable.as_ref().ok_or_else(|| {
@@ -1596,7 +1601,7 @@ fn bind_anonymous_pattern_nodes(pattern: &Pattern) -> (Pattern, Vec<String>) {
     let mut internal_variables = Vec::new();
     let mut left_variable = pattern.start.variable.clone();
     if left_variable.is_none() {
-        let variable = "__littlegraph_match_node_0".to_owned();
+        let variable = "\0match_node_0".to_owned();
         pattern.start.variable = Some(variable.clone());
         left_variable = Some(variable.clone());
         internal_variables.push(variable);
@@ -1612,7 +1617,7 @@ fn bind_anonymous_pattern_nodes(pattern: &Pattern) -> (Pattern, Vec<String>) {
             internal_variables.push(variable);
         }
         if chain.node.variable.is_none() {
-            let variable = format!("__littlegraph_match_node_{}", index + 1);
+            let variable = format!("\0match_node_{}", index + 1);
             chain.node.variable = Some(variable.clone());
             internal_variables.push(variable.clone());
             left_variable = Some(variable);
@@ -4751,7 +4756,7 @@ fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -
 }
 
 fn variable_length_path_segment_variable(index: usize) -> String {
-    format!("__littlegraph_anon_path_segment_{index}")
+    format!("\0path_segment_{index}")
 }
 
 fn bind(row: &mut Row, variable: &str, binding: Binding) -> Result<bool> {
