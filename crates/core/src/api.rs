@@ -804,6 +804,9 @@ impl Graph {
                 for row in &rows {
                     let value =
                         evaluate_row_expression(&self.read_storage(), row, expression, params)?;
+                    if value == Value::Null {
+                        continue;
+                    }
                     let Value::List(values) = value else {
                         return Err(Error::Validation(
                             "FOREACH expression must evaluate to a list".to_owned(),
@@ -5189,6 +5192,24 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(10)]);
+    }
+
+    #[test]
+    fn conditional_foreach_skips_null_input() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN FOREACH (x IN null | SET n.v = x) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH (n:RowTarget) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(1)]);
     }
 
     #[test]
