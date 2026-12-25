@@ -7002,15 +7002,45 @@ mod transaction_option_tests {
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
-        let csv = home.path().join("keys.csv");
-        std::fs::write(&csv, "name\nCsvFirst\nCsvSecond\n").unwrap();
-        let query = format!("CYPHER 25 LOAD CSV WITH HEADERS FROM '{}' AS row CALL db.createProperty(row.name) RETURN row.name AS k", csv.display());
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let query = format!("CYPHER 25 LOAD CSV WITH HEADERS FROM 'http://{address}/keys.csv' AS row WITH row.name AS k CALL db.createProperty(k) RETURN k");
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nConnection: close\r\n\r\nname\nCsvFirst\nCsvSecond\n").unwrap();
+        });
         let result = graph.query(&query, Params::new()).unwrap();
+        worker.join().unwrap();
         assert_eq!(result.rows.len(), 2);
         let keys = graph
             .query("CALL db.propertyKeys()", Params::new())
             .unwrap();
         assert_eq!(keys.rows, result.rows);
+    }
+
+    #[test]
+    fn next_write_procedure_finish_respects_filtered_and_empty_inputs() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CYPHER 25 UNWIND [] AS k RETURN k NEXT CALL db.createProperty('NoInput') FINISH",
+            "CYPHER 25 UNWIND ['KeepKey','DropKey'] AS k RETURN k NEXT WITH k WHERE k = 'KeepKey' CALL db.createProperty(k) FINISH",
+        ] {
+            let result = graph.query(query, Params::new()).unwrap();
+            assert!(result.rows.is_empty());
+            assert!(result.columns.is_empty());
+        }
+        let keys = graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap();
+        assert_eq!(keys.rows.len(), 1);
+        assert_eq!(keys.rows[0].values, [Value::String("KeepKey".to_owned())]);
     }
 
     #[test]

@@ -34,6 +34,9 @@ relationship between bound nodes, delete multiple variables, and apply multiple
 Read-only `UNION` arms can feed a writable `NEXT` segment. `UNION` removes
 duplicate rows before the next segment runs. `UNION ALL` passes every row.
 A subsequent `CALL` can use those rows as arguments to a write procedure.
+Write procedures reuse input rows for subsequent projections, including
+`LOAD CSV` rows. Empty inputs skip the handler. `FINISH` suppresses output
+after the handler runs.
 Read-only transactions reject write procedures in later segments and
 conditional branches during statement classification.
 
