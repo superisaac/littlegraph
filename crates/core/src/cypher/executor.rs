@@ -4850,11 +4850,10 @@ fn null_row(bound_variables: &[String]) -> Row {
 
 fn pattern_bound_variables(pattern: &Pattern) -> Result<Vec<String>> {
     let mut variables = Vec::new();
+    push_unique_variable(&mut variables, pattern.variable.as_ref());
     push_unique_variable(&mut variables, pattern.start.variable.as_ref());
     for chain in &pattern.chains {
-        if !chain.relationship.variable_length {
-            push_unique_variable(&mut variables, chain.relationship.variable.as_ref());
-        }
+        push_unique_variable(&mut variables, chain.relationship.variable.as_ref());
         push_unique_variable(&mut variables, chain.node.variable.as_ref());
     }
     Ok(variables)
