@@ -167,7 +167,11 @@ fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
         let range = quantified_range(&captures[4])?;
         output.push_str(&input[offset..left.end()]);
         let detail = details.map_or("", |part| &input[part.range()]);
-        output.push_str(&format!("[{detail}*{range}]{right}("));
+        let properties = details
+            .and_then(|part| part.as_str().find('{'))
+            .unwrap_or(detail.len());
+        let (head, map) = detail.split_at(properties);
+        output.push_str(&format!("[{head}*{range} {map}]{right}("));
         offset = whole.end();
     }
     if offset == 0 {
