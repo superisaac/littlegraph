@@ -752,36 +752,40 @@ impl Neo4jStorage {
         entity_token: String,
         property_keys: Vec<String>,
     ) {
-        let graph_type_dependence = if matches!(constraint_type.as_str(), "UNIQUE" | "UNIQUE_EXISTS")
-        {
-            "UNDESIGNATED"
-        } else {
-            "INDEPENDENT"
-        };
+        let graph_type_dependence =
+            if matches!(constraint_type.as_str(), "UNIQUE" | "UNIQUE_EXISTS") {
+                "UNDESIGNATED"
+            } else {
+                "INDEPENDENT"
+            };
         let index_type = matches!(constraint_type.as_str(), "UNIQUE" | "UNIQUE_EXISTS")
             .then(|| "RANGE".to_owned());
-        self.schema.constraints.push(crate::storage_interface::SchemaConstraintDescriptor {
-            id,
-            name,
-            schema: SchemaDescriptor {
-                entity_type,
-                entity_tokens: vec![entity_token],
-                property_keys,
-                matching_type: "COMPLETE_ALL_TOKENS".to_owned(),
-            },
-            constraint_type,
-            graph_type_dependence: graph_type_dependence.to_owned(),
-            index_type,
-            owned_index: None,
-            property_types: Vec::new(),
-            endpoint_type: None,
-            endpoint_label: None,
-            required_label: None,
-        });
+        self.schema
+            .constraints
+            .push(crate::storage_interface::SchemaConstraintDescriptor {
+                id,
+                name,
+                schema: SchemaDescriptor {
+                    entity_type,
+                    entity_tokens: vec![entity_token],
+                    property_keys,
+                    matching_type: "COMPLETE_ALL_TOKENS".to_owned(),
+                },
+                constraint_type,
+                graph_type_dependence: graph_type_dependence.to_owned(),
+                index_type,
+                owned_index: None,
+                property_types: Vec::new(),
+                endpoint_type: None,
+                endpoint_label: None,
+                required_label: None,
+            });
     }
 
     pub(super) fn remove_schema_constraint(&mut self, id: u64) {
-        self.schema.constraints.retain(|constraint| constraint.id != id);
+        self.schema
+            .constraints
+            .retain(|constraint| constraint.id != id);
     }
 
     pub(super) fn insert_label_token(&mut self, id: u32, label: String) -> Result<()> {

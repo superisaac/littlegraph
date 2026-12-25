@@ -25,9 +25,8 @@ use crate::cypher::executor::{
     evaluate_initial_inputs, evaluate_plan_rows, evaluate_post_call_inputs,
     evaluate_post_with_procedure_inputs, evaluate_post_with_with_procedure_inputs,
     evaluate_procedure_arguments, evaluate_row_expression, evaluate_second_with_tail, execute,
-    execute_with_rows,
-    pattern_matches, project_plan_rows, query_result_to_rows, reorder_record, select_when_branch,
-    validate_graph_selection, Binding, Row,
+    execute_with_rows, pattern_matches, project_plan_rows, query_result_to_rows, reorder_record,
+    select_when_branch, validate_graph_selection, Binding, Row,
 };
 use crate::cypher::parser::parse_statement_with_options;
 use crate::cypher::planner::{plan, plan_output_columns};
@@ -717,7 +716,12 @@ impl Graph {
         params: &Params,
     ) -> Result<NodeId> {
         self.check_query_control()?;
-        let mut properties = self.evaluate_row_properties(row, &node.properties, node.property_map.as_deref(), params)?;
+        let mut properties = self.evaluate_row_properties(
+            row,
+            &node.properties,
+            node.property_map.as_deref(),
+            params,
+        )?;
         properties.retain(|_, value| !matches!(value, Value::Null));
         let id = self
             .write_storage()?
@@ -760,11 +764,11 @@ impl Graph {
                 relationship_write_endpoints(current, next, chain.relationship.direction);
             let relationship_type = relationship_create_type(&chain.relationship)?;
             let mut properties = self.evaluate_row_properties(
-            row,
-            &chain.relationship.properties,
-            chain.relationship.property_map.as_deref(),
-            params,
-        )?;
+                row,
+                &chain.relationship.properties,
+                chain.relationship.property_map.as_deref(),
+                params,
+            )?;
             properties.retain(|_, value| !matches!(value, Value::Null));
             let relationship_id = self.write_storage()?.create_relationship(
                 start,
@@ -986,8 +990,12 @@ impl Graph {
                 MergeStatement::Node { node, actions, .. } => {
                     for row in rows {
                         self.check_query_control()?;
-                        let properties =
-                            self.evaluate_row_properties(row, &node.properties, node.property_map.as_deref(), params)?;
+                        let properties = self.evaluate_row_properties(
+                            row,
+                            &node.properties,
+                            node.property_map.as_deref(),
+                            params,
+                        )?;
                         let (id, created) = self.merge_node_with_properties(node, properties)?;
                         if let Some(variable) = &node.variable {
                             row.insert(variable.clone(), Binding::Node(id));
@@ -1076,9 +1084,10 @@ impl Graph {
         endpoint: &NodePattern,
         params: &Params,
     ) -> Result<(NodeId, bool)> {
-        let variable = endpoint.variable.clone().ok_or_else(|| {
-            Error::Validation("MERGE requires named node endpoints".to_owned())
-        })?;
+        let variable = endpoint
+            .variable
+            .clone()
+            .ok_or_else(|| Error::Validation("MERGE requires named node endpoints".to_owned()))?;
         match row.get(&variable) {
             Some(Binding::Node(id)) => return Ok((*id, false)),
             Some(Binding::Null) | None => {}
@@ -1398,14 +1407,15 @@ impl Graph {
                     if_not_exists,
                     options: _,
                 } => {
-                    self.write_storage()?.create_schema_index(SchemaIndexMutation {
-                        name: name.clone(),
-                        index_type: index_type.clone(),
-                        entity_type: *entity_type,
-                        entity_tokens: vec![entity_token.clone()],
-                        property_keys: property_keys.clone(),
-                        if_not_exists: *if_not_exists,
-                    })?;
+                    self.write_storage()?
+                        .create_schema_index(SchemaIndexMutation {
+                            name: name.clone(),
+                            index_type: index_type.clone(),
+                            entity_type: *entity_type,
+                            entity_tokens: vec![entity_token.clone()],
+                            property_keys: property_keys.clone(),
+                            if_not_exists: *if_not_exists,
+                        })?;
                 }
                 SchemaCommand::DropIndex { name, if_exists } => {
                     let exists = self
@@ -2001,11 +2011,8 @@ impl Graph {
                         )
                     })
                     .collect();
-                let result = self.execute_plan_with_rows(
-                    call.plan.clone(),
-                    params,
-                    vec![imported],
-                )?;
+                let result =
+                    self.execute_plan_with_rows(call.plan.clone(), params, vec![imported])?;
                 if call.output_columns.is_empty() {
                     next_rows.push(row);
                 } else if result.rows.is_empty() && call.optional {
@@ -2039,8 +2046,7 @@ impl Graph {
         let rows = self.execute_procedure_stage(&plan.procedure_calls, params, rows)?;
         let rows = evaluate_first_with_inputs(&self.read_storage(), &plan, params, rows)?;
         let rows = self.execute_procedure_stage(&plan.post_with_procedure_calls, params, rows)?;
-        let rows =
-            evaluate_post_with_procedure_inputs(&self.read_storage(), &plan, params, rows)?;
+        let rows = evaluate_post_with_procedure_inputs(&self.read_storage(), &plan, params, rows)?;
         let rows = self.execute_call_subquery_rows(rows, &calls, params)?;
         let rows = evaluate_second_with_tail(&self.read_storage(), &plan, params, rows)?;
         let rows =
@@ -3229,8 +3235,7 @@ fn create_properties(
         })
         .collect::<Result<Properties>>()?;
     if let Some(property_map) = &node.property_map {
-        let value =
-            evaluate_write_expression_with_entities(storage, &ids, property_map, params)?;
+        let value = evaluate_write_expression_with_entities(storage, &ids, property_map, params)?;
         let Value::Map(map) = value else {
             return Err(Error::Validation(
                 "node property map must evaluate to a map".to_string(),
@@ -3645,11 +3650,7 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(
             dynamic.rows[0].values,
-            [
-                Value::Integer(20),
-                Value::Integer(42),
-                Value::Integer(42)
-            ]
+            [Value::Integer(20), Value::Integer(42), Value::Integer(42)]
         );
     }
 
@@ -3684,10 +3685,7 @@ mod transaction_option_tests {
                  CREATE (a)-[r:KNOWS $rel_props]->(b) RETURN r.since AS since",
                 Params::from([(
                     "rel_props".to_owned(),
-                    Value::Map(BTreeMap::from([(
-                        "since".to_owned(),
-                        Value::Integer(2020),
-                    )])),
+                    Value::Map(BTreeMap::from([("since".to_owned(), Value::Integer(2020))])),
                 )]),
             )
             .unwrap();
@@ -3698,10 +3696,7 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .unwrap();
-        assert_eq!(
-            relationship_match.rows[0].values,
-            [Value::Integer(2020)]
-        );
+        assert_eq!(relationship_match.rows[0].values, [Value::Integer(2020)]);
         let unmatched = graph
             .query(
                 "MATCH (n:Person $missing) RETURN count(n) AS total",
@@ -3836,6 +3831,14 @@ mod transaction_option_tests {
             multiple.rows[0].values,
             [Value::Integer(1), Value::Integer(2)]
         );
+
+        let chained_write = graph
+            .query(
+                "CREATE (n:ChainedWrite) SET n.x = 1 RETURN n.x AS x",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(chained_write.rows[0].values, [Value::Integer(1)]);
     }
 
     #[test]
@@ -3863,7 +3866,10 @@ mod transaction_option_tests {
             );
         }
         let nodes = graph
-            .query("MATCH (n:MergeEndpoint) RETURN count(n) AS total", Params::new())
+            .query(
+                "MATCH (n:MergeEndpoint) RETURN count(n) AS total",
+                Params::new(),
+            )
             .unwrap();
         assert_eq!(nodes.rows[0].values[0], Value::Integer(2));
         let relationships = graph
@@ -3889,7 +3895,10 @@ mod transaction_option_tests {
             );
         }
         let chain_nodes = graph
-            .query("MATCH (n:ChainNode) RETURN count(n) AS total", Params::new())
+            .query(
+                "MATCH (n:ChainNode) RETURN count(n) AS total",
+                Params::new(),
+            )
             .unwrap();
         assert_eq!(chain_nodes.rows[0].values[0], Value::Integer(3));
         let chain_relationships = graph
@@ -3916,17 +3925,23 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(
-            chained.rows.iter().map(|row| row.values[0].clone()).collect::<Vec<_>>(),
-            [
-                Value::Integer(3),
-                Value::Integer(5),
-                Value::Integer(7)
-            ]
+            chained
+                .rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            [Value::Integer(3), Value::Integer(5), Value::Integer(7)]
         );
 
-        graph.query("CREATE (:SegA {id: 1})", Params::new()).unwrap();
-        graph.query("CREATE (:SegA {id: 2})", Params::new()).unwrap();
-        graph.query("CREATE (:SegB {id: 10})", Params::new()).unwrap();
+        graph
+            .query("CREATE (:SegA {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:SegA {id: 2})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:SegB {id: 10})", Params::new())
+            .unwrap();
         let interleaved = graph
             .query(
                 "MATCH (a:SegA) WITH a MATCH (b:SegB) WITH a.id AS a, b.id AS b \
@@ -3937,11 +3952,7 @@ mod transaction_option_tests {
         assert_eq!(interleaved.rows.len(), 2);
         assert_eq!(
             interleaved.rows[0].values,
-            [
-                Value::Integer(1),
-                Value::Integer(10),
-                Value::Integer(1)
-            ]
+            [Value::Integer(1), Value::Integer(10), Value::Integer(1)]
         );
 
         let lets = graph
@@ -4028,7 +4039,10 @@ mod transaction_option_tests {
         assert_eq!(indexes.rows.len(), 5);
         assert_eq!(
             indexes.rows[0].values,
-            [Value::String("fulltext_idx".to_owned()), Value::String("FULLTEXT".to_owned())]
+            [
+                Value::String("fulltext_idx".to_owned()),
+                Value::String("FULLTEXT".to_owned())
+            ]
         );
         let constraints = graph
             .query(
@@ -4044,14 +4058,22 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .expect_err("zero vector dimensions must fail");
-        assert!(invalid_vector.to_string().contains("dimensions"), "{invalid_vector}");
+        assert!(
+            invalid_vector.to_string().contains("dimensions"),
+            "{invalid_vector}"
+        );
         let invalid_similarity = graph
             .query(
                 "CREATE VECTOR INDEX invalid_similarity FOR (n:Movie) ON (n.embedding) OPTIONS { DIMENSIONS: 8, SIMILARITY_FUNCTION: manhattan }",
                 Params::new(),
             )
             .expect_err("unknown vector similarity must fail");
-        assert!(invalid_similarity.to_string().contains("similarity function"), "{invalid_similarity}");
+        assert!(
+            invalid_similarity
+                .to_string()
+                .contains("similarity function"),
+            "{invalid_similarity}"
+        );
         let duplicate = graph
             .query(
                 "CREATE TEXT INDEX text_idx FOR (n:Movie) ON (n.title)",
@@ -4060,11 +4082,12 @@ mod transaction_option_tests {
             .expect_err("duplicate index name must fail");
         assert!(duplicate.to_string().contains("already exists"));
         graph
-            .query("CREATE TEXT INDEX text_idx IF NOT EXISTS FOR (n:Movie) ON (n.title)", Params::new())
+            .query(
+                "CREATE TEXT INDEX text_idx IF NOT EXISTS FOR (n:Movie) ON (n.title)",
+                Params::new(),
+            )
             .unwrap();
-        graph
-            .query("DROP INDEX vector_idx", Params::new())
-            .unwrap();
+        graph.query("DROP INDEX vector_idx", Params::new()).unwrap();
         graph
             .query("DROP CONSTRAINT rel_since", Params::new())
             .unwrap();
@@ -4075,11 +4098,17 @@ mod transaction_option_tests {
 
         let mut reopened = Graph::open_neo4j(&database).unwrap();
         let indexes = reopened
-            .query("CYPHER 25 SHOW INDEXES YIELD name RETURN name", Params::new())
+            .query(
+                "CYPHER 25 SHOW INDEXES YIELD name RETURN name",
+                Params::new(),
+            )
             .unwrap();
         assert_eq!(indexes.rows.len(), 4);
         let constraints = reopened
-            .query("CYPHER 25 SHOW CONSTRAINTS YIELD name RETURN name", Params::new())
+            .query(
+                "CYPHER 25 SHOW CONSTRAINTS YIELD name RETURN name",
+                Params::new(),
+            )
             .unwrap();
         assert_eq!(constraints.rows.len(), 2);
     }
@@ -4120,7 +4149,10 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(
-            bare.rows.iter().map(|row| row.values[0].clone()).collect::<Vec<_>>(),
+            bare.rows
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
             [Value::Integer(1), Value::Integer(2)]
         );
         let bare_count = graph
@@ -4207,7 +4239,10 @@ mod transaction_option_tests {
         assert_eq!(result.columns, ["last"]);
         assert_eq!(result.rows[0].values, [Value::Integer(2)]);
         let count = graph
-            .query("MATCH (n:SequenceNode) RETURN count(n) AS total", Params::new())
+            .query(
+                "MATCH (n:SequenceNode) RETURN count(n) AS total",
+                Params::new(),
+            )
             .unwrap();
         assert_eq!(count.rows[0].values, [Value::Integer(1)]);
         let failure = graph
@@ -4256,7 +4291,10 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .unwrap_err();
-        assert!(duplicate.to_string().contains("unique constraint"), "{duplicate}");
+        assert!(
+            duplicate.to_string().contains("unique constraint"),
+            "{duplicate}"
+        );
         graph
             .query("CREATE (:UniqueNode {email: null})", Params::new())
             .unwrap();
@@ -4266,17 +4304,20 @@ mod transaction_option_tests {
         let missing = graph
             .query("CREATE (:RequiredNode {id: 1})", Params::new())
             .unwrap_err();
-        assert!(missing.to_string().contains("requires property"), "{missing}");
+        assert!(
+            missing.to_string().contains("requires property"),
+            "{missing}"
+        );
         graph
             .query("CREATE (:RequiredNode {name: 'ok'})", Params::new())
             .unwrap();
         let removal = graph
-            .query(
-                "MATCH (n:RequiredNode) REMOVE n.name",
-                Params::new(),
-            )
+            .query("MATCH (n:RequiredNode) REMOVE n.name", Params::new())
             .unwrap_err();
-        assert!(removal.to_string().contains("requires property"), "{removal}");
+        assert!(
+            removal.to_string().contains("requires property"),
+            "{removal}"
+        );
     }
 
     #[test]
@@ -10544,29 +10585,33 @@ fn substitute_expression_value(
                 })
                 .collect(),
         },
-        Expression::MapProjectionExpression { base, items } => Expression::MapProjectionExpression {
-            base: Box::new(substitute_expression_value(base, variable, value)),
-            items: items
-                .iter()
-                .map(|item| match item {
-                    crate::cypher::ast::MapProjectionItem::AllProperties => {
-                        crate::cypher::ast::MapProjectionItem::AllProperties
-                    }
-                    crate::cypher::ast::MapProjectionItem::Property(key) => {
-                        crate::cypher::ast::MapProjectionItem::Property(key.clone())
-                    }
-                    crate::cypher::ast::MapProjectionItem::Variable(variable) => {
-                        crate::cypher::ast::MapProjectionItem::Variable(variable.clone())
-                    }
-                    crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
-                        crate::cypher::ast::MapProjectionItem::Expression {
-                            key: key.clone(),
-                            expression: substitute_expression_value(expression, variable, value),
+        Expression::MapProjectionExpression { base, items } => {
+            Expression::MapProjectionExpression {
+                base: Box::new(substitute_expression_value(base, variable, value)),
+                items: items
+                    .iter()
+                    .map(|item| match item {
+                        crate::cypher::ast::MapProjectionItem::AllProperties => {
+                            crate::cypher::ast::MapProjectionItem::AllProperties
                         }
-                    }
-                })
-                .collect(),
-        },
+                        crate::cypher::ast::MapProjectionItem::Property(key) => {
+                            crate::cypher::ast::MapProjectionItem::Property(key.clone())
+                        }
+                        crate::cypher::ast::MapProjectionItem::Variable(variable) => {
+                            crate::cypher::ast::MapProjectionItem::Variable(variable.clone())
+                        }
+                        crate::cypher::ast::MapProjectionItem::Expression { key, expression } => {
+                            crate::cypher::ast::MapProjectionItem::Expression {
+                                key: key.clone(),
+                                expression: substitute_expression_value(
+                                    expression, variable, value,
+                                ),
+                            }
+                        }
+                    })
+                    .collect(),
+            }
+        }
         Expression::Coalesce(items) => Expression::Coalesce(
             items
                 .iter()
@@ -11098,11 +11143,7 @@ fn set_entity_property_by_id(
     }
 }
 
-fn set_nested_map_value(
-    map: &mut BTreeMap<String, Value>,
-    path: &[String],
-    value: Option<Value>,
-) {
+fn set_nested_map_value(map: &mut BTreeMap<String, Value>, path: &[String], value: Option<Value>) {
     let Some((first, rest)) = path.split_first() else {
         return;
     };
@@ -11362,8 +11403,7 @@ fn relationship_properties_with_entities(
         })
         .collect::<Result<Properties>>()?;
     if let Some(property_map) = &relationship.property_map {
-        let value =
-            evaluate_write_expression_with_entities(storage, ids, property_map, params)?;
+        let value = evaluate_write_expression_with_entities(storage, ids, property_map, params)?;
         let Value::Map(map) = value else {
             return Err(Error::Validation(
                 "relationship property map must evaluate to a map".to_string(),
@@ -12199,10 +12239,7 @@ fn evaluate_write_expression_with_entities(
                 match item {
                     crate::cypher::ast::MapProjectionItem::AllProperties => {}
                     crate::cypher::ast::MapProjectionItem::Property(key) => {
-                        values.insert(
-                            key.clone(),
-                            values.get(key).cloned().unwrap_or(Value::Null),
-                        );
+                        values.insert(key.clone(), values.get(key).cloned().unwrap_or(Value::Null));
                     }
                     crate::cypher::ast::MapProjectionItem::Variable(variable) => {
                         let value = evaluate_write_operand(
@@ -13887,9 +13924,11 @@ fn evaluate_write_arithmetic_values(
         (Value::Integer(left), Value::Integer(right), WriteArithmeticOperator::Power)
             if *right >= 0 && u32::try_from(*right).is_ok() =>
         {
-            left.checked_pow(*right as u32).map(Value::Integer).ok_or_else(|| {
-                Error::Execution("integer exponentiation result exceeds i64 range".to_string())
-            })
+            left.checked_pow(*right as u32)
+                .map(Value::Integer)
+                .ok_or_else(|| {
+                    Error::Execution("integer exponentiation result exceeds i64 range".to_string())
+                })
         }
         (Value::Integer(left), Value::Float(right), operator) => {
             evaluate_write_float_arithmetic(*left as f64, *right, operator)
@@ -14480,7 +14519,16 @@ fn show_schema_rows(
         ]
     }
 
-    let mut columns = vec!["id".to_owned(), "name".to_owned(), "state".to_owned(), "populationPercent".to_owned(), "type".to_owned(), "entityType".to_owned(), "labelsOrTypes".to_owned(), "properties".to_owned()];
+    let mut columns = vec![
+        "id".to_owned(),
+        "name".to_owned(),
+        "state".to_owned(),
+        "populationPercent".to_owned(),
+        "type".to_owned(),
+        "entityType".to_owned(),
+        "labelsOrTypes".to_owned(),
+        "properties".to_owned(),
+    ];
     let mut rows = Vec::new();
     let filter = show.filter.as_ref();
     if matches!(show.source, AdminCommand::ShowIndexes) {
@@ -14527,7 +14575,11 @@ fn show_schema_rows(
             values.push(Value::Null);
             values.push(Value::String(format!(
                 "CREATE {}INDEX `{}` FOR ({})",
-                if index.index_type == "RANGE" { "RANGE " } else { "" },
+                if index.index_type == "RANGE" {
+                    "RANGE "
+                } else {
+                    ""
+                },
                 index.name,
                 index
                     .schema
@@ -14600,10 +14652,7 @@ fn show_schema_rows(
             rows.push(Record { values });
         }
     }
-    QueryResult {
-        columns,
-        rows,
-    }
+    QueryResult { columns, rows }
 }
 
 fn show_constraint_type(

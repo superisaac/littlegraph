@@ -2704,17 +2704,11 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
             })
             .collect::<Result<BTreeMap<_, _>>>()
             .map(Value::Map),
-        Expression::MapProjection { .. }
-        | Expression::MapProjectionExpression { .. } => Err(Error::UnsupportedQueryFeature(
-            "map projection requires a matched row".to_string(),
-        )),
+        Expression::MapProjection { .. } | Expression::MapProjectionExpression { .. } => Err(
+            Error::UnsupportedQueryFeature("map projection requires a matched row".to_string()),
+        ),
         Expression::PatternExpression(pattern) => {
-            let rows = match_pattern(
-                &EmptyEntityLookup,
-                params,
-                &Row::new(),
-                pattern,
-            )?;
+            let rows = match_pattern(&EmptyEntityLookup, params, &Row::new(), pattern)?;
             Ok(Value::Boolean(!rows.is_empty()))
         }
         Expression::PatternComprehension { .. } => Err(Error::UnsupportedQueryFeature(
@@ -3643,11 +3637,9 @@ fn evaluate_subscript_value(value: Value, index: Value) -> Result<Value> {
         (Value::List(_), _) => Err(Error::Validation(
             "list index expression requires an integer index".to_string(),
         )),
-        (Value::Map(_), _) | (Value::Node(_), _) | (Value::Relationship(_), _) => {
-            Err(Error::Validation(
-                "property lookup requires a string key".to_string(),
-            ))
-        }
+        (Value::Map(_), _) | (Value::Node(_), _) | (Value::Relationship(_), _) => Err(
+            Error::Validation("property lookup requires a string key".to_string()),
+        ),
         _ => Err(Error::Validation(
             "subscript expression requires a list, map, node, or relationship".to_string(),
         )),
@@ -4162,9 +4154,11 @@ fn evaluate_arithmetic_values(
         (Value::Integer(left), Value::Integer(right), ArithmeticOperator::Power)
             if *right >= 0 && u32::try_from(*right).is_ok() =>
         {
-            left.checked_pow(*right as u32).map(Value::Integer).ok_or_else(|| {
-                Error::Execution("integer exponentiation result exceeds i64 range".to_string())
-            })
+            left.checked_pow(*right as u32)
+                .map(Value::Integer)
+                .ok_or_else(|| {
+                    Error::Execution("integer exponentiation result exceeds i64 range".to_string())
+                })
         }
         (Value::Integer(left), Value::Float(right), operator) => {
             evaluate_float_arithmetic(*left as f64, *right, operator)
@@ -6357,9 +6351,7 @@ fn binding_properties(
         )),
         Binding::Value(Value::Map(values)) => Ok(values.clone()),
         Binding::Value(Value::Node(node)) => Ok(node.properties.clone()),
-        Binding::Value(Value::Relationship(relationship)) => {
-            Ok(relationship.properties.clone())
-        }
+        Binding::Value(Value::Relationship(relationship)) => Ok(relationship.properties.clone()),
         Binding::Value(_) => Err(Error::Validation(
             "map projection requires a node, relationship, or map variable".to_string(),
         )),
@@ -6540,9 +6532,11 @@ fn binding_property_value(
         Binding::Value(Value::Map(values)) => {
             Ok(values.get(property).cloned().unwrap_or(Value::Null))
         }
-        Binding::Value(Value::Node(node)) => {
-            Ok(node.properties.get(property).cloned().unwrap_or(Value::Null))
-        }
+        Binding::Value(Value::Node(node)) => Ok(node
+            .properties
+            .get(property)
+            .cloned()
+            .unwrap_or(Value::Null)),
         Binding::Value(Value::Relationship(relationship)) => Ok(relationship
             .properties
             .get(property)

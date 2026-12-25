@@ -400,12 +400,7 @@ fn build_query_from_clauses_with_options(
         .filter(|clause| matches!(clause, Clause::With(_) | Clause::Let(_)))
         .count();
     if projection_count > 2 {
-        return build_segmented_query(
-            clauses,
-            options,
-            allow_missing_return,
-            allow_row_updates,
-        );
+        return build_segmented_query(clauses, options, allow_missing_return, allow_row_updates);
     }
     build_union_segment(clauses, options, allow_missing_return, allow_row_updates)
 }
@@ -435,10 +430,7 @@ fn build_segmented_query(
             while index + 1 < clauses.len()
                 && matches!(
                     clauses[index + 1],
-                    Clause::Where(_)
-                        | Clause::OrderBy(_)
-                        | Clause::Skip(_)
-                        | Clause::Limit(_)
+                    Clause::Where(_) | Clause::OrderBy(_) | Clause::Skip(_) | Clause::Limit(_)
                 )
             {
                 index += 1;
@@ -466,9 +458,9 @@ fn build_segmented_query(
         queries.push(builder.build_with_options(group, options.clone())?);
     }
     let mut iter = queries.into_iter();
-    let mut first = iter.next().ok_or_else(|| {
-        Error::Parse("query requires at least one query segment".to_owned())
-    })?;
+    let mut first = iter
+        .next()
+        .ok_or_else(|| Error::Parse("query requires at least one query segment".to_owned()))?;
     first.next = true;
     first.next_segments = iter.collect();
     Ok(first)
@@ -729,7 +721,10 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             entity_token: label,
             property_keys: properties,
             if_not_exists,
-            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+            options: match convert_options(options) {
+                Ok(value) => value,
+                Err(error) => return error_schema_command(error),
+            },
         },
         Command::CreateRangeIndex {
             name,
@@ -745,7 +740,10 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             entity_token: label,
             property_keys: properties,
             if_not_exists,
-            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+            options: match convert_options(options) {
+                Ok(value) => value,
+                Err(error) => return error_schema_command(error),
+            },
         },
         Command::CreateTextIndex {
             name,
@@ -761,7 +759,10 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             entity_token: label,
             property_keys: vec![property],
             if_not_exists,
-            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+            options: match convert_options(options) {
+                Ok(value) => value,
+                Err(error) => return error_schema_command(error),
+            },
         },
         Command::CreatePointIndex {
             name,
@@ -777,7 +778,10 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             entity_token: label,
             property_keys: vec![property],
             if_not_exists,
-            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+            options: match convert_options(options) {
+                Ok(value) => value,
+                Err(error) => return error_schema_command(error),
+            },
         },
         Command::CreateVectorIndex {
             name,
@@ -834,7 +838,10 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             entity_token: relationship_type,
             property_keys: properties,
             if_not_exists,
-            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+            options: match convert_options(options) {
+                Ok(value) => value,
+                Err(error) => return error_schema_command(error),
+            },
         },
         Command::CreateNamedNodeConstraint {
             name,
@@ -2102,9 +2109,7 @@ impl QueryBuilder {
             {
                 updates.push(RowUpdate::ReplaceNode(pattern.start));
             } else {
-                if pattern.chains.len() != 1
-                    || pattern.chains[0].relationship.variable.is_none()
-                {
+                if pattern.chains.len() != 1 || pattern.chains[0].relationship.variable.is_none() {
                     return Err(Error::UnsupportedWriteQuery(
                         "conditional REPLACE supports a node or one bound relationship".to_owned(),
                     ));
@@ -2489,7 +2494,10 @@ fn convert_node(node: CypherNodePattern) -> Result<NodePattern> {
         variable: node.var,
         labels: node.labels,
         properties: convert_properties(node.properties)?,
-        property_map: node.property_map.map(|value| convert_expression(value).map(Box::new)).transpose()?,
+        property_map: node
+            .property_map
+            .map(|value| convert_expression(value).map(Box::new))
+            .transpose()?,
     })
 }
 
@@ -2514,7 +2522,10 @@ fn convert_relationship(relationship: CypherRelPattern) -> Result<RelationshipPa
         min_hops,
         max_hops,
         properties: convert_properties(relationship.properties)?,
-        property_map: relationship.property_map.map(|value| convert_expression(value).map(Box::new)).transpose()?,
+        property_map: relationship
+            .property_map
+            .map(|value| convert_expression(value).map(Box::new))
+            .transpose()?,
     })
 }
 
@@ -2946,13 +2957,12 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     .unwrap_or_else(|| Expression::Operand(Operand::Variable(variable))),
             ),
         }),
-        Expr::LabelPredicate {
-            expression,
-            labels,
-        } => Ok(Expression::Predicate(Box::new(Predicate::LabelPredicate {
-            expression: convert_expression(*expression)?,
-            labels,
-        }))),
+        Expr::LabelPredicate { expression, labels } => {
+            Ok(Expression::Predicate(Box::new(Predicate::LabelPredicate {
+                expression: convert_expression(*expression)?,
+                labels,
+            })))
+        }
         Expr::PatternExpression { pattern } => Ok(Expression::PatternExpression(Box::new(
             convert_pattern(*pattern)?,
         ))),
@@ -2982,9 +2992,7 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             let expression = expression
                 .map(|value| convert_expression(*value))
                 .transpose()?
-                .unwrap_or_else(|| {
-                    Expression::Operand(Operand::Variable(accumulator.clone()))
-                });
+                .unwrap_or_else(|| Expression::Operand(Operand::Variable(accumulator.clone())));
             Ok(Expression::Reduce {
                 accumulator,
                 initial: Box::new(convert_expression(*initial)?),
@@ -3442,9 +3450,9 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 });
                 left = right;
             }
-            Ok(Expression::Predicate(Box::new(predicate.ok_or_else(|| {
-                Error::Parse("comparison chain requires at least one operator".to_string())
-            })?)))
+            Ok(Expression::Predicate(Box::new(predicate.ok_or_else(
+                || Error::Parse("comparison chain requires at least one operator".to_string()),
+            )?)))
         }
         Expr::Binary { op, lhs, rhs } if is_predicate_binary(op) => Ok(Expression::Predicate(
             Box::new(convert_binary_predicate(op, *lhs, *rhs)?),
@@ -3518,10 +3526,7 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
             build_subquery_expression_query(clauses)?,
         )))),
         Expr::PatternExpression { pattern } => Ok(Predicate::Pattern(convert_pattern(*pattern)?)),
-        Expr::LabelPredicate {
-            expression,
-            labels,
-        } => Ok(Predicate::LabelPredicate {
+        Expr::LabelPredicate { expression, labels } => Ok(Predicate::LabelPredicate {
             expression: convert_expression(*expression)?,
             labels,
         }),

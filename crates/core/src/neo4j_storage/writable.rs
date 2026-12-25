@@ -659,7 +659,8 @@ impl Neo4jWritableStorage {
             )));
         }
         let schema_id = self.allocate_schema_record_id()?;
-        let entity_id = self.ensure_entity_token_id(mutation.entity_type, &mutation.entity_token)?;
+        let entity_id =
+            self.ensure_entity_token_id(mutation.entity_type, &mutation.entity_token)?;
         for property_key in &mutation.property_keys {
             self.ensure_property_key_token(property_key)?;
         }
@@ -819,12 +820,9 @@ impl Neo4jWritableStorage {
             if matches!(
                 constraint.constraint_type.as_str(),
                 "UNIQUE" | "UNIQUE_EXISTS"
-            ) && constraint
-                .schema
-                .property_keys
-                .iter()
-                .all(|key| matches!(properties.get(key), Some(value) if !matches!(value, Value::Null)))
-            {
+            ) && constraint.schema.property_keys.iter().all(
+                |key| matches!(properties.get(key), Some(value) if !matches!(value, Value::Null)),
+            ) {
                 for existing_id in self.storage.node_ids() {
                     if Some(existing_id) == node_id {
                         continue;
@@ -840,9 +838,12 @@ impl Neo4jWritableStorage {
                     {
                         continue;
                     }
-                    if constraint.schema.property_keys.iter().all(|key| {
-                        existing.properties.get(key) == properties.get(key)
-                    }) {
+                    if constraint
+                        .schema
+                        .property_keys
+                        .iter()
+                        .all(|key| existing.properties.get(key) == properties.get(key))
+                    {
                         return Err(Error::Validation(format!(
                             "node violates unique constraint `{}` on properties {:?}",
                             constraint.name, constraint.schema.property_keys

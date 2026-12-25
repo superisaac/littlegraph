@@ -1208,9 +1208,7 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
                     .chain(pattern.chains.iter().map(|chain| &chain.node))
                 {
                     let variable = endpoint.variable.as_ref().ok_or_else(|| {
-                        Error::Validation(
-                            "MERGE requires named node endpoints".to_owned(),
-                        )
+                        Error::Validation("MERGE requires named node endpoints".to_owned())
                     })?;
                     if !bound_variables.contains(variable) {
                         validate_row_node_creation(endpoint, bound_variables)?;
@@ -1625,7 +1623,9 @@ fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
 
 fn validate_schema_command(command: &crate::cypher::ast::SchemaCommand) -> Result<()> {
     let crate::cypher::ast::SchemaCommand::CreateIndex {
-        index_type, options, ..
+        index_type,
+        options,
+        ..
     } = command
     else {
         return Ok(());
@@ -1640,9 +1640,10 @@ fn validate_schema_command(command: &crate::cypher::ast::SchemaCommand) -> Resul
         return Ok(());
     };
     let mut vector_entries = config.clone();
-    if let Some(nested) = config.iter().find_map(|(key, value)| {
-        (key.eq_ignore_ascii_case("indexConfig")).then_some(value)
-    }) {
+    if let Some(nested) = config
+        .iter()
+        .find_map(|(key, value)| (key.eq_ignore_ascii_case("indexConfig")).then_some(value))
+    {
         if let Some(nested) = schema_options_map(nested) {
             vector_entries.extend(nested);
         }
@@ -1684,9 +1685,7 @@ fn validate_schema_command(command: &crate::cypher::ast::SchemaCommand) -> Resul
     Ok(())
 }
 
-fn schema_options_map(
-    expression: &Expression,
-) -> Option<BTreeMap<String, Expression>> {
+fn schema_options_map(expression: &Expression) -> Option<BTreeMap<String, Expression>> {
     match expression {
         Expression::Map(entries) => Some(entries.clone()),
         _ => None,
@@ -1836,11 +1835,9 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
             "row count expressions cannot depend on pattern expressions".to_string(),
         )),
         crate::cypher::ast::Expression::MapProjection { .. }
-        | crate::cypher::ast::Expression::MapProjectionExpression { .. } => {
-            Err(Error::Validation(
-                "row count expressions cannot depend on map projections".to_string(),
-            ))
-        }
+        | crate::cypher::ast::Expression::MapProjectionExpression { .. } => Err(Error::Validation(
+            "row count expressions cannot depend on map projections".to_string(),
+        )),
         crate::cypher::ast::Expression::Coalesce(items) => {
             for item in items {
                 validate_static_expression(item)?;
@@ -2268,9 +2265,7 @@ fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> Stri
                 .join(", ");
             format!("{} {{ {items} }}", scalar_expression_column(base))
         }
-        crate::cypher::ast::Expression::PatternExpression(_) => {
-            "pattern_expression".to_string()
-        }
+        crate::cypher::ast::Expression::PatternExpression(_) => "pattern_expression".to_string(),
         crate::cypher::ast::Expression::PatternComprehension { projection, .. } => {
             format!("[pattern | {}]", scalar_expression_column(projection))
         }

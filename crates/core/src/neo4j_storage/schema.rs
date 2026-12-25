@@ -209,10 +209,7 @@ pub(super) fn index_properties(
         key("indexRuleType"),
         Value::String(if unique { "UNIQUE" } else { "NON_UNIQUE" }.to_owned()),
     );
-    properties.insert(
-        key("indexType"),
-        Value::String(index_type.to_owned()),
-    );
+    properties.insert(key("indexType"), Value::String(index_type.to_owned()));
     properties.insert(key("indexProviderName"), Value::String(provider.to_owned()));
     properties.insert(
         key("indexProviderVersion"),
