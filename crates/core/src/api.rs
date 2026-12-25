@@ -809,22 +809,15 @@ impl Graph {
                             "FOREACH expression must evaluate to a list".to_owned(),
                         ));
                     };
+                    let mut iteration = row.clone();
                     for value in values {
-                        for item in items {
-                            let variable_name = set_item_variable(item);
-                            let Some(entity_id) =
-                                row.get(&variable_name).and_then(|binding| match binding {
-                                    Binding::Node(id) => Some(EntityId::Node(*id)),
-                                    Binding::Relationship(id) => Some(EntityId::Relationship(*id)),
-                                    _ => None,
-                                })
-                            else {
-                                continue;
-                            };
-                            let ids = BTreeMap::from([(variable_name.clone(), entity_id)]);
-                            let item = substitute_set_item_value(item, variable, &value);
-                            apply_set_item(self.write_storage()?, &ids, entity_id, &item, params)?;
-                        }
+                        self.check_query_control()?;
+                        iteration.insert(variable.clone(), Binding::Value(value));
+                        self.execute_row_set_items(
+                            std::slice::from_ref(&iteration),
+                            items,
+                            params,
+                        )?;
                     }
                 }
             }
@@ -5178,6 +5171,24 @@ mod transaction_option_tests {
             result.rows[0].values,
             [Value::Integer(8), Value::Integer(8)]
         );
+    }
+
+    #[test]
+    fn conditional_foreach_uses_outer_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN FOREACH (x IN [1,2] | SET n.v = m.id + k + x) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH (n:RowTarget) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(10)]);
     }
 
     #[test]
