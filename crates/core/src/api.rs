@@ -945,8 +945,27 @@ impl Graph {
                         )));
                     }
                 };
-                let ids = BTreeMap::from([(variable.clone(), entity_id)]);
-                apply_set_item(self.write_storage()?, &ids, entity_id, item, params)?;
+                let mut evaluated = item.clone();
+                match &mut evaluated {
+                    SetItem::Property { expression, .. }
+                    | SetItem::PropertiesMerge { expression, .. }
+                    | SetItem::PropertiesReplace { expression, .. } => {
+                        *expression = Expression::Literal(evaluate_row_expression(
+                            &self.read_storage(),
+                            row,
+                            expression,
+                            params,
+                        )?);
+                    }
+                    SetItem::Label { .. } => {}
+                }
+                apply_set_item(
+                    self.write_storage()?,
+                    &BTreeMap::new(),
+                    entity_id,
+                    &evaluated,
+                    params,
+                )?;
             }
         }
         Ok(())
@@ -5138,6 +5157,27 @@ mod transaction_option_tests {
                 Err(Error::Validation(_))
             ));
         }
+    }
+
+    #[test]
+    fn conditional_set_uses_outer_scalar_and_peer_node() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN SET n.v = m.id + k, n.copy = n.v FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH (n:RowTarget) RETURN n.v, n.copy", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(8), Value::Integer(8)]
+        );
     }
 
     #[test]
