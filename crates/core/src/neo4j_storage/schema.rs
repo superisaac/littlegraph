@@ -115,6 +115,188 @@ pub(super) fn range_index_properties(
 }
 
 #[allow(dead_code)]
+pub(super) fn index_properties(
+    name: &str,
+    entity_type: SchemaEntityType,
+    entity_token_ids: &[u32],
+    property_key_ids: &[u32],
+    index_type: &str,
+    unique: bool,
+) -> Result<Properties> {
+    if name.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema index name must not be empty".to_owned(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(crate::Error::Validation(
+            "schema index name must not contain control characters".to_owned(),
+        ));
+    }
+    if property_key_ids.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema index requires at least one property key".to_owned(),
+        ));
+    }
+    if entity_token_ids.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema index requires an entity token".to_owned(),
+        ));
+    }
+    let mut unique_property_keys = std::collections::BTreeSet::new();
+    if property_key_ids
+        .iter()
+        .any(|id| !unique_property_keys.insert(*id))
+    {
+        return Err(crate::Error::Validation(
+            "schema index contains duplicate property keys".to_owned(),
+        ));
+    }
+    let entity_type_name = match entity_type {
+        SchemaEntityType::Node => "NODE",
+        SchemaEntityType::Relationship => "RELATIONSHIP",
+    };
+    let (provider, version) = match index_type {
+        "RANGE" => ("range", "1.0"),
+        "TEXT" => ("text", "3.0"),
+        "POINT" => ("point", "1.0"),
+        "FULLTEXT" => ("fulltext", "2.0"),
+        "VECTOR" => ("vector", "3.0"),
+        "LOOKUP" => ("token-lookup", "1.0"),
+        other => {
+            return Err(crate::Error::Validation(format!(
+                "unknown schema index type `{other}`"
+            )))
+        }
+    };
+    let mut properties = Properties::new();
+    properties.insert(key("name"), Value::String(name.to_owned()));
+    properties.insert(
+        key("schemaEntityType"),
+        Value::String(entity_type_name.to_owned()),
+    );
+    properties.insert(
+        key("schemaPropertySchemaType"),
+        Value::String(
+            if index_type == "FULLTEXT" {
+                "PARTIAL_ANY_TOKEN"
+            } else {
+                "COMPLETE_ALL_TOKENS"
+            }
+            .to_owned(),
+        ),
+    );
+    properties.insert(
+        key("schemaEntityIds"),
+        Value::List(
+            entity_token_ids
+                .iter()
+                .map(|id| Value::Integer(i64::from(*id)))
+                .collect(),
+        ),
+    );
+    properties.insert(
+        key("schemaPropertyIds"),
+        Value::List(
+            property_key_ids
+                .iter()
+                .map(|id| Value::Integer(i64::from(*id)))
+                .collect(),
+        ),
+    );
+    properties.insert(key("schemaRuleType"), Value::String("INDEX".to_owned()));
+    properties.insert(
+        key("indexRuleType"),
+        Value::String(if unique { "UNIQUE" } else { "NON_UNIQUE" }.to_owned()),
+    );
+    properties.insert(
+        key("indexType"),
+        Value::String(index_type.to_owned()),
+    );
+    properties.insert(key("indexProviderName"), Value::String(provider.to_owned()));
+    properties.insert(
+        key("indexProviderVersion"),
+        Value::String(version.to_owned()),
+    );
+    Ok(properties)
+}
+
+#[allow(dead_code)]
+pub(super) fn constraint_properties(
+    name: &str,
+    entity_type: SchemaEntityType,
+    entity_token_id: u32,
+    property_key_ids: &[u32],
+    constraint_type: &str,
+) -> Result<Properties> {
+    if name.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema constraint name must not be empty".to_owned(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(crate::Error::Validation(
+            "schema constraint name must not contain control characters".to_owned(),
+        ));
+    }
+    if property_key_ids.is_empty() {
+        return Err(crate::Error::Validation(
+            "schema constraint requires at least one property key".to_owned(),
+        ));
+    }
+    let entity_type_name = match entity_type {
+        SchemaEntityType::Node => "NODE",
+        SchemaEntityType::Relationship => "RELATIONSHIP",
+    };
+    let mut properties = Properties::new();
+    properties.insert(key("name"), Value::String(name.to_owned()));
+    properties.insert(
+        key("schemaEntityType"),
+        Value::String(entity_type_name.to_owned()),
+    );
+    properties.insert(
+        key("schemaPropertySchemaType"),
+        Value::String("COMPLETE_ALL_TOKENS".to_owned()),
+    );
+    properties.insert(
+        key("schemaEntityIds"),
+        Value::List(vec![Value::Integer(i64::from(entity_token_id))]),
+    );
+    properties.insert(
+        key("schemaPropertyIds"),
+        Value::List(
+            property_key_ids
+                .iter()
+                .map(|id| Value::Integer(i64::from(*id)))
+                .collect(),
+        ),
+    );
+    properties.insert(
+        key("schemaRuleType"),
+        Value::String("CONSTRAINT".to_owned()),
+    );
+    properties.insert(
+        key("constraintRuleType"),
+        Value::String(constraint_type.to_owned()),
+    );
+    properties.insert(
+        key("graphTypeDependence"),
+        Value::String(
+            if matches!(constraint_type, "UNIQUE" | "UNIQUE_EXISTS") {
+                "UNDESIGNATED"
+            } else {
+                "INDEPENDENT"
+            }
+            .to_owned(),
+        ),
+    );
+    if matches!(constraint_type, "UNIQUE" | "UNIQUE_EXISTS") {
+        properties.insert(key("indexType"), Value::String("RANGE".to_owned()));
+    }
+    Ok(properties)
+}
+
+#[allow(dead_code)]
 pub(super) fn node_existence_constraint_properties(
     name: &str,
     label_id: u32,

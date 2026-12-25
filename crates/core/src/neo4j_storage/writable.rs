@@ -422,46 +422,14 @@ fn reusable_token_ids_still_match(
 }
 
 impl Neo4jWritableStorage {
-    fn create_range_index_record(
-        &mut self,
-        mutation: crate::storage_interface::RangeIndexMutation,
-    ) -> Result<()> {
-        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
-            metadata
-                .indexes
-                .iter()
-                .find(|index| index.name == mutation.name)
-        }) {
-            if mutation.if_not_exists {
-                return self.finish_mutation(());
-            }
-            return Err(Error::Validation(format!(
-                "schema index `{}` already exists",
-                existing.name
-            )));
-        }
-        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
-            metadata.indexes.iter().find(|index| {
-                index.schema.entity_type == mutation.entity_type
-                    && index.schema.entity_tokens == [mutation.entity_token.clone()]
-                    && index.schema.property_keys == mutation.property_keys
-            })
-        }) {
-            if mutation.if_not_exists {
-                return self.finish_mutation(());
-            }
-            return Err(Error::Validation(format!(
-                "schema index `{}` has the same schema",
-                existing.name
-            )));
-        }
+    fn allocate_schema_record_id(&mut self) -> Result<u64> {
         let schema_path = self
             .storage
             .database_directory()
             .join(super::schema::SCHEMA_STORE);
         let schema_layout = PageLayout::new(&schema_path, self.storage.format(), 8)?;
         let mut schema_reader = RecordReader::open(&schema_path, "schema", schema_layout)?;
-        let schema_id = (1..schema_reader.record_count())
+        (1..schema_reader.record_count())
             .find(|record_id| {
                 schema_reader
                     .read(*record_id)
@@ -470,57 +438,13 @@ impl Neo4jWritableStorage {
             })
             .ok_or_else(|| {
                 Error::UnsupportedWriteQuery("schema store has no reusable record".to_owned())
-            })?;
-        if self.storage.schema_metadata().is_some_and(|metadata| {
-            !metadata.constraints.is_empty()
-                || metadata
-                    .indexes
-                    .iter()
-                    .any(|index| index.index_type != "RANGE" || index.unique)
-        }) {
-            return Err(Error::UnsupportedWriteQuery(
-                "schema mutation supports only non-unique range indexes".to_owned(),
-            ));
-        }
+            })
+    }
 
-        let entity_ids = match mutation.entity_type {
-            crate::storage_interface::SchemaEntityType::Node => self
-                .storage
-                .existing_labels(std::slice::from_ref(&mutation.entity_token))?,
-            crate::storage_interface::SchemaEntityType::Relationship => self
-                .storage
-                .relationship_type_tokens()
-                .iter()
-                .find_map(|(id, name)| {
-                    (name == &mutation.entity_token).then_some((*id, name.clone()))
-                })
-                .into_iter()
-                .collect(),
-        };
-        let entity_id = entity_ids.first().map(|(id, _)| *id).ok_or_else(|| {
-            Error::Validation(format!(
-                "schema entity token `{}` does not exist",
-                mutation.entity_token
-            ))
-        })?;
-        for property_key in &mutation.property_keys {
-            self.ensure_property_key_token(property_key)?;
-        }
-        let property_ids = mutation
-            .property_keys
-            .iter()
-            .map(|key| self.storage.property_key_id(key))
-            .collect::<Result<Vec<_>>>()?;
-        let properties = super::schema::range_index_properties(
-            &mutation.name,
-            mutation.entity_type,
-            entity_id,
-            &property_ids,
-        )?;
+    fn allocate_schema_properties(&mut self, properties: crate::value::Properties) -> Result<u64> {
         for key in properties.keys() {
             self.ensure_property_key_token(key)?;
         }
-
         if let Some(highest_property_id) = self.storage.properties.highest_record_id() {
             let next_property_id = highest_property_id.checked_add(1).ok_or_else(|| {
                 Error::UnsupportedWriteQuery("property record ID overflow".to_owned())
@@ -567,16 +491,199 @@ impl Neo4jWritableStorage {
             }
             self.collect_dynamic_string(dynamic_string)?;
         }
-        let property_head = first_property.ok_or_else(|| {
+        first_property.ok_or_else(|| {
             Error::UnsupportedWriteQuery("schema rule property chain is empty".to_owned())
-        })?;
+        })
+    }
+
+    fn validate_schema_rule_name(kind: &str, name: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err(Error::Validation(format!(
+                "schema {kind} name must not be empty"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(Error::Validation(format!(
+                "schema {kind} name must not contain control characters"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_entity_token_id(
+        &mut self,
+        entity_type: crate::storage_interface::SchemaEntityType,
+        entity_token: &str,
+    ) -> Result<u32> {
+        match entity_type {
+            crate::storage_interface::SchemaEntityType::Node => {
+                self.ensure_label_token(entity_token)?;
+                self.storage
+                    .existing_labels(std::slice::from_ref(&entity_token.to_owned()))?
+                    .first()
+                    .map(|(id, _)| *id)
+                    .ok_or_else(|| {
+                        Error::Validation(format!(
+                            "schema entity token `{entity_token}` does not exist"
+                        ))
+                    })
+            }
+            crate::storage_interface::SchemaEntityType::Relationship => {
+                self.ensure_relationship_type_token(entity_token)?;
+                self.storage
+                    .relationship_type_tokens()
+                    .iter()
+                    .find_map(|(id, name)| (name == entity_token).then_some(*id))
+                    .ok_or_else(|| {
+                        Error::Validation(format!(
+                            "schema entity token `{entity_token}` does not exist"
+                        ))
+                    })
+            }
+        }
+    }
+
+    fn create_schema_index_record(
+        &mut self,
+        mutation: crate::storage_interface::SchemaIndexMutation,
+    ) -> Result<()> {
+        Self::validate_schema_rule_name("index", &mutation.name)?;
+        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
+            metadata
+                .indexes
+                .iter()
+                .find(|index| index.name == mutation.name)
+        }) {
+            if mutation.if_not_exists {
+                return self.finish_mutation(());
+            }
+            return Err(Error::Validation(format!(
+                "schema index `{}` already exists",
+                existing.name
+            )));
+        }
+        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
+            metadata.indexes.iter().find(|index| {
+                index.schema.entity_type == mutation.entity_type
+                    && index.schema.entity_tokens == mutation.entity_tokens
+                    && index.schema.property_keys == mutation.property_keys
+                    && index.index_type == mutation.index_type
+            })
+        }) {
+            if mutation.if_not_exists {
+                return self.finish_mutation(());
+            }
+            return Err(Error::Validation(format!(
+                "schema index `{}` has the same schema",
+                existing.name
+            )));
+        }
+        if mutation.entity_tokens.is_empty() {
+            return Err(Error::Validation(
+                "schema index requires an entity token".to_owned(),
+            ));
+        }
+        if mutation.index_type == "FULLTEXT" && mutation.entity_tokens.len() != 1 {
+            return Err(Error::Validation(
+                "fulltext index requires one entity token".to_owned(),
+            ));
+        }
+        let schema_id = self.allocate_schema_record_id()?;
+        let entity_ids = mutation
+            .entity_tokens
+            .iter()
+            .map(|token| self.ensure_entity_token_id(mutation.entity_type, token))
+            .collect::<Result<Vec<_>>>()?;
+        for property_key in &mutation.property_keys {
+            self.ensure_property_key_token(property_key)?;
+        }
+        let property_ids = mutation
+            .property_keys
+            .iter()
+            .map(|key| self.storage.property_key_id(key))
+            .collect::<Result<Vec<_>>>()?;
+        let unique = mutation.index_type == "UNIQUE";
+        let properties = super::schema::index_properties(
+            &mutation.name,
+            mutation.entity_type,
+            &entity_ids,
+            &property_ids,
+            &mutation.index_type,
+            unique,
+        )?;
+        let property_head = self.allocate_schema_properties(properties)?;
         let bytes = super::schema::encode_schema_record(true, Some(property_head))?;
         self.active_transaction_mut()?
             .schema_records
             .insert(schema_id, bytes);
-        self.storage.insert_schema_range_index(
+        let provider = match mutation.index_type.as_str() {
+            "RANGE" => "range-1.0",
+            "TEXT" => "text-3.0",
+            "POINT" => "point-1.0",
+            "FULLTEXT" => "fulltext-2.0",
+            "VECTOR" => "vector-3.0",
+            "LOOKUP" => "token-lookup-1.0",
+            other => {
+                return Err(Error::Validation(format!(
+                    "unknown schema index type `{other}`"
+                )))
+            }
+        };
+        self.storage.insert_schema_index(
             schema_id,
             mutation.name,
+            mutation.index_type,
+            mutation.entity_type,
+            mutation.entity_tokens,
+            mutation.property_keys,
+            unique,
+            provider.to_owned(),
+        );
+        self.finish_mutation(())
+    }
+
+    fn create_schema_constraint_record(
+        &mut self,
+        mutation: crate::storage_interface::SchemaConstraintMutation,
+    ) -> Result<()> {
+        Self::validate_schema_rule_name("constraint", &mutation.name)?;
+        if let Some(existing) = self.storage.schema_metadata().and_then(|metadata| {
+            metadata
+                .constraints
+                .iter()
+                .find(|constraint| constraint.name == mutation.name)
+        }) {
+            return Err(Error::Validation(format!(
+                "schema constraint `{}` already exists",
+                existing.name
+            )));
+        }
+        let schema_id = self.allocate_schema_record_id()?;
+        let entity_id = self.ensure_entity_token_id(mutation.entity_type, &mutation.entity_token)?;
+        for property_key in &mutation.property_keys {
+            self.ensure_property_key_token(property_key)?;
+        }
+        let property_ids = mutation
+            .property_keys
+            .iter()
+            .map(|key| self.storage.property_key_id(key))
+            .collect::<Result<Vec<_>>>()?;
+        let properties = super::schema::constraint_properties(
+            &mutation.name,
+            mutation.entity_type,
+            entity_id,
+            &property_ids,
+            &mutation.constraint_type,
+        )?;
+        let property_head = self.allocate_schema_properties(properties)?;
+        let bytes = super::schema::encode_schema_record(true, Some(property_head))?;
+        self.active_transaction_mut()?
+            .schema_records
+            .insert(schema_id, bytes);
+        self.storage.insert_schema_constraint(
+            schema_id,
+            mutation.name,
+            mutation.constraint_type,
             mutation.entity_type,
             mutation.entity_token,
             mutation.property_keys,
@@ -584,23 +691,7 @@ impl Neo4jWritableStorage {
         self.finish_mutation(())
     }
 
-    fn drop_schema_index_record(&mut self, name: &str) -> Result<()> {
-        if name.is_empty() {
-            return Err(Error::Validation(
-                "schema index name must not be empty".to_owned(),
-            ));
-        }
-        if name.chars().any(char::is_control) {
-            return Err(Error::Validation(
-                "schema index name must not contain control characters".to_owned(),
-            ));
-        }
-        let id = self
-            .storage
-            .schema_metadata()
-            .and_then(|metadata| metadata.indexes.iter().find(|index| index.name == name))
-            .map(|index| index.id)
-            .ok_or_else(|| Error::Validation(format!("schema index `{name}` does not exist")))?;
+    fn drop_schema_rule_record(&mut self, id: u64) -> Result<()> {
         let path = self
             .storage
             .database_directory()
@@ -631,7 +722,7 @@ impl Neo4jWritableStorage {
                 STRING_STORE,
                 "schema dynamic string property",
                 first_id,
-                "schema index drop",
+                "schema rule drop",
             )?);
         }
         let mut arrays = Vec::new();
@@ -640,7 +731,7 @@ impl Neo4jWritableStorage {
                 ARRAY_STORE,
                 "schema dynamic array property",
                 first_id,
-                "schema index drop",
+                "schema rule drop",
             )?);
         }
         self.collect_property_chain_deletion(EntityPropertyDeletion {
@@ -651,7 +742,39 @@ impl Neo4jWritableStorage {
         self.active_transaction_mut()?
             .schema_records
             .insert(id, super::schema::encode_schema_record(false, None)?);
+        Ok(())
+    }
+
+    fn drop_schema_index_record(&mut self, name: &str) -> Result<()> {
+        Self::validate_schema_rule_name("index", name)?;
+        let id = self
+            .storage
+            .schema_metadata()
+            .and_then(|metadata| metadata.indexes.iter().find(|index| index.name == name))
+            .map(|index| index.id)
+            .ok_or_else(|| Error::Validation(format!("schema index `{name}` does not exist")))?;
+        self.drop_schema_rule_record(id)?;
         self.storage.remove_schema_index(id);
+        self.finish_mutation(())
+    }
+
+    fn drop_schema_constraint_record(&mut self, name: &str) -> Result<()> {
+        Self::validate_schema_rule_name("constraint", name)?;
+        let id = self
+            .storage
+            .schema_metadata()
+            .and_then(|metadata| {
+                metadata
+                    .constraints
+                    .iter()
+                    .find(|constraint| constraint.name == name)
+            })
+            .map(|constraint| constraint.id)
+            .ok_or_else(|| {
+                Error::Validation(format!("schema constraint `{name}` does not exist"))
+            })?;
+        self.drop_schema_rule_record(id)?;
+        self.storage.remove_schema_constraint(id);
         self.finish_mutation(())
     }
 
@@ -4225,15 +4348,26 @@ impl TransactionalStorage for Neo4jWritableStorage {
 }
 
 impl WritableStorage for Neo4jWritableStorage {
-    fn create_range_index(
+    fn create_schema_index(
         &mut self,
-        mutation: crate::storage_interface::RangeIndexMutation,
+        mutation: crate::storage_interface::SchemaIndexMutation,
     ) -> Result<()> {
-        self.create_range_index_record(mutation)
+        self.create_schema_index_record(mutation)
     }
 
     fn drop_schema_index(&mut self, name: &str) -> Result<()> {
         self.drop_schema_index_record(name)
+    }
+
+    fn create_schema_constraint(
+        &mut self,
+        mutation: crate::storage_interface::SchemaConstraintMutation,
+    ) -> Result<()> {
+        self.create_schema_constraint_record(mutation)
+    }
+
+    fn drop_schema_constraint(&mut self, name: &str) -> Result<()> {
+        self.drop_schema_constraint_record(name)
     }
 
     fn ensure_label_token(&mut self, label: &str) -> Result<()> {

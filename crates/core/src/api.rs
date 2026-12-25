@@ -34,7 +34,7 @@ use crate::error::{Error, Result, TransactionErrorKind};
 use crate::graph_model::{NodeId, RelationshipId};
 use crate::neo4j_backend::{Neo4jBackend, Neo4jBackendSavepoint, WorkspaceUsage};
 use crate::neo4j_storage::{Neo4jStorage, Neo4jWritableStorage};
-use crate::storage_interface::RangeIndexMutation;
+use crate::storage_interface::{SchemaConstraintMutation, SchemaIndexMutation};
 use crate::storage_interface::{StorageInterface, WritableStorage};
 use crate::value::{Properties, Value};
 
@@ -1362,21 +1362,23 @@ impl Graph {
     fn execute_schema_commands(&mut self, commands: &[SchemaCommand]) -> Result<QueryResult> {
         for command in commands {
             match command {
-                SchemaCommand::CreateRangeIndex {
+                SchemaCommand::CreateIndex {
                     name,
+                    index_type,
                     entity_type,
                     entity_token,
                     property_keys,
                     if_not_exists,
+                    options: _,
                 } => {
-                    self.write_storage()?
-                        .create_range_index(RangeIndexMutation {
-                            name: name.clone(),
-                            entity_type: *entity_type,
-                            entity_token: entity_token.clone(),
-                            property_keys: property_keys.clone(),
-                            if_not_exists: *if_not_exists,
-                        })?;
+                    self.write_storage()?.create_schema_index(SchemaIndexMutation {
+                        name: name.clone(),
+                        index_type: index_type.clone(),
+                        entity_type: *entity_type,
+                        entity_tokens: vec![entity_token.clone()],
+                        property_keys: property_keys.clone(),
+                        if_not_exists: *if_not_exists,
+                    })?;
                 }
                 SchemaCommand::DropIndex { name, if_exists } => {
                     let exists = self
@@ -1387,6 +1389,36 @@ impl Graph {
                         });
                     if exists || !if_exists {
                         self.write_storage()?.drop_schema_index(name)?;
+                    }
+                }
+                SchemaCommand::CreateConstraint {
+                    name,
+                    entity_type,
+                    entity_token,
+                    property_keys,
+                    constraint_type,
+                } => {
+                    self.write_storage()?
+                        .create_schema_constraint(SchemaConstraintMutation {
+                            name: name.clone(),
+                            constraint_type: constraint_type.clone(),
+                            entity_type: *entity_type,
+                            entity_token: entity_token.clone(),
+                            property_keys: property_keys.clone(),
+                        })?;
+                }
+                SchemaCommand::DropConstraint { name, if_exists } => {
+                    let exists = self
+                        .read_storage()
+                        .schema_metadata()
+                        .is_some_and(|metadata| {
+                            metadata
+                                .constraints
+                                .iter()
+                                .any(|constraint| constraint.name == *name)
+                        });
+                    if exists || !if_exists {
+                        self.write_storage()?.drop_schema_constraint(name)?;
                     }
                 }
                 SchemaCommand::Unsupported(command) => {
@@ -3826,6 +3858,79 @@ mod transaction_option_tests {
                 "{query}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn cypher25_schema_indexes_and_constraints_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        for command in [
+            "CREATE RANGE INDEX range_idx FOR (n:Movie) ON (n.year)",
+            "CREATE TEXT INDEX text_idx FOR (n:Movie) ON (n.title)",
+            "CREATE POINT INDEX point_idx FOR (n:Movie) ON (n.location)",
+            "CREATE VECTOR INDEX vector_idx FOR (n:Movie) ON (n.embedding)",
+            "CREATE FULLTEXT INDEX fulltext_idx FOR ()-[r:ACTED_IN]-() ON EACH [r.role]",
+            "CREATE CONSTRAINT movie_title FOR (n:Movie) REQUIRE n.title IS UNIQUE",
+            "CREATE CONSTRAINT movie_year FOR (n:Movie) REQUIRE n.year IS NOT NULL",
+            "CREATE CONSTRAINT rel_since FOR ()-[r:ACTED_IN]-() REQUIRE r.since IS NOT NULL",
+        ] {
+            graph
+                .query(command, Params::new())
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
+        }
+        let indexes = graph
+            .query(
+                "CYPHER 25 SHOW INDEXES YIELD name, type, indexProvider, createStatement \
+                 RETURN name, type ORDER BY name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(indexes.rows.len(), 5);
+        assert_eq!(
+            indexes.rows[0].values,
+            [Value::String("fulltext_idx".to_owned()), Value::String("FULLTEXT".to_owned())]
+        );
+        let constraints = graph
+            .query(
+                "CYPHER 25 SHOW CONSTRAINTS YIELD name, type RETURN name, type ORDER BY name",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(constraints.rows.len(), 3);
+
+        let duplicate = graph
+            .query(
+                "CREATE TEXT INDEX text_idx FOR (n:Movie) ON (n.title)",
+                Params::new(),
+            )
+            .expect_err("duplicate index name must fail");
+        assert!(duplicate.to_string().contains("already exists"));
+        graph
+            .query("CREATE TEXT INDEX text_idx IF NOT EXISTS FOR (n:Movie) ON (n.title)", Params::new())
+            .unwrap();
+        graph
+            .query("DROP INDEX vector_idx", Params::new())
+            .unwrap();
+        graph
+            .query("DROP CONSTRAINT rel_since", Params::new())
+            .unwrap();
+        graph
+            .query("DROP CONSTRAINT rel_since IF EXISTS", Params::new())
+            .unwrap();
+        drop(graph);
+
+        let mut reopened = Graph::open_neo4j(&database).unwrap();
+        let indexes = reopened
+            .query("CYPHER 25 SHOW INDEXES YIELD name RETURN name", Params::new())
+            .unwrap();
+        assert_eq!(indexes.rows.len(), 4);
+        let constraints = reopened
+            .query("CYPHER 25 SHOW CONSTRAINTS YIELD name RETURN name", Params::new())
+            .unwrap();
+        assert_eq!(constraints.rows.len(), 2);
     }
 
     #[test]

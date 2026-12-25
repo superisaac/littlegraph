@@ -150,14 +150,27 @@ pub struct UnionPart {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SchemaCommand {
-    CreateRangeIndex {
+    CreateIndex {
         name: String,
+        index_type: String,
         entity_type: crate::storage_interface::SchemaEntityType,
         entity_token: String,
         property_keys: Vec<String>,
         if_not_exists: bool,
+        options: Option<Expression>,
     },
     DropIndex {
+        name: String,
+        if_exists: bool,
+    },
+    CreateConstraint {
+        name: String,
+        entity_type: crate::storage_interface::SchemaEntityType,
+        entity_token: String,
+        property_keys: Vec<String>,
+        constraint_type: String,
+    },
+    DropConstraint {
         name: String,
         if_exists: bool,
     },

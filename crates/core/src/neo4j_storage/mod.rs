@@ -707,15 +707,60 @@ impl Neo4jStorage {
             .any(|name| name == relationship_type)
     }
 
-    pub(super) fn insert_schema_range_index(
+    pub(super) fn insert_schema_index(
         &mut self,
         id: u64,
         name: String,
+        index_type: String,
+        entity_type: SchemaEntityType,
+        entity_tokens: Vec<String>,
+        property_keys: Vec<String>,
+        unique: bool,
+        provider: String,
+    ) {
+        let matching_type = if index_type == "FULLTEXT" {
+            "PARTIAL_ANY_TOKEN"
+        } else {
+            "COMPLETE_ALL_TOKENS"
+        };
+        self.schema.indexes.push(SchemaIndexDescriptor {
+            id,
+            name,
+            schema: SchemaDescriptor {
+                entity_type,
+                entity_tokens,
+                property_keys,
+                matching_type: matching_type.to_owned(),
+            },
+            index_type,
+            provider,
+            unique,
+            owning_constraint: None,
+        });
+    }
+
+    pub(super) fn remove_schema_index(&mut self, id: u64) {
+        self.schema.indexes.retain(|index| index.id != id);
+    }
+
+    pub(super) fn insert_schema_constraint(
+        &mut self,
+        id: u64,
+        name: String,
+        constraint_type: String,
         entity_type: SchemaEntityType,
         entity_token: String,
         property_keys: Vec<String>,
     ) {
-        self.schema.indexes.push(SchemaIndexDescriptor {
+        let graph_type_dependence = if matches!(constraint_type.as_str(), "UNIQUE" | "UNIQUE_EXISTS")
+        {
+            "UNDESIGNATED"
+        } else {
+            "INDEPENDENT"
+        };
+        let index_type = matches!(constraint_type.as_str(), "UNIQUE" | "UNIQUE_EXISTS")
+            .then(|| "RANGE".to_owned());
+        self.schema.constraints.push(crate::storage_interface::SchemaConstraintDescriptor {
             id,
             name,
             schema: SchemaDescriptor {
@@ -724,15 +769,19 @@ impl Neo4jStorage {
                 property_keys,
                 matching_type: "COMPLETE_ALL_TOKENS".to_owned(),
             },
-            index_type: "RANGE".to_owned(),
-            provider: "range-1.0".to_owned(),
-            unique: false,
-            owning_constraint: None,
+            constraint_type,
+            graph_type_dependence: graph_type_dependence.to_owned(),
+            index_type,
+            owned_index: None,
+            property_types: Vec::new(),
+            endpoint_type: None,
+            endpoint_label: None,
+            required_label: None,
         });
     }
 
-    pub(super) fn remove_schema_index(&mut self, id: u64) {
-        self.schema.indexes.retain(|index| index.id != id);
+    pub(super) fn remove_schema_constraint(&mut self, id: u64) {
+        self.schema.constraints.retain(|constraint| constraint.id != id);
     }
 
     pub(super) fn insert_label_token(&mut self, id: u32, label: String) -> Result<()> {

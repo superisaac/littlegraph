@@ -671,45 +671,188 @@ fn build_specialized_statement(clauses: Vec<Clause>, options: QueryOptions) -> R
 }
 
 fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand {
+    use crate::storage_interface::SchemaEntityType;
     use cypher_rs_zk::SchemaCommand as Command;
 
-    match command {
-        Command::CreateIndex { label, properties } => SchemaCommand::CreateRangeIndex {
+    let property_key = |expression: Expr| -> Result<String> {
+        match expression {
+            Expr::Property { base, key } => match *base {
+                Expr::Variable(_) => Ok(key),
+                _ => Err(Error::UnsupportedQueryFeature(
+                    "schema constraint requires a property expression".to_owned(),
+                )),
+            },
+            _ => Err(Error::UnsupportedQueryFeature(
+                "schema constraint requires a property expression".to_owned(),
+            )),
+        }
+    };
+    let convert_options = |value: Option<Expr>| -> Result<Option<Expression>> {
+        value.map(convert_expression).transpose()
+    };
+    let result = match command {
+        Command::CreateIndex { label, properties } => SchemaCommand::CreateIndex {
             name: format!("index_{label}_{}", properties.join("_")),
-            entity_type: crate::storage_interface::SchemaEntityType::Node,
+            index_type: "RANGE".to_owned(),
+            entity_type: SchemaEntityType::Node,
             entity_token: label,
             property_keys: properties,
             if_not_exists: false,
+            options: None,
         },
-        Command::CreateRangeIndex {
-            options: Some(_), ..
-        }
-        | Command::CreateNamedIndex {
-            options: Some(_), ..
-        } => SchemaCommand::Unsupported(
-            "range index OPTIONS are not implemented by the record backend".to_owned(),
-        ),
-        Command::CreateRangeIndex {
+        Command::CreateNamedIndex {
             name,
             label,
             properties,
             if_not_exists,
-            options: None,
+            options,
             ..
-        }
-        | Command::CreateNamedIndex {
+        } => SchemaCommand::CreateIndex {
             name,
-            label,
-            properties,
-            if_not_exists,
-            options: None,
-            ..
-        } => SchemaCommand::CreateRangeIndex {
-            name,
-            entity_type: crate::storage_interface::SchemaEntityType::Node,
+            index_type: "RANGE".to_owned(),
+            entity_type: SchemaEntityType::Node,
             entity_token: label,
             property_keys: properties,
             if_not_exists,
+            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+        },
+        Command::CreateRangeIndex {
+            name,
+            label,
+            properties,
+            if_not_exists,
+            options,
+            ..
+        } => SchemaCommand::CreateIndex {
+            name,
+            index_type: "RANGE".to_owned(),
+            entity_type: SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: properties,
+            if_not_exists,
+            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+        },
+        Command::CreateTextIndex {
+            name,
+            label,
+            property,
+            if_not_exists,
+            options,
+            ..
+        } => SchemaCommand::CreateIndex {
+            name,
+            index_type: "TEXT".to_owned(),
+            entity_type: SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: vec![property],
+            if_not_exists,
+            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+        },
+        Command::CreatePointIndex {
+            name,
+            label,
+            property,
+            if_not_exists,
+            options,
+            ..
+        } => SchemaCommand::CreateIndex {
+            name,
+            index_type: "POINT".to_owned(),
+            entity_type: SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: vec![property],
+            if_not_exists,
+            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+        },
+        Command::CreateVectorIndex {
+            name,
+            label,
+            property,
+            if_not_exists,
+            options,
+            ..
+        } => SchemaCommand::CreateIndex {
+            name,
+            index_type: "VECTOR".to_owned(),
+            entity_type: SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: vec![property],
+            if_not_exists,
+            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+        },
+        Command::CreateFulltextIndex {
+            name,
+            relationship_type,
+            properties,
+            if_not_exists,
+            options,
+            ..
+        } => SchemaCommand::CreateIndex {
+            name,
+            index_type: "FULLTEXT".to_owned(),
+            entity_type: SchemaEntityType::Relationship,
+            entity_token: relationship_type,
+            property_keys: properties,
+            if_not_exists,
+            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
+        },
+        Command::CreateNamedNodeConstraint {
+            name,
+            label,
+            property,
+            mode,
+            ..
+        } => SchemaCommand::CreateConstraint {
+            name,
+            entity_type: SchemaEntityType::Node,
+            entity_token: label,
+            property_keys: vec![property],
+            constraint_type: match mode {
+                cypher_rs_zk::NamedConstraintMode::Unique => "UNIQUE".to_owned(),
+                cypher_rs_zk::NamedConstraintMode::NodeKey => "UNIQUE_EXISTS".to_owned(),
+                cypher_rs_zk::NamedConstraintMode::NotNull => "EXISTS".to_owned(),
+            },
+        },
+        Command::CreateNamedRelationshipConstraint {
+            name,
+            relationship_type,
+            property,
+            ..
+        } => SchemaCommand::CreateConstraint {
+            name,
+            entity_type: SchemaEntityType::Relationship,
+            entity_token: relationship_type,
+            property_keys: vec![property],
+            constraint_type: "EXISTS".to_owned(),
+        },
+        Command::CreateNodeConstraint {
+            label,
+            expression,
+            unique,
+            ..
+        } => match property_key(expression) {
+            Ok(key) => SchemaCommand::CreateConstraint {
+                name: format!("constraint_{label}_{key}"),
+                entity_type: SchemaEntityType::Node,
+                entity_token: label,
+                property_keys: vec![key],
+                constraint_type: if unique { "UNIQUE" } else { "EXISTS" }.to_owned(),
+            },
+            Err(error) => return error_schema_command(error),
+        },
+        Command::CreateRelationshipConstraint {
+            relationship_type,
+            expression,
+            ..
+        } => match property_key(expression) {
+            Ok(key) => SchemaCommand::CreateConstraint {
+                name: format!("constraint_{relationship_type}_{key}"),
+                entity_type: SchemaEntityType::Relationship,
+                entity_token: relationship_type,
+                property_keys: vec![key],
+                constraint_type: "EXISTS".to_owned(),
+            },
+            Err(error) => return error_schema_command(error),
         },
         Command::DropIndex { label, properties } => SchemaCommand::DropIndex {
             name: format!("index_{label}_{}", properties.join("_")),
@@ -718,28 +861,39 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
         Command::DropNamedIndex {
             name, if_exists, ..
         } => SchemaCommand::DropIndex { name, if_exists },
-        Command::CreateVectorIndex { .. } => {
-            SchemaCommand::Unsupported("vector indexes require a vector index backend".to_owned())
+        Command::DropNamedConstraint { name, if_exists } => {
+            SchemaCommand::DropConstraint { name, if_exists }
         }
-        Command::CreateTextIndex { .. } => {
-            SchemaCommand::Unsupported("text indexes require a text index backend".to_owned())
-        }
-        Command::CreatePointIndex { .. } => {
-            SchemaCommand::Unsupported("point indexes require a point index backend".to_owned())
-        }
-        Command::CreateFulltextIndex { .. } => SchemaCommand::Unsupported(
-            "fulltext indexes require a fulltext index backend".to_owned(),
-        ),
-        Command::CreateNamedNodeConstraint { .. }
-        | Command::CreateNamedRelationshipConstraint { .. }
-        | Command::CreateNodeConstraint { .. }
-        | Command::CreateRelationshipConstraint { .. } => SchemaCommand::Unsupported(
-            "schema constraints require a backend constraint writer".to_owned(),
-        ),
-        other => SchemaCommand::Unsupported(format!("{other:?}")),
-    }
+        Command::DropNodeConstraint {
+            label, expression, ..
+        } => match property_key(expression) {
+            Ok(key) => SchemaCommand::DropConstraint {
+                name: format!("constraint_{label}_{key}"),
+                if_exists: false,
+            },
+            Err(error) => return error_schema_command(error),
+        },
+        Command::DropRelationshipConstraint {
+            relationship_type,
+            expression,
+            ..
+        } => match property_key(expression) {
+            Ok(key) => SchemaCommand::DropConstraint {
+                name: format!("constraint_{relationship_type}_{key}"),
+                if_exists: false,
+            },
+            Err(error) => return error_schema_command(error),
+        },
+    };
+    result
 }
 
+fn error_schema_command(error: Error) -> SchemaCommand {
+    match error {
+        Error::UnsupportedQueryFeature(message) => SchemaCommand::Unsupported(message),
+        other => SchemaCommand::Unsupported(other.to_string()),
+    }
+}
 fn convert_admin_command(
     command: cypher_rs_zk::AdminCommand,
     options: &QueryOptions,
@@ -4312,7 +4466,7 @@ mod tests {
     }
 
     #[test]
-    fn retains_a_stable_constraint_backend_boundary() {
+    fn converts_named_constraint_commands() {
         let Statement::Single(query) = parse_statement(
             "CYPHER 25 CREATE CONSTRAINT movie_name FOR (m:Movie) REQUIRE m.name IS NOT NULL",
         )
@@ -4321,28 +4475,32 @@ mod tests {
         };
         assert!(matches!(
             query.schema_commands.as_slice(),
-            [SchemaCommand::Unsupported(message)] if message.contains("constraint writer")
+            [SchemaCommand::CreateConstraint {
+                constraint_type,
+                property_keys,
+                ..
+            }] if constraint_type == "EXISTS" && property_keys == &["name".to_owned()]
         ));
     }
 
     #[test]
-    fn retains_stable_specialized_index_backend_boundaries() {
-        for (query, message) in [
+    fn converts_specialized_index_commands() {
+        for (query, kind) in [
             (
                 "CYPHER 25 CREATE VECTOR INDEX v FOR (n:Movie) ON (n.embedding)",
-                "vector index backend",
+                "VECTOR",
             ),
             (
                 "CYPHER 25 CREATE TEXT INDEX t FOR (n:Movie) ON (n.title)",
-                "text index backend",
+                "TEXT",
             ),
             (
                 "CYPHER 25 CREATE POINT INDEX p FOR (n:Movie) ON (n.location)",
-                "point index backend",
+                "POINT",
             ),
             (
                 "CYPHER 25 CREATE FULLTEXT INDEX f FOR ()-[r:REL]-() ON EACH [r.title]",
-                "fulltext index backend",
+                "FULLTEXT",
             ),
         ] {
             let Statement::Single(query) = parse_statement(query).expect("parse index boundary")
@@ -4351,7 +4509,7 @@ mod tests {
             };
             assert!(matches!(
                 query.schema_commands.as_slice(),
-                [SchemaCommand::Unsupported(actual)] if actual.contains(message)
+                [SchemaCommand::CreateIndex { index_type, .. }] if index_type == kind
             ));
         }
     }

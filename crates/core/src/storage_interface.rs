@@ -65,6 +65,25 @@ pub(crate) struct RangeIndexMutation {
     pub if_not_exists: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaIndexMutation {
+    pub name: String,
+    pub index_type: String,
+    pub entity_type: SchemaEntityType,
+    pub entity_tokens: Vec<String>,
+    pub property_keys: Vec<String>,
+    pub if_not_exists: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemaConstraintMutation {
+    pub name: String,
+    pub constraint_type: String,
+    pub entity_type: SchemaEntityType,
+    pub entity_token: String,
+    pub property_keys: Vec<String>,
+}
+
 /// Read-only storage operations required to execute a query plan.
 pub(crate) trait StorageInterface {
     fn check_query_control(&self) -> Result<()> {
@@ -209,7 +228,18 @@ pub(crate) trait TransactionalStorage: StorageInterface {
 /// Mutating operations used by Cypher write statements.
 pub(crate) trait WritableStorage: TransactionalStorage {
     #[allow(dead_code)]
-    fn create_range_index(&mut self, _mutation: RangeIndexMutation) -> Result<()> {
+    fn create_range_index(&mut self, mutation: RangeIndexMutation) -> Result<()> {
+        self.create_schema_index(SchemaIndexMutation {
+            name: mutation.name,
+            index_type: "RANGE".to_owned(),
+            entity_type: mutation.entity_type,
+            entity_tokens: vec![mutation.entity_token],
+            property_keys: mutation.property_keys,
+            if_not_exists: mutation.if_not_exists,
+        })
+    }
+
+    fn create_schema_index(&mut self, _mutation: SchemaIndexMutation) -> Result<()> {
         Err(Error::UnsupportedWriteQuery(
             "Neo4j schema mutation is not implemented".to_owned(),
         ))
@@ -219,6 +249,18 @@ pub(crate) trait WritableStorage: TransactionalStorage {
     fn drop_schema_index(&mut self, _name: &str) -> Result<()> {
         Err(Error::UnsupportedWriteQuery(
             "Neo4j schema mutation is not implemented".to_owned(),
+        ))
+    }
+
+    fn create_schema_constraint(&mut self, _mutation: SchemaConstraintMutation) -> Result<()> {
+        Err(Error::UnsupportedWriteQuery(
+            "Neo4j schema constraint mutation is not implemented".to_owned(),
+        ))
+    }
+
+    fn drop_schema_constraint(&mut self, _name: &str) -> Result<()> {
+        Err(Error::UnsupportedWriteQuery(
+            "Neo4j schema constraint mutation is not implemented".to_owned(),
         ))
     }
 
