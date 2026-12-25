@@ -2068,7 +2068,9 @@ fn validate_expression_parameter_refs(expression: &Expression, params: &Params) 
             validate_expression_parameter_refs(length, params)
         }
         Expression::Reverse(expression) => validate_expression_parameter_refs(expression, params),
-        Expression::Abs(expression) => validate_expression_parameter_refs(expression, params),
+        Expression::GraphFunction(_, expression) | Expression::Abs(expression) => {
+            validate_expression_parameter_refs(expression, params)
+        }
         Expression::Rounding { expression, .. } => {
             validate_expression_parameter_refs(expression, params)
         }
@@ -2709,6 +2711,11 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
         Expression::Reverse(expression) => {
             evaluate_reverse_value(evaluate_expression(expression, params)?)
         }
+        Expression::GraphFunction(function, expr) => graph_function_value(
+            &EmptyEntityLookup,
+            *function,
+            evaluate_expression(expr, params)?,
+        ),
         Expression::Abs(expression) => evaluate_abs_value(evaluate_expression(expression, params)?),
         Expression::Rounding { mode, expression } => {
             evaluate_rounding_value(evaluate_expression(expression, params)?, mode)
@@ -3074,6 +3081,11 @@ pub(crate) fn evaluate_row_expression(
         Expression::Reverse(expression) => {
             evaluate_reverse_value(evaluate_row_expression(storage, row, expression, params)?)
         }
+        Expression::GraphFunction(function, expr) => graph_function_value(
+            storage,
+            *function,
+            evaluate_row_expression(storage, row, expr, params)?,
+        ),
         Expression::Abs(expression) => {
             evaluate_abs_value(evaluate_row_expression(storage, row, expression, params)?)
         }
@@ -5971,6 +5983,21 @@ fn labels_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Val
     ))
 }
 
+pub(crate) fn graph_function_value(
+    storage: &dyn StorageInterface,
+    function: crate::cypher::ast::GraphFunction,
+    value: Value,
+) -> Result<Value> {
+    use crate::cypher::ast::GraphFunction;
+    if value == Value::Null {
+        return Ok(Value::Null);
+    }
+    let binding = value_binding(value);
+    match function {
+        GraphFunction::Type => relationship_type_value(storage, &binding),
+    }
+}
+
 fn relationship_type_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     if binding.is_null() {
         return Ok(Value::Null);
@@ -6541,6 +6568,9 @@ fn scalar_expression_column(expression: &Expression) -> String {
         }
         Expression::Reverse(expression) => {
             format!("reverse({})", scalar_expression_column(expression))
+        }
+        Expression::GraphFunction(function, expr) => {
+            format!("{}({})", function.name(), scalar_expression_column(expr))
         }
         Expression::Abs(expression) => format!("abs({})", scalar_expression_column(expression)),
         Expression::Rounding { mode, expression } => {

@@ -516,8 +516,22 @@ pub struct PropertyPredicate {
     pub expression: Expression,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphFunction {
+    Type,
+}
+
+impl GraphFunction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
+    GraphFunction(GraphFunction, Box<Expression>),
     Literal(Value),
     Parameter(String),
     Operand(Operand),

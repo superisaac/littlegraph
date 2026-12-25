@@ -2466,19 +2466,20 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             name,
             arguments: FunctionArguments::Expressions(arguments),
             ..
-        } if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "labels"
-                | "type"
-                | "properties"
-                | "keys"
-                | "id"
-                | "startnode"
-                | "endnode"
-                | "nodes"
-                | "relationships"
-                | "length"
-        ) =>
+        } if matches!(arguments.as_slice(), [Expr::Variable(_)])
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "labels"
+                    | "type"
+                    | "properties"
+                    | "keys"
+                    | "id"
+                    | "startnode"
+                    | "endnode"
+                    | "nodes"
+                    | "relationships"
+                    | "length"
+            ) =>
         {
             let [Expr::Variable(variable)] = arguments.as_slice() else {
                 return Err(Error::Validation(format!("{name}() requires one variable")));
@@ -2888,6 +2889,10 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 "tail" => Ok(Expression::Tail(argument)),
                 "size" => Ok(Expression::Size(argument)),
                 "reverse" => Ok(Expression::Reverse(argument)),
+                "type" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::Type,
+                    argument,
+                )),
                 "abs" => Ok(Expression::Abs(argument)),
                 "sqrt" => Ok(Expression::Sqrt(argument)),
                 "round" => Ok(Expression::Round(argument)),

@@ -7701,6 +7701,30 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn path25_nested_type() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:PathLeft {id:1})",
+            "CREATE (:PathMiddle {id:2})",
+            "CREATE (:PathRight {id:3})",
+            "MATCH (a:PathLeft),(b:PathMiddle) CREATE (a)-[:STEP]->(b)",
+            "MATCH (a:PathMiddle),(b:PathRight) CREATE (a)-[:STEP]->(b)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+
+        let result = graph.query("CYPHER 25 MATCH (:PathLeft)-[rs:STEP*2..2]->(:PathRight) RETURN type(head(rs)) AS t, count(type(last(rs))) AS n",Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::String("STEP".to_owned()), Value::Integer(1)]
+        );
+    }
+
+    #[test]
     fn path25_named_fixed_anonymous_edges() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -8846,6 +8870,7 @@ fn collect_expression_variables_inner(expression: &Expression, variables: &mut B
         | Expression::Tail(expression)
         | Expression::Size(expression)
         | Expression::Reverse(expression)
+        | Expression::GraphFunction(_, expression)
         | Expression::Abs(expression)
         | Expression::Sign(expression)
         | Expression::Sqrt(expression)
@@ -9281,6 +9306,10 @@ fn substitute_expression_value(
         Expression::Reverse(expression) => Expression::Reverse(Box::new(
             substitute_expression_value(expression, variable, value),
         )),
+        Expression::GraphFunction(function, expression) => Expression::GraphFunction(
+            *function,
+            Box::new(substitute_expression_value(expression, variable, value)),
+        ),
         Expression::Abs(expression) => Expression::Abs(Box::new(substitute_expression_value(
             expression, variable, value,
         ))),
@@ -10106,6 +10135,9 @@ fn evaluate_write_expression(expression: &Expression, params: &Params) -> Result
         Expression::Reverse(expression) => {
             evaluate_write_reverse_value(evaluate_write_expression(expression, params)?)
         }
+        Expression::GraphFunction(_, _) => Err(Error::Validation(
+            "graph function requires a graph binding".to_owned(),
+        )),
         Expression::Abs(expression) => {
             evaluate_write_abs_value(evaluate_write_expression(expression, params)?)
         }
@@ -10490,6 +10522,13 @@ fn evaluate_write_expression_with_entities(
         Expression::Reverse(expression) => evaluate_write_reverse_value(
             evaluate_write_expression_with_entities(storage, ids, expression, params)?,
         ),
+        Expression::GraphFunction(function, expression) => {
+            crate::cypher::executor::graph_function_value(
+                storage,
+                *function,
+                evaluate_write_expression_with_entities(storage, ids, expression, params)?,
+            )
+        }
         Expression::Abs(expression) => evaluate_write_abs_value(
             evaluate_write_expression_with_entities(storage, ids, expression, params)?,
         ),
