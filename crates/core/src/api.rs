@@ -2718,13 +2718,29 @@ impl Drop for Transaction<'_> {
 
 fn is_write_statement(statement: &Statement) -> Result<bool> {
     fn query_writes(query: &Query) -> Result<bool> {
-        if query.has_row_update()
-            || query
-                .transaction_subqueries
-                .iter()
-                .any(|transaction| transaction.query.has_row_update())
-        {
+        if query.update.is_some() || !query.schema_commands.is_empty() {
             return Ok(true);
+        }
+        for nested in query
+            .next_segments
+            .iter()
+            .chain(
+                query
+                    .when_branches
+                    .iter()
+                    .map(|branch| branch.query.as_ref()),
+            )
+            .chain(query.union_parts.iter().map(|part| &part.query))
+            .chain(
+                query
+                    .transaction_subqueries
+                    .iter()
+                    .map(|subquery| subquery.query.as_ref()),
+            )
+        {
+            if query_writes(nested)? {
+                return Ok(true);
+            }
         }
         query
             .procedure_calls
@@ -2737,7 +2753,7 @@ fn is_write_statement(statement: &Statement) -> Result<bool> {
     }
 
     match statement {
-        Statement::Single(query) => Ok(!query.schema_commands.is_empty() || query_writes(query)?),
+        Statement::Single(query) => query_writes(query),
         _ => Ok(true),
     }
 }
@@ -6967,6 +6983,30 @@ mod transaction_option_tests {
             .collect::<Vec<_>>();
         assert!(!property_keys.contains(&Value::String("rollbackOne".to_owned())));
         assert!(!property_keys.contains(&Value::String("rollbackTwo".to_owned())));
+    }
+
+    #[test]
+    fn read_only_transactions_check_nested_write_procedures() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CYPHER 25 RETURN 'NestedToken' AS k NEXT CALL db.createProperty(k) RETURN k",
+            "CYPHER 25 WHEN false THEN { CALL db.createProperty('NestedToken') FINISH }",
+        ] {
+            let mut tx = graph
+                .transaction_with_options(TransactionOptions {
+                    read_only: true,
+                    ..TransactionOptions::default()
+                })
+                .unwrap();
+            assert!(
+                matches!(tx.query(query, Params::new()), Err(Error::AccessMode)),
+                "{query}"
+            );
+            tx.rollback().unwrap();
+        }
     }
 
     #[test]
