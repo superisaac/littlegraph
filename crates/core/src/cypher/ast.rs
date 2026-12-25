@@ -518,6 +518,8 @@ pub struct PropertyPredicate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphFunction {
+    Properties,
+    Keys,
     Labels,
     Length,
     Nodes,
@@ -531,6 +533,8 @@ impl GraphFunction {
     pub fn name(self) -> &'static str {
         match self {
             Self::Type => "type",
+            Self::Properties => "properties",
+            Self::Keys => "keys",
             Self::Labels => "labels",
             Self::Length => "length",
             Self::Nodes => "nodes",

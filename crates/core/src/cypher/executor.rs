@@ -5995,6 +5995,8 @@ pub(crate) fn graph_function_value(
     let binding = value_binding(value);
     match function {
         GraphFunction::Type => relationship_type_value(storage, &binding),
+        GraphFunction::Properties => properties_value(storage, &binding),
+        GraphFunction::Keys => keys_value(storage, &binding),
         GraphFunction::Labels => labels_value(storage, &binding),
         GraphFunction::Length => path_length_value(&binding),
         GraphFunction::Nodes => path_nodes_value(storage, &binding),
@@ -6024,6 +6026,7 @@ fn relationship_type_value(storage: &dyn StorageInterface, binding: &Binding) ->
 
 fn properties_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     match binding {
+        Binding::Value(Value::Map(map)) => Ok(Value::Map(map.clone())),
         Binding::Null => Ok(Value::Null),
         Binding::Node(node_id) => Ok(Value::Map(
             storage_node(storage, *node_id)?.properties.clone(),
@@ -6112,6 +6115,7 @@ fn binding_properties(
 
 fn keys_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
     let properties = match binding {
+        Binding::Value(Value::Map(map)) => map,
         Binding::Null => return Ok(Value::Null),
         Binding::Node(node_id) => &storage_node(storage, *node_id)?.properties,
         Binding::Relationship(relationship_id) => {
