@@ -375,6 +375,9 @@ fn plan_with_external_bindings(
         )?,
     )?;
 
+    for command in &query.schema_commands {
+        validate_schema_command(command)?;
+    }
     let mut transaction_subqueries = Vec::new();
     let mut transaction_outputs = Vec::new();
     for transaction in std::mem::take(&mut query.transaction_subqueries) {
@@ -1618,6 +1621,76 @@ fn validate_row_count(name: &str, row_count: Option<&RowCount>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn validate_schema_command(command: &crate::cypher::ast::SchemaCommand) -> Result<()> {
+    let crate::cypher::ast::SchemaCommand::CreateIndex {
+        index_type, options, ..
+    } = command
+    else {
+        return Ok(());
+    };
+    if index_type != "VECTOR" {
+        return Ok(());
+    }
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let Some(config) = schema_options_map(options) else {
+        return Ok(());
+    };
+    let mut vector_entries = config.clone();
+    if let Some(nested) = config.iter().find_map(|(key, value)| {
+        (key.eq_ignore_ascii_case("indexConfig")).then_some(value)
+    }) {
+        if let Some(nested) = schema_options_map(nested) {
+            vector_entries.extend(nested);
+        }
+    }
+    for (key, value) in vector_entries {
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "dimensions" || key_lower == "vector.dimensions" {
+            match value {
+                Expression::Literal(crate::value::Value::Integer(value)) => {
+                    if !(1..=4096).contains(&value) {
+                        return Err(Error::Validation(format!(
+                            "vector index dimensions {value} are outside 1..=4096"
+                        )));
+                    }
+                }
+                Expression::Subtract(_, _) => {
+                    return Err(Error::Validation(
+                        "vector index dimensions must be positive".to_owned(),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        if key_lower == "similarity_function" || key_lower == "vector.similarity_function" {
+            let name = match &value {
+                Expression::Literal(crate::value::Value::String(name)) => Some(name.as_str()),
+                Expression::Operand(Operand::Variable(name)) => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                if !matches!(name.to_ascii_lowercase().as_str(), "cosine" | "euclidean") {
+                    return Err(Error::Validation(format!(
+                        "vector index similarity function `{name}` is unsupported"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn schema_options_map(
+    expression: &Expression,
+) -> Option<BTreeMap<String, Expression>> {
+    match expression {
+        Expression::Map(entries) => Some(entries.clone()),
+        _ => None,
+    }
 }
 
 fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Result<()> {

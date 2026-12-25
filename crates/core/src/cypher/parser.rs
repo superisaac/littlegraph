@@ -783,18 +783,43 @@ fn convert_schema_command(command: cypher_rs_zk::SchemaCommand) -> SchemaCommand
             name,
             label,
             property,
+            dimensions,
+            similarity_function,
             if_not_exists,
             options,
             ..
-        } => SchemaCommand::CreateIndex {
-            name,
-            index_type: "VECTOR".to_owned(),
-            entity_type: SchemaEntityType::Node,
-            entity_token: label,
-            property_keys: vec![property],
-            if_not_exists,
-            options: match convert_options(options) { Ok(value) => value, Err(error) => return error_schema_command(error) },
-        },
+        } => {
+            let mut legacy = BTreeMap::new();
+            if let Some(dimensions) = dimensions {
+                legacy.insert(
+                    "dimensions".to_owned(),
+                    Expression::Literal(Value::Integer(dimensions as i64)),
+                );
+            }
+            if let Some(similarity_function) = similarity_function {
+                legacy.insert(
+                    "similarity_function".to_owned(),
+                    Expression::Literal(Value::String(similarity_function)),
+                );
+            }
+            let options = if legacy.is_empty() {
+                match convert_options(options) {
+                    Ok(value) => value,
+                    Err(error) => return error_schema_command(error),
+                }
+            } else {
+                Some(Expression::Map(legacy))
+            };
+            SchemaCommand::CreateIndex {
+                name,
+                index_type: "VECTOR".to_owned(),
+                entity_type: SchemaEntityType::Node,
+                entity_token: label,
+                property_keys: vec![property],
+                if_not_exists,
+                options,
+            }
+        }
         Command::CreateFulltextIndex {
             name,
             relationship_type,

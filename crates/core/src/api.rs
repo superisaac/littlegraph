@@ -998,58 +998,71 @@ impl Graph {
                 MergeStatement::Relationship {
                     pattern, actions, ..
                 } => {
-                    let merge_pattern = relationship_create_pattern(pattern)?;
-                    let relationship_variable = merge_pattern.relationship.variable.clone();
-                    let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
-                    let start_endpoint = pattern.start.clone();
-                    let end_endpoint = pattern
-                        .chains
-                        .first()
-                        .expect("relationship merge has one chain")
-                        .node
-                        .clone();
                     for row in rows {
                         self.check_query_control()?;
-                        let (start, start_created) =
-                            self.merge_row_endpoint(row, &start_endpoint, params)?;
-                        let (end, end_created) =
-                            self.merge_row_endpoint(row, &end_endpoint, params)?;
-                        let direction = merge_pattern.relationship.direction;
-                        let (start, end) = relationship_write_endpoints(start, end, direction);
-                        let properties = self.evaluate_row_properties(
-                            row,
-                            &merge_pattern.relationship.properties,
-                            merge_pattern.relationship.property_map.as_deref(),
-                            params,
-                        )?;
-                        let (relationship_id, created) = match find_merge_relationship(
-                            &self.read_storage(),
-                            start,
-                            end,
-                            direction,
-                            &merge_pattern.relationship.types,
-                            &properties,
-                        )? {
-                            Some(id) => (id, false),
-                            None => (
-                                self.write_storage()?.create_relationship(
+                        let mut created = false;
+                        let (mut current_id, start_created) =
+                            self.merge_row_endpoint(row, &pattern.start, params)?;
+                        created |= start_created;
+                        let mut path_nodes = pattern.variable.as_ref().map(|_| vec![current_id]);
+                        let mut path_relationships = Vec::new();
+                        for chain in &pattern.chains {
+                            let (next_id, node_created) =
+                                self.merge_row_endpoint(row, &chain.node, params)?;
+                            created |= node_created;
+                            let direction = chain.relationship.direction;
+                            let (start, end) =
+                                relationship_write_endpoints(current_id, next_id, direction);
+                            let properties = self.evaluate_row_properties(
+                                row,
+                                &chain.relationship.properties,
+                                chain.relationship.property_map.as_deref(),
+                                params,
+                            )?;
+                            let relationship_type = relationship_create_type(&chain.relationship)?;
+                            let (relationship_id, relationship_created) =
+                                match find_merge_relationship(
+                                    &self.read_storage(),
                                     start,
                                     end,
-                                    relationship_type.clone(),
-                                    properties,
-                                )?,
-                                true,
-                            ),
-                        };
-                        if let Some(variable) = relationship_variable.as_deref() {
-                            row.insert(variable.to_owned(), Binding::Relationship(relationship_id));
+                                    direction,
+                                    &chain.relationship.types,
+                                    &properties,
+                                )? {
+                                    Some(id) => (id, false),
+                                    None => (
+                                        self.write_storage()?.create_relationship(
+                                            start,
+                                            end,
+                                            relationship_type,
+                                            properties,
+                                        )?,
+                                        true,
+                                    ),
+                                };
+                            created |= relationship_created;
+                            if let Some(variable) = &chain.relationship.variable {
+                                row.insert(
+                                    variable.clone(),
+                                    Binding::Relationship(relationship_id),
+                                );
+                            }
+                            if let Some(nodes) = &mut path_nodes {
+                                nodes.push(next_id);
+                                path_relationships.push(relationship_id);
+                            }
+                            current_id = next_id;
                         }
-                        self.execute_row_merge_actions(
-                            row,
-                            created || start_created || end_created,
-                            actions,
-                            params,
-                        )?;
+                        if let (Some(variable), Some(nodes)) = (&pattern.variable, path_nodes) {
+                            row.insert(
+                                variable.clone(),
+                                Binding::Path(crate::cypher::executor::PathBinding::new(
+                                    nodes,
+                                    path_relationships,
+                                )),
+                            );
+                        }
+                        self.execute_row_merge_actions(row, created, actions, params)?;
                     }
                 }
             },
@@ -3860,6 +3873,32 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(relationships.rows[0].values[0], Value::Integer(1));
+
+        for _ in 0..2 {
+            let chain = graph
+                .query(
+                    "MERGE (a:ChainNode {id: 1})-[:CHAIN_A]->(b:ChainNode {id: 2}) \
+                     -[:CHAIN_B]->(c:ChainNode {id: 3}) \
+                     RETURN a.id AS a, b.id AS b, c.id AS c",
+                    Params::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                chain.rows[0].values,
+                [Value::Integer(1), Value::Integer(2), Value::Integer(3)]
+            );
+        }
+        let chain_nodes = graph
+            .query("MATCH (n:ChainNode) RETURN count(n) AS total", Params::new())
+            .unwrap();
+        assert_eq!(chain_nodes.rows[0].values[0], Value::Integer(3));
+        let chain_relationships = graph
+            .query(
+                "MATCH ()-[r:CHAIN_A|CHAIN_B]->() RETURN count(r) AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(chain_relationships.rows[0].values[0], Value::Integer(2));
     }
 
     #[test]
@@ -3999,6 +4038,20 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(constraints.rows.len(), 3);
 
+        let invalid_vector = graph
+            .query(
+                "CREATE VECTOR INDEX invalid_vector FOR (n:Movie) ON (n.embedding) OPTIONS { DIMENSIONS: 0 }",
+                Params::new(),
+            )
+            .expect_err("zero vector dimensions must fail");
+        assert!(invalid_vector.to_string().contains("dimensions"), "{invalid_vector}");
+        let invalid_similarity = graph
+            .query(
+                "CREATE VECTOR INDEX invalid_similarity FOR (n:Movie) ON (n.embedding) OPTIONS { DIMENSIONS: 8, SIMILARITY_FUNCTION: manhattan }",
+                Params::new(),
+            )
+            .expect_err("unknown vector similarity must fail");
+        assert!(invalid_similarity.to_string().contains("similarity function"), "{invalid_similarity}");
         let duplicate = graph
             .query(
                 "CREATE TEXT INDEX text_idx FOR (n:Movie) ON (n.title)",
