@@ -903,7 +903,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "littlegraph"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clap",
  "libc",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-bolt"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "littlegraph-core",
  "log",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "cypher-rs-zk",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-mcp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum 0.8.9",
  "axum-server 0.8.0",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-python"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "littlegraph-core",
  "pyo3",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "littlegraph-query-api"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum 0.7.9",
  "axum-server 0.7.3",

@@ -15,7 +15,7 @@ categories = ["database", "network-programming"]
 fuzzing = []
 
 [dependencies]
-littlegraph-core = { version = "0.2.1", path = "../core" }
+littlegraph-core = { version = "0.3.0", path = "../core" }
 log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"

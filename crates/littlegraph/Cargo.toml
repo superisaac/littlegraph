@@ -13,10 +13,10 @@ categories = ["database", "command-line-utilities"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-littlegraph-bolt = { version = "0.2.1", path = "../bolt" }
-littlegraph-core = { version = "0.2.1", path = "../core" }
-littlegraph-mcp = { version = "0.2.1", path = "../mcp" }
-littlegraph-query-api = { version = "0.2.1", path = "../query-api" }
+littlegraph-bolt = { version = "0.3.0", path = "../bolt" }
+littlegraph-core = { version = "0.3.0", path = "../core" }
+littlegraph-mcp = { version = "0.3.0", path = "../mcp" }
+littlegraph-query-api = { version = "0.3.0", path = "../query-api" }
 rustyline = "14.0"
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 tokio = { version = "1.39", features = ["rt-multi-thread", "signal", "sync"] }
