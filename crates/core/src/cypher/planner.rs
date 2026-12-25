@@ -442,6 +442,17 @@ fn plan_with_external_bindings(
         },
         None => {}
     }
+    if let Some(RowUpdate::Merge(
+        crate::cypher::ast::MergeStatement::Node { actions, .. }
+        | crate::cypher::ast::MergeStatement::Relationship { actions, .. },
+    )) = &query.update
+    {
+        for action in actions {
+            for item in &action.items {
+                validate_set_item(item, &bound_variables)?;
+            }
+        }
+    }
     validate_match_predicates_from(
         &pre_with_match_clauses,
         external_bindings.to_vec(),

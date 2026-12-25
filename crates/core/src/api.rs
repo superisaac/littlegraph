@@ -5092,6 +5092,12 @@ mod transaction_option_tests {
             )
             .unwrap_err();
         assert!(result.to_string().contains("missing"));
+        graph
+            .query(
+                "CYPHER 25 WHEN true THEN MERGE (n:BadScope) ON MATCH SET n.v = undefined FINISH",
+                Params::new(),
+            )
+            .unwrap_err();
         let result = graph
             .query("MATCH (n) RETURN count(n)", Params::new())
             .unwrap();
