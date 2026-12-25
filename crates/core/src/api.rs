@@ -560,7 +560,7 @@ impl Graph {
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.union_parts.is_empty() {
-            return execute_with_rows(&self.read_storage(), plan, params, vec![Row::new()]);
+            return self.execute_plan_with_rows(plan, params, vec![Row::new()]);
         }
         if !plan.when_branches.is_empty() {
             let branches = std::mem::take(&mut plan.when_branches);
@@ -642,24 +642,15 @@ impl Graph {
             ));
         }
         validate_graph_selection(&self.read_storage(), plan.graph_selection.as_ref(), params)?;
-        if !plan.union_parts.is_empty() {
-            return execute_with_rows(&self.read_storage(), plan, params, input_rows);
-        }
-        if !plan.when_branches.is_empty() {
+        let segments = std::mem::take(&mut plan.next_segments);
+        let mut result = if !plan.union_parts.is_empty() {
+            execute_with_rows(&self.read_storage(), plan, params, input_rows)?
+        } else if !plan.when_branches.is_empty() {
             let branches = std::mem::take(&mut plan.when_branches);
-            let segments = std::mem::take(&mut plan.next_segments);
             let context = execute_with_rows(&self.read_storage(), plan, params, input_rows)?;
             let input_rows = query_result_to_rows(context);
-            let mut result =
-                self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?;
-            for segment in segments {
-                let input_rows = query_result_to_rows(result);
-                result = self.execute_plan_with_rows(segment, params, input_rows)?;
-            }
-            return Ok(result);
-        }
-        let segments = std::mem::take(&mut plan.next_segments);
-        let mut result = if plan.update.is_some() {
+            self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?
+        } else if plan.update.is_some() {
             self.execute_row_update(plan, params, input_rows, !segments.is_empty())?
         } else if plan.finish {
             QueryResult {
@@ -5399,6 +5390,26 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(2)]);
+    }
+
+    #[test]
+    fn union_next_dispatches_writes_after_distinct_and_all() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for (operator, expected) in [("UNION", 1), ("UNION ALL", 2)] {
+            let query = format!("CYPHER 25 RETURN 1 AS k {operator} RETURN 1 AS k NEXT WHEN true THEN CREATE (n:UnionWrite {{v:k}}) RETURN n.v AS v");
+            let result = graph.query(&query, Params::new()).unwrap();
+            assert_eq!(result.rows.len(), expected);
+            assert_eq!(result.rows[0].values, [Value::Integer(1)]);
+        }
+        let error = graph.query("CYPHER 25 RETURN 1 AS k UNION ALL RETURN 0 AS k NEXT WHEN true THEN CREATE (:UnionWrite {v: 10 / k}) FINISH", Params::new());
+        assert!(error.is_err());
+        let result = graph
+            .query("MATCH (n:UnionWrite) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values, [Value::Integer(3)]);
     }
 
     #[test]
