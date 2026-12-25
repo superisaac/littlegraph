@@ -676,6 +676,21 @@ impl Graph {
         Ok(result)
     }
 
+    fn evaluate_row_properties(
+        &self,
+        row: &Row,
+        properties: &[crate::cypher::ast::PropertyPredicate],
+        params: &Params,
+    ) -> Result<Properties> {
+        properties
+            .iter()
+            .map(|property| {
+                evaluate_row_expression(&self.read_storage(), row, &property.expression, params)
+                    .map(|value| (property.key.clone(), value))
+            })
+            .collect()
+    }
+
     fn execute_row_update(
         &mut self,
         plan: crate::cypher::planner::Plan,
@@ -688,19 +703,7 @@ impl Graph {
             Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
                 for row in &mut rows {
                     self.check_query_control()?;
-                    let properties = node
-                        .properties
-                        .iter()
-                        .map(|property| {
-                            evaluate_row_expression(
-                                &self.read_storage(),
-                                row,
-                                &property.expression,
-                                params,
-                            )
-                            .map(|value| (property.key.clone(), value))
-                        })
-                        .collect::<Result<Properties>>()?;
+                    let properties = self.evaluate_row_properties(row, &node.properties, params)?;
                     let id = self
                         .write_storage()?
                         .create_node(node.labels.clone(), properties)?;
@@ -740,14 +743,9 @@ impl Graph {
                         );
                         let relationship_type =
                             relationship_create_type(&create_pattern.relationship)?;
-                        let ids = BTreeMap::from([
-                            (create_pattern.start_variable.clone(), EntityId::Node(start)),
-                            (create_pattern.end_variable.clone(), EntityId::Node(end)),
-                        ]);
-                        let properties = relationship_properties_with_entities(
-                            &self.read_storage(),
-                            &ids,
-                            &create_pattern.relationship,
+                        let properties = self.evaluate_row_properties(
+                            row,
+                            &create_pattern.relationship.properties,
                             params,
                         )?;
                         let relationship_id = self.write_storage()?.create_relationship(
@@ -834,19 +832,8 @@ impl Graph {
                 MergeStatement::Node { node, actions, .. } => {
                     for row in &mut rows {
                         self.check_query_control()?;
-                        let properties = node
-                            .properties
-                            .iter()
-                            .map(|property| {
-                                evaluate_row_expression(
-                                    &self.read_storage(),
-                                    row,
-                                    &property.expression,
-                                    params,
-                                )
-                                .map(|value| (property.key.clone(), value))
-                            })
-                            .collect::<Result<Properties>>()?;
+                        let properties =
+                            self.evaluate_row_properties(row, &node.properties, params)?;
                         let id =
                             self.merge_node_with_properties(node, actions, properties, params)?;
                         if let Some(variable) = &node.variable {
@@ -5091,6 +5078,30 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(2)]);
+    }
+
+    #[test]
+    fn conditional_create_resolves_row_create_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:PropLeft {id: 4})", "CREATE (:PropRight {id: 5})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (a:PropLeft),(b:PropRight) RETURN a,b,7 AS key NEXT WHEN true THEN CREATE (a)<-[r:ROW_CREATE {v: key, leftId: a.id}]-(b) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query(
+                "MATCH (:PropRight)-[r:ROW_CREATE]->(:PropLeft) RETURN r.v, r.leftId",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(7), Value::Integer(4)]
+        );
     }
 
     #[test]
