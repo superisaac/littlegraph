@@ -332,6 +332,16 @@ fn plan_with_external_bindings(
             }
         }
         Some(RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern)) => {
+            for endpoint in std::iter::once(&pattern.start)
+                .chain(pattern.chains.iter().map(|chain| &chain.node))
+            {
+                let name = endpoint.variable.as_deref().ok_or_else(|| {
+                    Error::UnsupportedWriteQuery(
+                        "Conditional relationship creation requires named endpoints".to_owned(),
+                    )
+                })?;
+                validate_return_variable(name, &bound_variables)?;
+            }
             for chain in &pattern.chains {
                 for property in &chain.relationship.properties {
                     validate_expression(&property.expression, &bound_variables)?;

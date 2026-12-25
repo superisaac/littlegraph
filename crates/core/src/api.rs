@@ -5144,7 +5144,11 @@ mod transaction_option_tests {
         let database = home.path().join("data/databases/neo4j");
         Neo4jStorage::initialize_if_empty(&database).unwrap();
         let mut graph = Graph::open_neo4j_writable(&database).unwrap();
-        for pattern in ["(a)-[:T {ok:1, bad:missing}]->(b)", "(a)-[a:T]->(b)"] {
+        for pattern in [
+            "(a)-[:T {ok:1, bad:missing}]->(b)",
+            "(a)-[a:T]->(b)",
+            "(a)-[:T]->(unknown)",
+        ] {
             let query = format!(
                 "CYPHER 25 MATCH (a),(b) RETURN a,b NEXT WHEN false THEN CREATE {pattern} FINISH"
             );
