@@ -3934,6 +3934,26 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn deleting_parallel_relationships_preserves_sparse_chain_degrees() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:SparseLeft)", "CREATE (:SparseRight)",
+            "MATCH (a:SparseLeft), (b:SparseRight) CREATE (a)-[:OLDER]->(b)",
+            "MATCH (a:SparseLeft), (b:SparseRight) CREATE (a)-[:NEWER]->(b)",
+            "CYPHER 25 MATCH (a)-[r:OLDER]->(b), (a)-[s:NEWER]->(b) RETURN r,s NEXT WHEN true THEN DELETE r,s FINISH"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        drop(graph);
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query("MATCH ()-[r]->() RETURN count(r)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
     fn conditional_delete_removes_multiple_bound_relationships() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

@@ -1357,6 +1357,36 @@ impl Neo4jStorage {
         Ok(id)
     }
 
+    fn decrement_sparse_degree(
+        &mut self,
+        node_id: u64,
+        patches: &mut BTreeMap<u64, [u8; 34]>,
+    ) -> Result<()> {
+        let head = self
+            .nodes
+            .records
+            .iter()
+            .find(|node| node.neo4j_id == node_id)
+            .and_then(|node| node.next_relationship)
+            .ok_or_else(|| {
+                crate::Error::Validation("missing sparse relationship head".to_owned())
+            })?;
+        let record = relationship_record_mut(&mut self.relationships.records, head)?;
+        let (_, _, first, degree) = chain_state(record, node_id)?;
+        if !first || degree < 2 {
+            return Err(crate::Error::Validation(
+                "invalid sparse relationship head degree".to_owned(),
+            ));
+        }
+        set_chain_previous(record, node_id, true, degree - 1)?;
+        patches.insert(
+            head,
+            relationship::encode_catalog_record(record)
+                .map_err(crate::Error::UnsupportedWriteQuery)?,
+        );
+        Ok(())
+    }
+
     pub(super) fn delete_sparse_relationship(
         &mut self,
         id: RelationshipId,
@@ -1434,6 +1464,7 @@ impl Neo4jStorage {
                     )));
                 }
             } else {
+                self.decrement_sparse_degree(node_id, &mut record_patches)?;
                 let previous_id = previous.ok_or_else(|| {
                     crate::Error::Validation(
                         "non-head relationship has no previous link".to_owned(),
@@ -1553,6 +1584,7 @@ impl Neo4jStorage {
                         );
                     }
                 } else {
+                    self.decrement_sparse_degree(node_id, &mut record_patches)?;
                     let previous_id = previous.ok_or_else(|| {
                         crate::Error::Validation(
                             "sparse relationship has no previous link".to_owned(),
