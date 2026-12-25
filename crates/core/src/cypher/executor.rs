@@ -720,7 +720,7 @@ fn read_https_csv(target: &str) -> Result<String> {
     Ok(body.to_owned())
 }
 
-fn apply_procedure_call(
+pub(crate) fn apply_procedure_call(
     storage: &dyn StorageInterface,
     params: &Params,
     rows: Vec<Row>,
@@ -764,27 +764,7 @@ fn apply_procedure_call(
     Ok(output_rows)
 }
 
-pub(crate) fn evaluate_write_calls(
-    storage: &dyn StorageInterface,
-    params: &Params,
-    rows: &[Row],
-    calls: &[crate::cypher::planner::PlannedProcedureCall],
-) -> Result<Vec<Vec<Vec<Value>>>> {
-    calls
-        .iter()
-        .map(|call| {
-            let signature = resolve_procedure(&call.name)?;
-            rows.iter()
-                .map(|row| {
-                    storage.check_query_control()?;
-                    evaluate_procedure_arguments(storage, params, row, call, signature)
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn evaluate_procedure_arguments(
+pub(crate) fn evaluate_procedure_arguments(
     storage: &dyn StorageInterface,
     params: &Params,
     row: &Row,

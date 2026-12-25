@@ -21,9 +21,9 @@ use crate::cypher::ast::{
     TransactionErrorFallback, TransactionErrorMode, TrigonometricMode, TrimMode,
 };
 use crate::cypher::executor::{
-    evaluate_count_query, evaluate_exists_query, evaluate_first_with_inputs,
-    evaluate_initial_inputs, evaluate_plan_rows, evaluate_remaining_inputs,
-    evaluate_row_expression, evaluate_second_with_inputs, evaluate_write_calls, execute,
+    apply_procedure_call, evaluate_count_query, evaluate_exists_query, evaluate_first_with_inputs,
+    evaluate_initial_inputs, evaluate_plan_rows, evaluate_procedure_arguments,
+    evaluate_remaining_inputs, evaluate_row_expression, evaluate_second_with_inputs, execute,
     execute_with_rows, pattern_matches, project_plan_rows, query_result_to_rows, reorder_record,
     select_when_branch, validate_graph_selection, Binding, Row,
 };
@@ -1608,26 +1608,13 @@ impl Graph {
         params: &Params,
         input: Vec<Row>,
     ) -> Result<QueryResult> {
-        let procedure_stages = [
-            &plan.procedure_calls,
-            &plan.post_with_procedure_calls,
-            &plan.post_with_with_procedure_calls,
-        ];
-        if procedure_stages
-            .iter()
-            .flat_map(|calls| calls.iter())
-            .any(|call| call.mode != ProcedureMode::Write)
-        {
-            return Err(Error::Validation(
-                "mixing READ and WRITE procedures in one query is not supported".to_owned(),
-            ));
-        }
         let rows = evaluate_initial_inputs(&self.read_storage(), &plan, params, input)?;
-        self.run_write_calls(&plan.procedure_calls, params, &rows)?;
+        let rows = self.execute_procedure_stage(&plan.procedure_calls, params, rows)?;
         let rows = evaluate_first_with_inputs(&self.read_storage(), &plan, params, rows)?;
-        self.run_write_calls(&plan.post_with_procedure_calls, params, &rows)?;
+        let rows = self.execute_procedure_stage(&plan.post_with_procedure_calls, params, rows)?;
         let rows = evaluate_second_with_inputs(&self.read_storage(), &plan, params, rows)?;
-        self.run_write_calls(&plan.post_with_with_procedure_calls, params, &rows)?;
+        let rows =
+            self.execute_procedure_stage(&plan.post_with_with_procedure_calls, params, rows)?;
         let rows = evaluate_remaining_inputs(&self.read_storage(), &plan, params, rows)?;
         if plan.finish || plan.returns.is_empty() {
             return Ok(QueryResult {
@@ -1638,27 +1625,34 @@ impl Graph {
         project_plan_rows(&self.read_storage(), &plan, params, rows)
     }
 
-    fn run_write_calls(
+    fn execute_procedure_stage(
         &mut self,
         calls: &[crate::cypher::planner::PlannedProcedureCall],
         params: &Params,
-        rows: &[Row],
-    ) -> Result<()> {
-        let arguments = evaluate_write_calls(&self.read_storage(), params, rows, calls)?;
-        for (call, arguments_by_row) in calls.iter().zip(arguments) {
+        mut rows: Vec<Row>,
+    ) -> Result<Vec<Row>> {
+        for call in calls {
             let signature = resolve_procedure(&call.name)?;
-            let ProcedureHandler::Write(handler) = signature.handler else {
-                return Err(Error::Validation(format!(
-                    "procedure `{}` does not have a WRITE handler",
-                    call.name
-                )));
-            };
-            for arguments in arguments_by_row {
-                self.check_query_control()?;
-                handler(self.write_storage()?, &arguments)?;
+            match signature.handler {
+                ProcedureHandler::Read(_) => {
+                    rows = apply_procedure_call(&self.read_storage(), params, rows, call)?;
+                }
+                ProcedureHandler::Write(handler) => {
+                    for row in &rows {
+                        self.check_query_control()?;
+                        let args = evaluate_procedure_arguments(
+                            &self.read_storage(),
+                            params,
+                            row,
+                            call,
+                            signature,
+                        )?;
+                        handler(self.write_storage()?, &args)?;
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(rows)
     }
 
     fn check_query_control(&self) -> Result<()> {
@@ -7134,6 +7128,17 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn write_procedure_tokens_visible_to_following_read() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 CALL db.createProperty('visibleKey') CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::String("visibleKey".into())]);
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -7168,13 +7173,8 @@ mod transaction_option_tests {
             .unwrap();
         transaction.rollback().unwrap();
 
-        let query = "CALL db.ping() YIELD success WITH success \
-             CALL db.createProperty('mixedMode') RETURN success";
-        assert!(matches!(
-            graph.query(query, Params::new()),
-            Err(Error::Validation(_))
-        ));
-
+        let mixed = graph.query("CALL db.ping() YIELD success WITH success CALL db.createProperty('mixedMode') RETURN success", Params::new()).unwrap();
+        assert_eq!(mixed.rows.len(), 1);
         let property_keys = graph
             .query("CALL db.propertyKeys()", Params::new())
             .unwrap()
@@ -7182,10 +7182,15 @@ mod transaction_option_tests {
             .into_iter()
             .map(|row| row.values[0].clone())
             .collect::<Vec<_>>();
-        for expected in ["afterWithOne", "afterWithTwo", "afterSecondWith"] {
+        for expected in [
+            "afterWithOne",
+            "afterWithTwo",
+            "afterSecondWith",
+            "mixedMode",
+        ] {
             assert!(property_keys.contains(&Value::String(expected.to_owned())));
         }
-        for absent in ["lateRollbackOne", "lateRollbackTwo", "mixedMode"] {
+        for absent in ["lateRollbackOne", "lateRollbackTwo"] {
             assert!(!property_keys.contains(&Value::String(absent.to_owned())));
         }
     }
