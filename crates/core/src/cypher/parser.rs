@@ -2971,8 +2971,9 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             Expr::Variable(variable) => {
                 Ok(Expression::Operand(Operand::Property { variable, key }))
             }
-            _ => Err(Error::UnsupportedQueryFeature(
-                "property access on a non-variable expression".to_string(),
+            base => Ok(Expression::PropertyAccess(
+                Box::new(convert_expression(base)?),
+                key,
             )),
         },
         Expr::Subscript { base, index } => {

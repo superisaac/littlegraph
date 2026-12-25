@@ -2068,9 +2068,9 @@ fn validate_expression_parameter_refs(expression: &Expression, params: &Params) 
             validate_expression_parameter_refs(length, params)
         }
         Expression::Reverse(expression) => validate_expression_parameter_refs(expression, params),
-        Expression::GraphFunction(_, expression) | Expression::Abs(expression) => {
-            validate_expression_parameter_refs(expression, params)
-        }
+        Expression::PropertyAccess(expression, _)
+        | Expression::GraphFunction(_, expression)
+        | Expression::Abs(expression) => validate_expression_parameter_refs(expression, params),
         Expression::Rounding { expression, .. } => {
             validate_expression_parameter_refs(expression, params)
         }
@@ -2711,6 +2711,9 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
         Expression::Reverse(expression) => {
             evaluate_reverse_value(evaluate_expression(expression, params)?)
         }
+        Expression::PropertyAccess(expr, key) => {
+            expression_property(evaluate_expression(expr, params)?, key)
+        }
         Expression::GraphFunction(function, expr) => graph_function_value(
             &EmptyEntityLookup,
             *function,
@@ -3080,6 +3083,9 @@ pub(crate) fn evaluate_row_expression(
         ),
         Expression::Reverse(expression) => {
             evaluate_reverse_value(evaluate_row_expression(storage, row, expression, params)?)
+        }
+        Expression::PropertyAccess(expr, key) => {
+            expression_property(evaluate_row_expression(storage, row, expr, params)?, key)
         }
         Expression::GraphFunction(function, expr) => graph_function_value(
             storage,
@@ -5983,6 +5989,21 @@ fn labels_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Val
     ))
 }
 
+pub(crate) fn expression_property(value: Value, key: &str) -> Result<Value> {
+    let mut properties = match value {
+        Value::Node(node) => node.properties,
+        Value::Relationship(edge) => edge.properties,
+        Value::Map(map) => map,
+        Value::Null => return Ok(Value::Null),
+        _ => {
+            return Err(Error::Validation(
+                "property access requires a node, relationship or map".to_owned(),
+            ))
+        }
+    };
+    Ok(properties.remove(key).unwrap_or(Value::Null))
+}
+
 pub(crate) fn graph_function_value(
     storage: &dyn StorageInterface,
     function: crate::cypher::ast::GraphFunction,
@@ -6584,6 +6605,9 @@ fn scalar_expression_column(expression: &Expression) -> String {
         }
         Expression::Reverse(expression) => {
             format!("reverse({})", scalar_expression_column(expression))
+        }
+        Expression::PropertyAccess(expr, key) => {
+            format!("{}.{key}", scalar_expression_column(expr))
         }
         Expression::GraphFunction(function, expr) => {
             format!("{}({})", function.name(), scalar_expression_column(expr))

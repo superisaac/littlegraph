@@ -1647,7 +1647,8 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
         crate::cypher::ast::Expression::Reverse(expression) => {
             validate_static_expression(expression)
         }
-        crate::cypher::ast::Expression::GraphFunction(_, expression)
+        crate::cypher::ast::Expression::PropertyAccess(expression, _)
+        | crate::cypher::ast::Expression::GraphFunction(_, expression)
         | crate::cypher::ast::Expression::Abs(expression) => validate_static_expression(expression),
         crate::cypher::ast::Expression::Rounding { expression, .. } => {
             validate_static_expression(expression)
@@ -2230,6 +2231,9 @@ fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> Stri
         crate::cypher::ast::Expression::Reverse(expression) => {
             format!("reverse({})", scalar_expression_column(expression))
         }
+        crate::cypher::ast::Expression::PropertyAccess(expr, key) => {
+            format!("{}.{key}", scalar_expression_column(expr))
+        }
         crate::cypher::ast::Expression::GraphFunction(function, expr) => {
             format!("{}({})", function.name(), scalar_expression_column(expr))
         }
@@ -2657,7 +2661,8 @@ fn validate_expression(
         crate::cypher::ast::Expression::Reverse(expression) => {
             validate_expression(expression, bound_variables)
         }
-        crate::cypher::ast::Expression::GraphFunction(_, expression)
+        crate::cypher::ast::Expression::PropertyAccess(expression, _)
+        | crate::cypher::ast::Expression::GraphFunction(_, expression)
         | crate::cypher::ast::Expression::Abs(expression) => {
             validate_expression(expression, bound_variables)
         }

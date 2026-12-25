@@ -551,6 +551,7 @@ impl GraphFunction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
+    PropertyAccess(Box<Expression>, String),
     GraphFunction(GraphFunction, Box<Expression>),
     Literal(Value),
     Parameter(String),
