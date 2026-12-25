@@ -1139,11 +1139,6 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
             for update in updates {
                 validate_row_update(update, &mut foreach_bindings)?;
             }
-            if bound_variables.contains(variable) {
-                return Err(Error::Validation(format!(
-                    "FOREACH variable `{variable}` is already bound"
-                )));
-            }
         }
         RowUpdate::Merge(merge) => match merge {
             crate::cypher::ast::MergeStatement::Node { node, .. } => {

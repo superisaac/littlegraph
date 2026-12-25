@@ -7238,6 +7238,23 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_foreach_shadow_preserves_outer_binding() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        graph.query("CYPHER 25 MATCH (n:RowTarget) RETURN n,8 AS k NEXT WHEN true THEN FOREACH (k IN [2,4] | SET n.v = k) RETURN k AS original", Params::new()).unwrap();
+        let result = graph
+            .query("MATCH (n:RowTarget) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(4)]);
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
