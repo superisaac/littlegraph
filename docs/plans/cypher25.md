@@ -363,8 +363,15 @@ The repository currently has the following completed checkpoints.
   their source order.
 - Conditional branches can apply multiple `REMOVE` items in one branch,
   preserving their source order.
-- Conditional branches can run list-based `FOREACH` updates with `SET` items,
-  including substitution of the iteration variable.
+- Conditional `FOREACH` executes ordered `CREATE`, `INSERT`, `SET` and `REMOVE`
+  clauses. Each iteration has local bindings for new nodes and relationships.
+  Relationship creation requires named endpoints already in scope. A null
+  collection skips the body.
+- Branch `SET`, relationship properties and `MERGE` actions can read imported
+  scalars and entity properties. Branch projections retain the enclosing row
+  alongside the merged variable.
+- Conditional deletion collects distinct targets and removes relationships
+  before nodes, including overlapping explicit and detached targets.
 - Conditional branches can execute node `MERGE` and reuse an existing matching
   node across repeated branch execution.
 - Conditional branches can execute a single relationship `MERGE` between bound

@@ -155,7 +155,8 @@ backend while retaining separate statement variants.
 
 The following write forms are unsupported:
 
-- `FOREACH` forms other than the supported `SET` item form;
+- standalone `FOREACH` bodies beyond `SET` and conditional `FOREACH` bodies beyond
+  `CREATE`, `INSERT`, `SET` and `REMOVE`;
 - complex multiple-write clauses that depend on the output scope of a prior
   write;
 - multiple patterns in one `CREATE` clause;
