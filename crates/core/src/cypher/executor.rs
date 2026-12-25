@@ -1603,6 +1603,14 @@ fn bind_anonymous_pattern_nodes(pattern: &Pattern) -> (Pattern, Vec<String>) {
     }
     for (index, chain) in pattern.chains.iter_mut().enumerate() {
         chain.left_variable = left_variable.clone();
+        if pattern.variable.is_some()
+            && chain.relationship.variable.is_none()
+            && !chain.relationship.variable_length
+        {
+            let variable = format!("\0edge{index}");
+            chain.relationship.variable = Some(variable.clone());
+            internal_variables.push(variable);
+        }
         if chain.node.variable.is_none() {
             let variable = format!("__littlegraph_match_node_{}", index + 1);
             chain.node.variable = Some(variable.clone());
