@@ -1581,18 +1581,19 @@ fn match_shortest_path_pattern(
             continue;
         }
 
+        let mut search_row = input_row.clone();
+        if !bind_node(&mut search_row, pattern.start.variable.as_ref(), start_id)? {
+            continue;
+        }
         let paths = if chain.relationship.variable_length {
-            shortest_paths_from(storage, params, input_row, chain, start_id, best_length)?
+            shortest_paths_from(storage, params, &search_row, chain, start_id, best_length)?
         } else {
-            fixed_length_shortest_paths_from(storage, params, input_row, chain, start_id)?
+            fixed_length_shortest_paths_from(storage, params, &search_row, chain, start_id)?
         };
         for path in paths {
             storage.check_query_control()?;
             let length = path.relationships.len();
-            let mut row = input_row.clone();
-            if !bind_node(&mut row, pattern.start.variable.as_ref(), start_id)? {
-                continue;
-            }
+            let mut row = search_row.clone();
             if let Some(end_id) = path.nodes.last() {
                 if !bind_node(&mut row, chain.node.variable.as_ref(), *end_id)? {
                     continue;
