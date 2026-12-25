@@ -1536,7 +1536,7 @@ fn match_shortest_path_pattern(
         }
 
         let paths = if chain.relationship.variable_length {
-            shortest_paths_from(storage, params, chain, start_id, best_length)?
+            shortest_paths_from(storage, params, input_row, chain, start_id, best_length)?
         } else {
             fixed_length_shortest_paths_from(storage, params, chain, start_id)?
         };
@@ -1572,6 +1572,13 @@ fn match_shortest_path_pattern(
                         continue;
                     }
                 }
+            } else if !bind_relationship_list(
+                storage,
+                &mut row,
+                chain.relationship.variable.as_ref(),
+                &path.relationships,
+            )? {
+                continue;
             }
             if let Some(path_variable) = pattern.variable.as_ref() {
                 if !bind(
@@ -1759,9 +1766,18 @@ fn fixed_length_shortest_paths_from(
     Ok(results)
 }
 
+fn endpoint_in_scope(row: &Row, node: &NodePattern, endpoint: NodeId) -> bool {
+    match node.variable.as_ref().and_then(|name| row.get(name)) {
+        None => true,
+        Some(Binding::Node(id)) => *id == endpoint,
+        _ => false,
+    }
+}
+
 fn shortest_paths_from(
     storage: &dyn StorageInterface,
     params: &Params,
+    input_row: &Row,
     chain: &crate::cypher::ast::PatternChain,
     start_id: NodeId,
     known_best: Option<usize>,
@@ -1797,7 +1813,7 @@ fn shortest_paths_from(
             let relationship = storage_relationship(storage, relationship_id)?;
             if !relationship_matches(
                 storage,
-                &Row::new(),
+                input_row,
                 relationship,
                 &chain.relationship,
                 params,
@@ -1823,9 +1839,10 @@ fn shortest_paths_from(
                 continue;
             }
             if next_depth >= chain.relationship.min_hops
+                && endpoint_in_scope(input_row, &chain.node, endpoint_id)
                 && node_matches(
                     storage,
-                    &Row::new(),
+                    input_row,
                     storage_node(storage, endpoint_id)?,
                     &chain.node,
                     params,
