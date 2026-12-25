@@ -430,6 +430,31 @@ fn build_union_segment(
 }
 
 fn build_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
+    let fallback_clauses = clauses.clone();
+    match build_specialized_statement(clauses, options.clone()) {
+        Ok(statement) => Ok(statement),
+        Err(Error::UnsupportedWriteQuery(message)) => {
+            match build_row_update_statement(fallback_clauses, options) {
+                Ok(statement) => Ok(statement),
+                Err(_) => Err(Error::UnsupportedWriteQuery(message)),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn build_row_update_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
+    let builder = QueryBuilder {
+        allow_missing_return: false,
+        allow_row_updates: true,
+        ..QueryBuilder::default()
+    };
+    builder
+        .build_with_options(clauses, options)
+        .map(Statement::Single)
+}
+
+fn build_specialized_statement(clauses: Vec<Clause>, options: QueryOptions) -> Result<Statement> {
     let write_indexes = clauses
         .iter()
         .enumerate()

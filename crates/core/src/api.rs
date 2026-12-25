@@ -986,28 +986,21 @@ impl Graph {
                     pattern, actions, ..
                 } => {
                     let merge_pattern = relationship_create_pattern(pattern)?;
-                    let start_variable = merge_pattern.start_variable.clone();
-                    let end_variable = merge_pattern.end_variable.clone();
                     let relationship_variable = merge_pattern.relationship.variable.clone();
                     let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
+                    let start_endpoint = pattern.start.clone();
+                    let end_endpoint = pattern
+                        .chains
+                        .first()
+                        .expect("relationship merge has one chain")
+                        .node
+                        .clone();
                     for row in rows {
                         self.check_query_control()?;
-                        let start = match row.get(&start_variable) {
-                            Some(Binding::Node(id)) => *id,
-                            _ => {
-                                return Err(Error::Validation(format!(
-                                    "MERGE start `{start_variable}` must bind a node"
-                                )))
-                            }
-                        };
-                        let end = match row.get(&end_variable) {
-                            Some(Binding::Node(id)) => *id,
-                            _ => {
-                                return Err(Error::Validation(format!(
-                                    "MERGE end `{end_variable}` must bind a node"
-                                )))
-                            }
-                        };
+                        let (start, start_created) =
+                            self.merge_row_endpoint(row, &start_endpoint, params)?;
+                        let (end, end_created) =
+                            self.merge_row_endpoint(row, &end_endpoint, params)?;
                         let direction = merge_pattern.relationship.direction;
                         let (start, end) = relationship_write_endpoints(start, end, direction);
                         let properties = self.evaluate_row_properties(
@@ -1038,12 +1031,46 @@ impl Graph {
                         if let Some(variable) = relationship_variable.as_deref() {
                             row.insert(variable.to_owned(), Binding::Relationship(relationship_id));
                         }
-                        self.execute_row_merge_actions(row, created, actions, params)?;
+                        self.execute_row_merge_actions(
+                            row,
+                            created || start_created || end_created,
+                            actions,
+                            params,
+                        )?;
                     }
                 }
             },
         }
         Ok(())
+    }
+
+    fn merge_row_endpoint(
+        &mut self,
+        row: &mut Row,
+        endpoint: &NodePattern,
+        params: &Params,
+    ) -> Result<(NodeId, bool)> {
+        let variable = endpoint.variable.clone().ok_or_else(|| {
+            Error::Validation("MERGE requires named node endpoints".to_owned())
+        })?;
+        match row.get(&variable) {
+            Some(Binding::Node(id)) => return Ok((*id, false)),
+            Some(Binding::Null) | None => {}
+            Some(_) => {
+                return Err(Error::Validation(format!(
+                    "MERGE endpoint `{variable}` must bind a node"
+                )))
+            }
+        }
+        let properties = self.evaluate_row_properties(
+            row,
+            &endpoint.properties,
+            endpoint.property_map.as_deref(),
+            params,
+        )?;
+        let (id, created) = self.merge_node_with_properties(endpoint, properties)?;
+        row.insert(variable, Binding::Node(id));
+        Ok((id, created))
     }
 
     fn execute_property_update(
@@ -3439,6 +3466,107 @@ mod transaction_option_tests {
         assert!(type_change
             .to_string()
             .contains("cannot change relationship type"));
+    }
+
+    #[test]
+    fn cypher25_composed_write_clauses_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+
+        let created = graph
+            .query(
+                "CREATE (a:MultiWrite {id: 1}), (b:MultiWrite {id: 2}) RETURN a.id AS a, b.id AS b",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            created.rows[0].values,
+            [Value::Integer(1), Value::Integer(2)]
+        );
+
+        let created_relationship = graph
+            .query(
+                "CREATE (a:MultiEdge {id: 1})-[:LINK {weight: 2}]->(b:MultiEdge {id: 2}) \
+                 RETURN a.id AS a, b.id AS b",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            created_relationship.rows[0].values,
+            [Value::Integer(1), Value::Integer(2)]
+        );
+
+        graph
+            .query("CREATE (:Source {id: 1})", Params::new())
+            .unwrap();
+        let matched_create = graph
+            .query(
+                "MATCH (s:Source) CREATE (t:Target {copy: s.id}) RETURN s.id AS source, t.copy AS copy",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            matched_create.rows[0].values,
+            [Value::Integer(1), Value::Integer(1)]
+        );
+
+        let with_create = graph
+            .query(
+                "MATCH (s:Source) WITH s.id AS id CREATE (t:WithTarget {copy: id}) RETURN t.copy AS copy",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(with_create.rows[0].values, [Value::Integer(1)]);
+
+        let multiple = graph
+            .query(
+                "INSERT (a:MultiInsert {id: 1}), (b:MultiInsert {id: 2}) RETURN a.id AS a, b.id AS b",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            multiple.rows[0].values,
+            [Value::Integer(1), Value::Integer(2)]
+        );
+    }
+
+    #[test]
+    fn cypher25_relationship_merge_without_match_executes_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for _ in 0..2 {
+            let result = graph
+                .query(
+                    "MERGE (a:MergeEndpoint {name: 'Alice'})-[r:KNOWS {since: 2020}]->\
+                     (b:MergeEndpoint {name: 'Bob'}) \
+                     RETURN a.name AS a, b.name AS b, r.since AS since",
+                    Params::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                result.rows[0].values,
+                [
+                    Value::String("Alice".to_owned()),
+                    Value::String("Bob".to_owned()),
+                    Value::Integer(2020)
+                ]
+            );
+        }
+        let nodes = graph
+            .query("MATCH (n:MergeEndpoint) RETURN count(n) AS total", Params::new())
+            .unwrap();
+        assert_eq!(nodes.rows[0].values[0], Value::Integer(2));
+        let relationships = graph
+            .query(
+                "MATCH (:MergeEndpoint)-[r:KNOWS]->(:MergeEndpoint) RETURN count(r) AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(relationships.rows[0].values[0], Value::Integer(1));
     }
 
     #[test]

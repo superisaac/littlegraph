@@ -1120,9 +1120,7 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
             }
             if let Some(variable) = &node.variable {
                 if !bound_variables.contains(variable) {
-                    return Err(Error::Validation(format!(
-                        "REPLACE target variable `{variable}` is not bound"
-                    )));
+                    validate_row_node_creation(node, bound_variables)?;
                 }
             } else {
                 return Err(Error::Validation(
@@ -1207,9 +1205,20 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
                     .chain(pattern.chains.iter().map(|chain| &chain.node))
                 {
                     let variable = endpoint.variable.as_ref().ok_or_else(|| {
-                        Error::Validation("MERGE requires bound node endpoints".to_owned())
+                        Error::Validation(
+                            "MERGE requires named node endpoints".to_owned(),
+                        )
                     })?;
-                    validate_return_variable(variable, bound_variables)?;
+                    if !bound_variables.contains(variable) {
+                        validate_row_node_creation(endpoint, bound_variables)?;
+                    } else {
+                        for property in &endpoint.properties {
+                            validate_expression(&property.expression, bound_variables)?;
+                        }
+                        if let Some(property_map) = &endpoint.property_map {
+                            validate_expression(property_map, bound_variables)?;
+                        }
+                    }
                 }
                 for chain in &pattern.chains {
                     for property in &chain.relationship.properties {
