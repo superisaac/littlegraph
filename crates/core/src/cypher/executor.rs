@@ -2347,19 +2347,21 @@ fn expand_variable_length_from(
                     relationships,
                 )?
             {
-                if let Some(path_variable) = path_variable {
-                    if !bind(
+                let compatible = if let Some(variable) = path_variable {
+                    bind(
                         &mut next_row,
-                        path_variable,
+                        variable,
                         Binding::Path(PathBinding {
                             nodes: nodes.clone(),
                             relationships: relationships.clone(),
                         }),
-                    )? {
-                        return Ok(());
-                    }
+                    )?
+                } else {
+                    true
+                };
+                if compatible {
+                    next_rows.push(next_row);
                 }
-                next_rows.push(next_row);
             }
         }
     }
