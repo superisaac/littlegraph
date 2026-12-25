@@ -1249,10 +1249,10 @@ fn validate_row_relationship_creation(
     for endpoint in
         std::iter::once(&pattern.start).chain(pattern.chains.iter().map(|chain| &chain.node))
     {
-        let name = endpoint
-            .variable
-            .as_deref()
-            .ok_or_else(|| Error::Validation("CREATE requires named endpoints".to_owned()))?;
+        let Some(name) = endpoint.variable.as_deref() else {
+            validate_row_node_creation(endpoint, bound_variables)?;
+            continue;
+        };
         if bound_variables.iter().any(|v| v == name) {
             if !endpoint.labels.is_empty() || !endpoint.properties.is_empty() {
                 return Err(Error::Validation(format!(

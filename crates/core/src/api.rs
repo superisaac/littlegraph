@@ -691,7 +691,7 @@ impl Graph {
         row: &mut Row,
         node: &NodePattern,
         params: &Params,
-    ) -> Result<()> {
+    ) -> Result<NodeId> {
         self.check_query_control()?;
         let properties = self.evaluate_row_properties(row, &node.properties, params)?;
         let id = self
@@ -700,7 +700,7 @@ impl Graph {
         if let Some(variable) = &node.variable {
             row.insert(variable.clone(), Binding::Node(id));
         }
-        Ok(())
+        Ok(id)
     }
 
     fn create_row_endpoint(
@@ -709,18 +709,12 @@ impl Graph {
         node: &NodePattern,
         params: &Params,
     ) -> Result<NodeId> {
-        let name = node
-            .variable
-            .as_ref()
-            .expect("planner requires named endpoints");
-        if !row.contains_key(name) {
-            self.create_row_node(row, node, params)?;
-        }
-        match row.get(name) {
+        match node.variable.as_ref().and_then(|name| row.get(name)) {
             Some(Binding::Node(id)) => Ok(*id),
-            _ => Err(Error::Validation(format!(
-                "CREATE endpoint `{name}` must bind a node"
-            ))),
+            None => self.create_row_node(row, node, params),
+            _ => Err(Error::Validation(
+                "CREATE endpoint must bind a node".to_owned(),
+            )),
         }
     }
 
@@ -7340,6 +7334,23 @@ mod transaction_option_tests {
         assert_eq!(
             result.rows[0].values,
             [Value::Integer(3), Value::Integer(4)]
+        );
+    }
+
+    #[test]
+    fn conditional_insert_anonymous_middle_node() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 WHEN true THEN INSERT (:AnLeft)-[r:STEP_ONE]->(:AnMiddle)<-[s:STEP_TWO]-(:AnRight) RETURN type(r) AS first,type(s) AS second", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [
+                Value::String("STEP_ONE".into()),
+                Value::String("STEP_TWO".into())
+            ]
         );
     }
 
