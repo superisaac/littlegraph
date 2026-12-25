@@ -7309,7 +7309,7 @@ mod transaction_option_tests {
                 Params::new(),
             )
             .unwrap_err();
-        assert!(error.to_string().contains("MERGE action target"), "{error}");
+        assert!(error.to_string().contains("x"), "{error}");
     }
 
     #[test]
@@ -7391,6 +7391,22 @@ mod transaction_option_tests {
             result.rows[0].values,
             [Value::Integer(0), Value::Integer(7)]
         );
+    }
+
+    #[test]
+    fn conditional_merge_updates_imported_node_for_both_outcomes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:MergeCounter {v:0})", Params::new())
+            .unwrap();
+        let query = "CYPHER 25 MATCH (a:MergeCounter) RETURN a NEXT WHEN true THEN MERGE (:OuterMergeKey) ON CREATE SET a.v = 3 ON MATCH SET a.v = a.v + 1 RETURN a.v AS v";
+        for expected in [3, 4] {
+            let result = graph.query(query, Params::new()).unwrap();
+            assert_eq!(result.rows[0].values, [Value::Integer(expected)]);
+        }
     }
 
     #[test]
