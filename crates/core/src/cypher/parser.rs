@@ -149,7 +149,7 @@ fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
     let mask = mask_quoted_text_and_comments(input);
     let mut output = String::new();
     let mut offset = 0;
-    for captures in POSTFIX.captures_iter(&mask) {
+    while let Some(captures) = POSTFIX.captures_at(&mask, offset) {
         let whole = captures.get(0).expect("quantified relationship");
         let left = captures.get(1).expect("relationship start");
         let right = &captures[3];
@@ -171,8 +171,8 @@ fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
             .and_then(|part| part.as_str().find('{'))
             .unwrap_or(detail.len());
         let (head, map) = detail.split_at(properties);
-        output.push_str(&format!("[{head}*{range} {map}]{right}("));
-        offset = whole.end();
+        output.push_str(&format!("[{head}*{range} {map}]{right}"));
+        offset = whole.end() - 1;
     }
     if offset == 0 {
         return Ok(Cow::Borrowed(input));
