@@ -349,24 +349,19 @@ The repository currently has the following completed checkpoints.
   named columns, support nested branches and conditional `CALL` subqueries,
   and preserve outer bindings across internal branch `NEXT` segments. Branches
   align their named outputs to the first branch's column order.
-- Conditional branches can create or insert a single node per selected row.
-  Branch writes share the enclosing transaction and roll back on a later
-  statement error.
-- Conditional branches can delete one or more bound nodes or relationships
-  per selected row. `DETACH DELETE` is supported for node bindings and participates in the
-  enclosing transaction.
-- Conditional branches can apply one property-map, property, or label `SET`
-  item to a bound node or relationship per selected row.
-- Conditional branches can apply one property or label `REMOVE` item to a bound
-  node or relationship per selected row.
-- Conditional branches can apply multiple `SET` items in one branch, preserving
-  their source order.
-- Conditional branches can apply multiple `REMOVE` items in one branch,
-  preserving their source order.
-- Conditional `FOREACH` executes ordered `CREATE`, `INSERT`, `SET` and `REMOVE`
-  clauses. Each iteration has local bindings for new nodes and relationships.
-  Relationship creation requires named endpoints already in scope. A null
-  collection skips the body.
+- Conditional branches execute consecutive updates in source order. A later
+  clause can use an earlier binding. A failure rolls back the statement,
+  including successful iterations of a loop.
+- Conditional `CREATE` supports multiple patterns, bound and fresh endpoints,
+  anonymous intermediate nodes, and named paths including zero-hop paths.
+  Null-valued properties are omitted during creation.
+- Conditional `DELETE` accepts node, relationship and path bindings.
+  Conditional `SET` and `REMOVE` support multiple ordered items.
+- Conditional `FOREACH` supports `CREATE`, `INSERT`, `MERGE`, `DELETE`, `SET`,
+  `REMOVE` and nested loops. The iteration variable can shadow an outer binding
+  within the loop. New bindings are local to each iteration.
+- Read and write procedure calls can share a query stage or span two `WITH`
+  boundaries. Read calls see earlier token writes in the same transaction.
 - Branch `SET`, relationship properties and `MERGE` actions can read imported
   scalars and entity properties. Branch projections retain the enclosing row
   alongside the merged variable.
@@ -382,10 +377,6 @@ The repository currently has the following completed checkpoints.
   `RETURN` clause.
 - Conditional `MERGE` actions support multiple ordered `SET` items in both
   `ON CREATE` and `ON MATCH` branches for nodes and relationships.
-- Conditional branches can create a single fixed-length relationship between
-  bound outer node variables, including relationship properties and branch
-  `RETURN` projections. Conditional `CREATE` and `INSERT` use the same node and relationship
-  binding and projection paths, including multiple relationship segments for both `CREATE` and `INSERT`.
 - Independent consecutive write clauses execute in order inside the same public
   query transaction. A later validation or storage failure rolls back all
   earlier writes in that sequence.

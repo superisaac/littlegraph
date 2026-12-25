@@ -26,10 +26,12 @@ boolean. All branches must return the same set of uniquely named columns, and
 the first branch determines their order. Conditional segments export branch
 columns to a following `NEXT`. Braced branch bodies preserve outer bindings
 across internal `NEXT` segments. Nested `WHEN` branches execute in branch bodies
-and read-only `CALL` subqueries. Conditional branches support node creation and fixed-length
-relationship creation between bound endpoints. They can merge a node or one
-relationship between bound nodes, delete multiple variables, and apply multiple
-`SET` and `REMOVE` items. All branch writes share the statement transaction.
+and read-only `CALL` subqueries. Conditional branches support ordered write clauses. `CREATE` and `INSERT`
+can create new endpoints or reuse bound nodes, including anonymous intermediate
+nodes. Named `CREATE` paths can be returned. `MERGE` supports a node or one
+relationship between bound nodes. Actions may update imported entities.
+`DELETE` accepts multiple variables and paths. All branch writes share the
+statement transaction.
 
 Read-only `UNION` arms can feed a writable `NEXT` segment. `UNION` removes
 duplicate rows before the next segment runs. `UNION ALL` passes every row.
@@ -142,9 +144,10 @@ Namespaced READ procedure calls are supported at the initial query stage and
 after either of the two supported `WITH` clauses. Calls include arguments,
 `YIELD`, aliases, `YIELD WHERE`, and downstream `UNWIND`, `MATCH`, `WITH`, or
 `RETURN` clauses. Within one scope, post-procedure unwinds and matches cannot
-be followed by another procedure call. WRITE procedures may appear in one of
-the initial, first-`WITH`, or second-`WITH` stages; mixing READ and WRITE
-procedures or using multiple WRITE stages remains unsupported.
+be followed by another procedure call. READ and WRITE procedures may run in
+clause order at the initial stage and after each supported `WITH`. Each call
+receives the rows produced by the preceding stage. Write procedures share the
+enclosing transaction.
 Only the built-ins listed in [Neo4j Procedures](neo4j-procedures.md) are
 executable. Known Neo4j procedures whose backing service is unavailable return
 a deferred-procedure error; an unrecognized name returns an unknown-procedure
@@ -162,10 +165,10 @@ backend while retaining separate statement variants.
 The following write forms are unsupported:
 
 - standalone `FOREACH` bodies beyond `SET` and conditional `FOREACH` bodies beyond
-  `CREATE`, `INSERT`, `SET` and `REMOVE`;
-- complex multiple-write clauses that depend on the output scope of a prior
+  `CREATE`, `INSERT`, `MERGE`, `SET`, `REMOVE`, `DELETE` and nested `FOREACH`;
+- complex standalone multiple-write clauses that depend on the output scope of a prior
   write;
-- multiple patterns in one `CREATE` clause;
+- multiple patterns in a standalone `CREATE` clause;
 - a standalone relationship `CREATE` or relationship `MERGE` without a
   preceding `MATCH` that binds its endpoints;
 - write prefixes containing clauses other than `MATCH` and its `WHERE`; and
