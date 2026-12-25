@@ -869,14 +869,9 @@ impl Graph {
                         };
                         let direction = merge_pattern.relationship.direction;
                         let (start, end) = relationship_write_endpoints(start, end, direction);
-                        let ids = BTreeMap::from([
-                            (start_variable.clone(), EntityId::Node(start)),
-                            (end_variable.clone(), EntityId::Node(end)),
-                        ]);
-                        let properties = relationship_properties_with_entities(
-                            &self.read_storage(),
-                            &ids,
-                            &merge_pattern.relationship,
+                        let properties = self.evaluate_row_properties(
+                            row,
+                            &merge_pattern.relationship.properties,
                             params,
                         )?;
                         let (relationship_id, created) = match find_merge_relationship(
@@ -5094,6 +5089,30 @@ mod transaction_option_tests {
         let result = graph
             .query(
                 "MATCH (:PropRight)-[r:ROW_CREATE]->(:PropLeft) RETURN r.v, r.leftId",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(7), Value::Integer(4)]
+        );
+    }
+
+    #[test]
+    fn conditional_merge_resolves_row_merge_properties() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:PropLeft {id: 4})", "CREATE (:PropRight {id: 5})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (a:PropLeft),(b:PropRight) RETURN a,b,7 AS key NEXT WHEN true THEN MERGE (a)<-[r:ROW_MERGE {v: key, leftId: a.id}]-(b) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query(
+                "MATCH (:PropRight)-[r:ROW_MERGE]->(:PropLeft) RETURN r.v, r.leftId",
                 Params::new(),
             )
             .unwrap();
