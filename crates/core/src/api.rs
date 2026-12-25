@@ -5124,6 +5124,23 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_create_checks_later_properties_and_duplicate_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for pattern in ["(a)-[:T {ok:1, bad:missing}]->(b)", "(a)-[a:T]->(b)"] {
+            let query = format!(
+                "CYPHER 25 MATCH (a),(b) RETURN a,b NEXT WHEN false THEN CREATE {pattern} FINISH"
+            );
+            assert!(matches!(
+                graph.query(&query, Params::new()),
+                Err(Error::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
     fn consecutive_create_writes_are_atomic() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

@@ -332,18 +332,16 @@ fn plan_with_external_bindings(
             }
         }
         Some(RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern)) => {
-            let relationships = pattern.chains.iter().filter_map(|chain| {
-                chain
-                    .relationship
-                    .properties
-                    .first()
-                    .map(|property| &property.expression)
-            });
-            for expression in relationships {
-                validate_expression(expression, &bound_variables)?;
-            }
             for chain in &pattern.chains {
+                for property in &chain.relationship.properties {
+                    validate_expression(&property.expression, &bound_variables)?;
+                }
                 if let Some(variable) = &chain.relationship.variable {
+                    if bound_variables.contains(variable) {
+                        return Err(Error::Validation(format!(
+                            "Relationship variable `{variable}` is already bound"
+                        )));
+                    }
                     bound_variables.push(variable.clone());
                 }
             }
