@@ -693,7 +693,8 @@ impl Graph {
         params: &Params,
     ) -> Result<NodeId> {
         self.check_query_control()?;
-        let properties = self.evaluate_row_properties(row, &node.properties, params)?;
+        let mut properties = self.evaluate_row_properties(row, &node.properties, params)?;
+        properties.retain(|_, value| !matches!(value, Value::Null));
         let id = self
             .write_storage()?
             .create_node(node.labels.clone(), properties)?;
@@ -734,8 +735,9 @@ impl Graph {
             let (start, end) =
                 relationship_write_endpoints(current, next, chain.relationship.direction);
             let relationship_type = relationship_create_type(&chain.relationship)?;
-            let properties =
+            let mut properties =
                 self.evaluate_row_properties(row, &chain.relationship.properties, params)?;
+            properties.retain(|_, value| !matches!(value, Value::Null));
             let relationship_id = self.write_storage()?.create_relationship(
                 start,
                 end,
@@ -7407,6 +7409,24 @@ mod transaction_option_tests {
             let result = graph.query(query, Params::new()).unwrap();
             assert_eq!(result.rows[0].values, [Value::Integer(expected)]);
         }
+    }
+
+    #[test]
+    fn conditional_create_omits_null_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 WHEN true THEN CREATE (a:DropNull {v:1, stale:null})-[r:DROP_NULL {v:2, stale:null}]->(:AfterNull) RETURN a,r",Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        let [Value::Node(node), Value::Relationship(edge)] = result.rows[0].values.as_slice()
+        else {
+            panic!("expected node and relationship")
+        };
+        assert_eq!(node.properties.len(), 1);
+        assert_eq!(edge.properties.len(), 1);
+        assert_eq!(node.properties.get("v"), Some(&Value::Integer(1)));
+        assert_eq!(edge.properties.get("v"), Some(&Value::Integer(2)));
     }
 
     #[test]
