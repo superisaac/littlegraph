@@ -7280,6 +7280,21 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_merge_rejects_out_of_scope_action_target() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let error = graph
+            .query(
+                "CYPHER 25 WHEN false THEN MERGE (:NoActionTarget) ON MATCH SET x.v = 1 FINISH",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("MERGE action target"), "{error}");
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

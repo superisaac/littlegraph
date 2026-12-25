@@ -1179,14 +1179,48 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
             }
         },
     }
-    if let RowUpdate::Merge(
-        crate::cypher::ast::MergeStatement::Node { actions, .. }
-        | crate::cypher::ast::MergeStatement::Relationship { actions, .. },
-    ) = update
-    {
+    if let RowUpdate::Merge(merge) = update {
+        let (actions, target) = match merge {
+            crate::cypher::ast::MergeStatement::Node { node, actions, .. } => {
+                (actions, node.variable.as_deref())
+            }
+            crate::cypher::ast::MergeStatement::Relationship {
+                pattern, actions, ..
+            } => (
+                actions,
+                pattern
+                    .chains
+                    .first()
+                    .and_then(|chain| chain.relationship.variable.as_deref()),
+            ),
+        };
         for action in actions {
             for item in &action.items {
-                validate_set_item(item, bound_variables)?;
+                use crate::cypher::ast::SetItem;
+                let (variable, expression) = match item {
+                    SetItem::Property {
+                        variable,
+                        expression,
+                        ..
+                    }
+                    | SetItem::PropertiesMerge {
+                        variable,
+                        expression,
+                    }
+                    | SetItem::PropertiesReplace {
+                        variable,
+                        expression,
+                    } => (variable, Some(expression)),
+                    SetItem::Label { variable, .. } => (variable, None),
+                };
+                if Some(variable.as_str()) != target {
+                    return Err(Error::Validation(format!(
+                        "MERGE action target `{variable}` must match the merged variable"
+                    )));
+                }
+                if let Some(expression) = expression {
+                    validate_expression(expression, bound_variables)?;
+                }
             }
         }
     }
