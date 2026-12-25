@@ -2206,7 +2206,12 @@ impl QueryBuilder {
             Some((Clause::SubqueryScope(scope), body)) => (scope, body),
             _ => (&cypher_rs_zk::SubqueryImports::All, clauses.as_slice()),
         };
-        let nested = build_query_from_clauses(body.to_vec(), self.options.clone())?;
+        let nested = build_query_from_clauses_with_options(
+            body.to_vec(),
+            self.options.clone(),
+            false,
+            true,
+        )?;
         let call = query_to_call_subquery(nested, imports, _optional)?;
         match self.scope {
             Scope::Initial => self.calls.push(call),
@@ -2319,11 +2324,6 @@ fn query_to_call_subquery(
     if !query.transaction_subqueries.is_empty() {
         return Err(Error::UnsupportedQueryFeature(
             "transaction subqueries inside CALL require a transaction-stage executor".to_owned(),
-        ));
-    }
-    if query.has_row_update() {
-        return Err(Error::UnsupportedWriteQuery(
-            "row updates in CALL subqueries require a writable subquery executor".to_owned(),
         ));
     }
     let import_all = matches!(imports, cypher_rs_zk::SubqueryImports::All);

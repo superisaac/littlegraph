@@ -410,7 +410,7 @@ pub(crate) fn evaluate_first_with_inputs(
     Ok(rows)
 }
 
-pub(crate) fn evaluate_second_with_inputs(
+pub(crate) fn evaluate_post_with_procedure_inputs(
     storage: &dyn StorageInterface,
     plan: &Plan,
     params: &Params,
@@ -427,9 +427,15 @@ pub(crate) fn evaluate_second_with_inputs(
         validate_predicate_params(clause.predicate.as_ref(), params)?;
         rows = apply_match_clause(storage, params, rows, clause)?;
     }
-    for call in &plan.calls {
-        rows = apply_call_subquery(storage, params, rows, call)?;
-    }
+    Ok(rows)
+}
+
+pub(crate) fn evaluate_second_with_tail(
+    storage: &dyn StorageInterface,
+    plan: &Plan,
+    params: &Params,
+    mut rows: Vec<Row>,
+) -> Result<Vec<Row>> {
     if let Some(with) = &plan.post_with_with {
         rows = apply_with_projection(storage, params, rows, with)?;
     }
@@ -447,7 +453,21 @@ pub(crate) fn evaluate_second_with_inputs(
     Ok(rows)
 }
 
-pub(crate) fn evaluate_remaining_inputs(
+pub(crate) fn evaluate_second_with_inputs(
+    storage: &dyn StorageInterface,
+    plan: &Plan,
+    params: &Params,
+    rows: Vec<Row>,
+) -> Result<Vec<Row>> {
+    let rows = evaluate_post_with_procedure_inputs(storage, plan, params, rows)?;
+    let mut rows = rows;
+    for call in &plan.calls {
+        rows = apply_call_subquery(storage, params, rows, call)?;
+    }
+    evaluate_second_with_tail(storage, plan, params, rows)
+}
+
+pub(crate) fn evaluate_post_with_with_procedure_inputs(
     storage: &dyn StorageInterface,
     plan: &Plan,
     params: &Params,
@@ -464,9 +484,15 @@ pub(crate) fn evaluate_remaining_inputs(
         validate_predicate_params(clause.predicate.as_ref(), params)?;
         rows = apply_match_clause(storage, params, rows, clause)?;
     }
-    for call in &plan.post_with_with_calls {
-        rows = apply_call_subquery(storage, params, rows, call)?;
-    }
+    Ok(rows)
+}
+
+pub(crate) fn evaluate_post_call_inputs(
+    storage: &dyn StorageInterface,
+    plan: &Plan,
+    params: &Params,
+    mut rows: Vec<Row>,
+) -> Result<Vec<Row>> {
     for unwind in &plan.post_call_unwinds {
         validate_expression_parameter_refs(&unwind.expression, params)?;
         rows = apply_unwind_clause(storage, params, rows, unwind)?;
@@ -494,6 +520,20 @@ pub(crate) fn evaluate_remaining_inputs(
     }
 
     Ok(rows)
+}
+
+pub(crate) fn evaluate_remaining_inputs(
+    storage: &dyn StorageInterface,
+    plan: &Plan,
+    params: &Params,
+    rows: Vec<Row>,
+) -> Result<Vec<Row>> {
+    let rows = evaluate_post_with_with_procedure_inputs(storage, plan, params, rows)?;
+    let mut rows = rows;
+    for call in &plan.post_with_with_calls {
+        rows = apply_call_subquery(storage, params, rows, call)?;
+    }
+    evaluate_post_call_inputs(storage, plan, params, rows)
 }
 
 pub(crate) fn project_plan_rows(

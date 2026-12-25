@@ -22,10 +22,12 @@ use crate::cypher::ast::{
 };
 use crate::cypher::executor::{
     apply_procedure_call, evaluate_count_query, evaluate_exists_query, evaluate_first_with_inputs,
-    evaluate_initial_inputs, evaluate_plan_rows, evaluate_procedure_arguments,
-    evaluate_remaining_inputs, evaluate_row_expression, evaluate_second_with_inputs, execute,
-    execute_with_rows, pattern_matches, project_plan_rows, query_result_to_rows, reorder_record,
-    select_when_branch, validate_graph_selection, Binding, Row,
+    evaluate_initial_inputs, evaluate_plan_rows, evaluate_post_call_inputs,
+    evaluate_post_with_procedure_inputs, evaluate_post_with_with_procedure_inputs,
+    evaluate_procedure_arguments, evaluate_row_expression, evaluate_second_with_tail, execute,
+    execute_with_rows,
+    pattern_matches, project_plan_rows, query_result_to_rows, reorder_record, select_when_branch,
+    validate_graph_selection, Binding, Row,
 };
 use crate::cypher::parser::parse_statement_with_options;
 use crate::cypher::planner::{plan, plan_output_columns};
@@ -654,7 +656,7 @@ impl Graph {
             self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?
         } else if plan.update.is_some() {
             self.execute_row_update(plan, params, input_rows, !segments.is_empty())?
-        } else if Self::has_write_procedure(&plan) {
+        } else if Self::plan_has_writes(&plan) {
             self.execute_segment_writes(plan, params, input_rows)?
         } else if plan.finish {
             QueryResult {
@@ -1919,7 +1921,7 @@ impl Graph {
             let has_next_segment = !plan.next_segments.is_empty();
             return self.execute_row_update(plan, params, vec![Row::new()], has_next_segment);
         }
-        if Self::has_write_procedure(&plan) {
+        if Self::plan_has_writes(&plan) {
             return self.execute_segment_writes(plan, params, vec![Row::new()]);
         }
         if plan.finish {
@@ -1939,20 +1941,89 @@ impl Graph {
             .any(|call| call.mode == ProcedureMode::Write)
     }
 
+    fn plan_has_write_call_subquery(plan: &crate::cypher::planner::Plan) -> bool {
+        plan.calls
+            .iter()
+            .chain(plan.post_with_with_calls.iter())
+            .any(|call| {
+                plan_has_row_update(&call.plan)
+                    || Self::has_write_procedure(&call.plan)
+                    || Self::plan_has_write_call_subquery(&call.plan)
+            })
+    }
+
+    fn plan_has_writes(plan: &crate::cypher::planner::Plan) -> bool {
+        Self::has_write_procedure(plan) || Self::plan_has_write_call_subquery(plan)
+    }
+
+    fn execute_call_subquery_rows(
+        &mut self,
+        mut rows: Vec<Row>,
+        calls: &[crate::cypher::planner::PlannedCallSubquery],
+        params: &Params,
+    ) -> Result<Vec<Row>> {
+        for call in calls {
+            let mut next_rows = Vec::new();
+            for row in rows {
+                self.check_query_control()?;
+                let imported = call
+                    .imports
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            row.get(name).cloned().unwrap_or(Binding::Null),
+                        )
+                    })
+                    .collect();
+                let result = self.execute_plan_with_rows(
+                    call.plan.clone(),
+                    params,
+                    vec![imported],
+                )?;
+                if call.output_columns.is_empty() {
+                    next_rows.push(row);
+                } else if result.rows.is_empty() && call.optional {
+                    let mut null_row = row;
+                    for column in &call.output_columns {
+                        null_row.entry(column.clone()).or_insert(Binding::Null);
+                    }
+                    next_rows.push(null_row);
+                } else {
+                    for call_row in query_result_to_rows(result) {
+                        let mut merged = row.clone();
+                        merged.extend(call_row);
+                        next_rows.push(merged);
+                    }
+                }
+            }
+            rows = next_rows;
+        }
+        Ok(rows)
+    }
+
     fn execute_segment_writes(
         &mut self,
-        plan: crate::cypher::planner::Plan,
+        mut plan: crate::cypher::planner::Plan,
         params: &Params,
         input: Vec<Row>,
     ) -> Result<QueryResult> {
+        let calls = std::mem::take(&mut plan.calls);
+        let post_with_with_calls = std::mem::take(&mut plan.post_with_with_calls);
         let rows = evaluate_initial_inputs(&self.read_storage(), &plan, params, input)?;
         let rows = self.execute_procedure_stage(&plan.procedure_calls, params, rows)?;
         let rows = evaluate_first_with_inputs(&self.read_storage(), &plan, params, rows)?;
         let rows = self.execute_procedure_stage(&plan.post_with_procedure_calls, params, rows)?;
-        let rows = evaluate_second_with_inputs(&self.read_storage(), &plan, params, rows)?;
+        let rows =
+            evaluate_post_with_procedure_inputs(&self.read_storage(), &plan, params, rows)?;
+        let rows = self.execute_call_subquery_rows(rows, &calls, params)?;
+        let rows = evaluate_second_with_tail(&self.read_storage(), &plan, params, rows)?;
         let rows =
             self.execute_procedure_stage(&plan.post_with_with_procedure_calls, params, rows)?;
-        let rows = evaluate_remaining_inputs(&self.read_storage(), &plan, params, rows)?;
+        let rows =
+            evaluate_post_with_with_procedure_inputs(&self.read_storage(), &plan, params, rows)?;
+        let rows = self.execute_call_subquery_rows(rows, &post_with_with_calls, params)?;
+        let rows = evaluate_post_call_inputs(&self.read_storage(), &plan, params, rows)?;
         if plan.finish || plan.returns.is_empty() {
             return Ok(QueryResult {
                 columns: Vec::new(),
@@ -3087,6 +3158,11 @@ fn is_write_statement(statement: &Statement) -> Result<bool> {
                 return Ok(true);
             }
         }
+        for call in query.calls.iter().chain(query.post_with_with_calls.iter()) {
+            if query_writes(&call.query)? {
+                return Ok(true);
+            }
+        }
         query
             .procedure_calls
             .iter()
@@ -3931,6 +4007,60 @@ mod transaction_option_tests {
             .query("CYPHER 25 SHOW CONSTRAINTS YIELD name RETURN name", Params::new())
             .unwrap();
         assert_eq!(constraints.rows.len(), 2);
+    }
+
+    #[test]
+    fn cypher25_write_call_subqueries_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:CallSource {id: 1})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:CallSource {id: 2})", Params::new())
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (n:CallSource) \
+                 CALL (n) { CREATE (m:CallCreated {copy: n.id}) RETURN m } \
+                 RETURN n.id AS source, m.copy AS copy ORDER BY source",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(1), Value::Integer(1)]
+        );
+        assert_eq!(
+            result.rows[1].values,
+            [Value::Integer(2), Value::Integer(2)]
+        );
+        let bare = graph
+            .query(
+                "MATCH (n:CallSource) CALL (n) { CREATE (:CallBare {owner: n.id}) } RETURN n.id AS id ORDER BY id",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            bare.rows.iter().map(|row| row.values[0].clone()).collect::<Vec<_>>(),
+            [Value::Integer(1), Value::Integer(2)]
+        );
+        let bare_count = graph
+            .query("MATCH (b:CallBare) RETURN count(b) AS total", Params::new())
+            .unwrap();
+        assert_eq!(bare_count.rows[0].values[0], Value::Integer(2));
+
+        let optional = graph
+            .query(
+                "MATCH (n:Missing) OPTIONAL CALL (n) { RETURN n.id AS value } \
+                 RETURN n, value",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(optional.rows.is_empty());
     }
 
     #[test]
