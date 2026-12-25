@@ -314,7 +314,22 @@ pub(crate) fn parse_statement_with_options(input: &str) -> Result<(Statement, Qu
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
     let statement = build_query_statement(query.clauses, &options)?;
-    Ok((statement, options))
+    if query.additional_statements.is_empty() {
+        return Ok((statement, options));
+    }
+    let mut statements = vec![(statement, options.clone())];
+    for (index, clauses) in query.additional_statements.into_iter().enumerate() {
+        let statement_options = convert_query_options(
+            query
+                .additional_statement_options
+                .get(index)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )?;
+        let statement = build_query_statement(clauses, &statement_options)?;
+        statements.push((statement, statement_options));
+    }
+    Ok((Statement::Sequence(statements), options))
 }
 
 fn build_query_statement(clauses: Vec<Clause>, options: &QueryOptions) -> Result<Statement> {

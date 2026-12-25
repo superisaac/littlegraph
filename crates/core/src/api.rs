@@ -494,6 +494,16 @@ impl Graph {
         options: &QueryOptions,
         params: &Params,
     ) -> Result<QueryResult> {
+        if let Statement::Sequence(statements) = statement {
+            let mut result = QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            };
+            for (statement, statement_options) in statements {
+                result = self.execute_statement(statement, &statement_options, params)?;
+            }
+            return Ok(result);
+        }
         if options.explain {
             return explain_statement(statement, options);
         }
@@ -547,6 +557,7 @@ impl Graph {
             Statement::Delete(delete) => self.execute_delete(delete, params),
             Statement::Remove(remove) => self.execute_remove(remove, params),
             Statement::Merge(merge) => self.execute_merge(merge, params),
+            Statement::Sequence(_) => unreachable!("sequence handled before dispatch"),
         }
     }
 
@@ -3176,6 +3187,14 @@ fn is_write_statement(statement: &Statement) -> Result<bool> {
 
     match statement {
         Statement::Single(query) => query_writes(query),
+        Statement::Sequence(statements) => {
+            for (statement, _) in statements {
+                if is_write_statement(statement)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         _ => Ok(true),
     }
 }
@@ -4114,6 +4133,42 @@ mod transaction_option_tests {
         };
         assert_eq!(paths.len(), 1);
         assert!(matches!(paths[0], Value::Path(_)));
+    }
+
+    #[test]
+    fn cypher25_multiple_statements_preserve_options_and_share_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph
+            .query(
+                "CYPHER 25 CREATE (:SequenceNode {id: 1}); \
+                 CYPHER 25 MATCH (n:SequenceNode) RETURN n.id AS id; \
+                 RETURN 2 AS last",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.columns, ["last"]);
+        assert_eq!(result.rows[0].values, [Value::Integer(2)]);
+        let count = graph
+            .query("MATCH (n:SequenceNode) RETURN count(n) AS total", Params::new())
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(1)]);
+        let failure = graph
+            .query(
+                "CREATE (:SequenceRollback {id: 1}); CYPHER 25 RETURN missing_function()",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(failure.to_string().contains("missing_function"));
+        let count = graph
+            .query(
+                "MATCH (n:SequenceRollback) RETURN count(n) AS total",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(count.rows[0].values, [Value::Integer(0)]);
     }
 
     #[test]
@@ -14818,6 +14873,16 @@ fn transaction_status_value(
 fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<QueryResult> {
     let mut summary = match statement {
         Statement::Single(query) => plan_summary(&plan(query)?),
+        Statement::Sequence(statements) => {
+            let mut result = QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            };
+            for (statement, options) in statements {
+                result = explain_statement(statement, &options)?;
+            }
+            return Ok(result);
+        }
         Statement::WriteSequence(statements) => {
             return Ok(QueryResult {
                 columns: vec!["plan".to_owned()],
@@ -14860,7 +14925,7 @@ fn explain_statement(statement: Statement, options: &QueryOptions) -> Result<Que
                     MergeStatement::Node { returns, .. }
                     | MergeStatement::Relationship { returns, .. },
                 ) => ("MERGE", Some(returns)),
-                Statement::Single(_) => {
+                Statement::Single(_) | Statement::Sequence(_) => {
                     unreachable!("query matched above")
                 }
                 Statement::WriteSequence(_) => {

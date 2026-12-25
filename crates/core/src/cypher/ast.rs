@@ -8,6 +8,7 @@ use crate::value::Value;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Single(Query),
+    Sequence(Vec<(Statement, QueryOptions)>),
     WriteSequence(Vec<Statement>),
     Create(CreateStatement),
     Insert(CreateStatement),
