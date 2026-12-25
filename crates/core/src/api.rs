@@ -754,24 +754,49 @@ impl Graph {
         has_next_segment: bool,
     ) -> Result<QueryResult> {
         let mut rows = evaluate_plan_rows(&self.read_storage(), &plan, params, input_rows)?;
-        match &plan.update {
-            Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
-                for row in &mut rows {
+        let update = plan
+            .update
+            .as_ref()
+            .expect("row update plan is checked by caller");
+        self.apply_row_update(&mut rows, update, params)?;
+        if plan.finish {
+            let rows = if has_next_segment {
+                rows.into_iter()
+                    .map(|_| Record { values: Vec::new() })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows,
+            });
+        }
+        project_plan_rows(&self.read_storage(), &plan, params, rows)
+    }
+
+    fn apply_row_update(
+        &mut self,
+        rows: &mut [Row],
+        update: &RowUpdate,
+        params: &Params,
+    ) -> Result<()> {
+        match update {
+            RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
+                for row in rows {
                     self.create_row_node(row, node, params)?;
                 }
             }
-            Some(
-                RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern),
-            ) => {
+            RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern) => {
                 let create_patterns = relationship_create_patterns(pattern)?;
-                for row in &mut rows {
+                for row in rows {
                     self.create_row_relationships(row, &create_patterns, params)?;
                 }
             }
-            Some(RowUpdate::DeleteItems { variables, detach }) => {
+            RowUpdate::DeleteItems { variables, detach } => {
                 let mut nodes = BTreeSet::new();
                 let mut relationships = BTreeSet::new();
-                for row in &rows {
+                for row in rows {
                     self.check_query_control()?;
                     for variable in variables {
                         match row.get(variable) {
@@ -792,18 +817,16 @@ impl Graph {
                 }
                 self.delete_entities(relationships, nodes, *detach)?;
             }
-            Some(
-                update @ (RowUpdate::Set(_)
-                | RowUpdate::SetItems(_)
-                | RowUpdate::Remove(_)
-                | RowUpdate::RemoveItems(_)),
-            ) => self.execute_property_update(&rows, update, params)?,
-            Some(RowUpdate::Foreach {
+            update @ (RowUpdate::Set(_)
+            | RowUpdate::SetItems(_)
+            | RowUpdate::Remove(_)
+            | RowUpdate::RemoveItems(_)) => self.execute_property_update(rows, update, params)?,
+            RowUpdate::Foreach {
                 variable,
                 expression,
                 updates,
-            }) => {
-                for row in &rows {
+            } => {
+                for row in rows {
                     let value =
                         evaluate_row_expression(&self.read_storage(), row, expression, params)?;
                     if value == Value::Null {
@@ -819,21 +842,8 @@ impl Graph {
                         let mut iteration = row.clone();
                         iteration.insert(variable.clone(), Binding::Value(value));
                         for update in updates {
-                            if let RowUpdate::CreateRelationship(pattern)
-                            | RowUpdate::InsertRelationship(pattern) = update
-                            {
-                                let patterns = relationship_create_patterns(pattern)?;
-                                self.create_row_relationships(&mut iteration, &patterns, params)?;
-                                continue;
-                            }
-                            if let RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) =
-                                update
-                            {
-                                self.create_row_node(&mut iteration, node, params)?;
-                                continue;
-                            }
-                            self.execute_property_update(
-                                std::slice::from_ref(&iteration),
+                            self.apply_row_update(
+                                std::slice::from_mut(&mut iteration),
                                 update,
                                 params,
                             )?;
@@ -841,9 +851,9 @@ impl Graph {
                     }
                 }
             }
-            Some(RowUpdate::Merge(merge)) => match merge {
+            RowUpdate::Merge(merge) => match merge {
                 MergeStatement::Node { node, actions, .. } => {
-                    for row in &mut rows {
+                    for row in rows {
                         self.check_query_control()?;
                         let properties =
                             self.evaluate_row_properties(row, &node.properties, params)?;
@@ -862,7 +872,7 @@ impl Graph {
                     let end_variable = merge_pattern.end_variable.clone();
                     let relationship_variable = merge_pattern.relationship.variable.clone();
                     let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
-                    for row in &mut rows {
+                    for row in rows {
                         self.check_query_control()?;
                         let start = match row.get(&start_variable) {
                             Some(Binding::Node(id)) => *id,
@@ -913,22 +923,8 @@ impl Graph {
                     }
                 }
             },
-            None => unreachable!("row update plan is checked by caller"),
         }
-        if plan.finish {
-            let rows = if has_next_segment {
-                rows.into_iter()
-                    .map(|_| Record { values: Vec::new() })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            return Ok(QueryResult {
-                columns: Vec::new(),
-                rows,
-            });
-        }
-        project_plan_rows(&self.read_storage(), &plan, params, rows)
+        Ok(())
     }
 
     fn execute_property_update(
@@ -7136,6 +7132,29 @@ mod transaction_option_tests {
         let result = graph.query("CYPHER 25 CALL db.createProperty('visibleKey') CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey", Params::new()).unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::String("visibleKey".into())]);
+    }
+
+    #[test]
+    fn conditional_foreach_detaches_only_selected_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:LoopDelete {flag:true})", Params::new())
+            .unwrap();
+        graph.query("CREATE (:Survivor)", Params::new()).unwrap();
+        graph
+            .query(
+                "MATCH (a:LoopDelete),(b:Survivor) CREATE (a)-[:EDGE]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        graph.query("CYPHER 25 MATCH (n) RETURN n NEXT WHEN true THEN FOREACH (x IN CASE WHEN n.flag = true THEN [1] ELSE [] END | DETACH DELETE n) FINISH",Params::new()).unwrap();
+        let result = graph
+            .query("MATCH (n) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values, [Value::Integer(1)]);
     }
 
     #[test]

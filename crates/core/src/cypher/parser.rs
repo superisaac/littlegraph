@@ -1768,11 +1768,13 @@ impl QueryBuilder {
                     RowUpdate::CreateNode,
                     RowUpdate::CreateRelationship,
                 )?,
+                Clause::Delete(delete) => self.push_row_delete(delete)?,
                 Clause::Set(set) => self.push_row_set(set)?,
                 Clause::Remove(remove) => self.push_row_remove(remove)?,
                 _ => {
                     return Err(Error::UnsupportedWriteQuery(
-                        "conditional FOREACH supports CREATE, INSERT, SET and REMOVE".to_owned(),
+                        "conditional FOREACH supports CREATE, INSERT, DELETE, SET and REMOVE"
+                            .to_owned(),
                     ))
                 }
             }

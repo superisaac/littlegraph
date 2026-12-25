@@ -317,124 +317,8 @@ fn plan_with_external_bindings(
         &query.post_call_with_matches,
         post_call_with_unwind_bound_variables.clone(),
     )?;
-    match &query.update {
-        Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
-            validate_row_node_creation(node, &mut bound_variables)?
-        }
-        Some(RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern)) => {
-            validate_row_relationship_creation(pattern, &mut bound_variables)?
-        }
-        Some(RowUpdate::DeleteItems { variables, .. }) => {
-            for variable in variables {
-                validate_return_variable(variable, &bound_variables)?;
-            }
-        }
-        Some(RowUpdate::Set(item)) => {
-            validate_set_item(item, &bound_variables)?;
-        }
-        Some(RowUpdate::SetItems(items)) => {
-            for item in items {
-                validate_set_item(item, &bound_variables)?;
-            }
-        }
-        Some(RowUpdate::Remove(item)) => validate_remove_item(item, &bound_variables)?,
-        Some(RowUpdate::RemoveItems(items)) => {
-            for item in items {
-                validate_remove_item(item, &bound_variables)?;
-            }
-        }
-        Some(RowUpdate::Foreach {
-            variable,
-            expression,
-            updates,
-        }) => {
-            validate_expression(expression, &bound_variables)?;
-            let mut foreach_bindings = bound_variables.clone();
-            foreach_bindings.push(variable.clone());
-            for update in updates {
-                match update {
-                    RowUpdate::CreateRelationship(pattern)
-                    | RowUpdate::InsertRelationship(pattern) => {
-                        validate_row_relationship_creation(pattern, &mut foreach_bindings)?
-                    }
-                    RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
-                        validate_row_node_creation(node, &mut foreach_bindings)?
-                    }
-                    RowUpdate::Set(item) => validate_set_item(item, &foreach_bindings)?,
-                    RowUpdate::SetItems(items) => {
-                        for item in items {
-                            validate_set_item(item, &foreach_bindings)?;
-                        }
-                    }
-                    RowUpdate::Remove(item) => validate_remove_item(item, &foreach_bindings)?,
-                    RowUpdate::RemoveItems(items) => {
-                        for item in items {
-                            validate_remove_item(item, &foreach_bindings)?;
-                        }
-                    }
-                    _ => {
-                        return Err(Error::UnsupportedWriteQuery(
-                            "unsupported FOREACH update".to_owned(),
-                        ))
-                    }
-                }
-            }
-            if bound_variables.contains(variable) {
-                return Err(Error::Validation(format!(
-                    "FOREACH variable `{variable}` is already bound"
-                )));
-            }
-        }
-        Some(RowUpdate::Merge(merge)) => match merge {
-            crate::cypher::ast::MergeStatement::Node { node, .. } => {
-                for property in &node.properties {
-                    validate_expression(&property.expression, &bound_variables)?;
-                }
-                if let Some(variable) = &node.variable {
-                    if bound_variables.contains(variable) {
-                        return Err(Error::Validation(format!(
-                            "MERGE variable `{variable}` is already bound"
-                        )));
-                    }
-                    bound_variables.push(variable.clone());
-                }
-            }
-            crate::cypher::ast::MergeStatement::Relationship { pattern, .. } => {
-                for endpoint in std::iter::once(&pattern.start)
-                    .chain(pattern.chains.iter().map(|chain| &chain.node))
-                {
-                    let variable = endpoint.variable.as_ref().ok_or_else(|| {
-                        Error::Validation("MERGE requires bound node endpoints".to_owned())
-                    })?;
-                    validate_return_variable(variable, &bound_variables)?;
-                }
-                for chain in &pattern.chains {
-                    for property in &chain.relationship.properties {
-                        validate_expression(&property.expression, &bound_variables)?;
-                    }
-                    if let Some(variable) = &chain.relationship.variable {
-                        if bound_variables.contains(variable) {
-                            return Err(Error::Validation(format!(
-                                "MERGE variable `{variable}` is already bound"
-                            )));
-                        }
-                        bound_variables.push(variable.clone());
-                    }
-                }
-            }
-        },
-        None => {}
-    }
-    if let Some(RowUpdate::Merge(
-        crate::cypher::ast::MergeStatement::Node { actions, .. }
-        | crate::cypher::ast::MergeStatement::Relationship { actions, .. },
-    )) = &query.update
-    {
-        for action in actions {
-            for item in &action.items {
-                validate_set_item(item, &bound_variables)?;
-            }
-        }
+    if let Some(update) = &query.update {
+        validate_row_update(update, &mut bound_variables)?;
     }
     validate_match_predicates_from(
         &pre_with_match_clauses,
@@ -1215,6 +1099,103 @@ fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Resul
             "RETURN variable `{variable}` is not bound by the MATCH pattern"
         )))
     }
+}
+
+fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) -> Result<()> {
+    match update {
+        RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
+            validate_row_node_creation(node, bound_variables)?
+        }
+        RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern) => {
+            validate_row_relationship_creation(pattern, bound_variables)?
+        }
+        RowUpdate::DeleteItems { variables, .. } => {
+            for variable in variables {
+                validate_return_variable(variable, bound_variables)?;
+            }
+        }
+        RowUpdate::Set(item) => {
+            validate_set_item(item, bound_variables)?;
+        }
+        RowUpdate::SetItems(items) => {
+            for item in items {
+                validate_set_item(item, bound_variables)?;
+            }
+        }
+        RowUpdate::Remove(item) => validate_remove_item(item, bound_variables)?,
+        RowUpdate::RemoveItems(items) => {
+            for item in items {
+                validate_remove_item(item, bound_variables)?;
+            }
+        }
+        RowUpdate::Foreach {
+            variable,
+            expression,
+            updates,
+        } => {
+            validate_expression(expression, bound_variables)?;
+            let mut foreach_bindings = bound_variables.to_vec();
+            foreach_bindings.push(variable.clone());
+            for update in updates {
+                validate_row_update(update, &mut foreach_bindings)?;
+            }
+            if bound_variables.contains(variable) {
+                return Err(Error::Validation(format!(
+                    "FOREACH variable `{variable}` is already bound"
+                )));
+            }
+        }
+        RowUpdate::Merge(merge) => match merge {
+            crate::cypher::ast::MergeStatement::Node { node, .. } => {
+                for property in &node.properties {
+                    validate_expression(&property.expression, bound_variables)?;
+                }
+                if let Some(variable) = &node.variable {
+                    if bound_variables.contains(variable) {
+                        return Err(Error::Validation(format!(
+                            "MERGE variable `{variable}` is already bound"
+                        )));
+                    }
+                    bound_variables.push(variable.clone());
+                }
+            }
+            crate::cypher::ast::MergeStatement::Relationship { pattern, .. } => {
+                for endpoint in std::iter::once(&pattern.start)
+                    .chain(pattern.chains.iter().map(|chain| &chain.node))
+                {
+                    let variable = endpoint.variable.as_ref().ok_or_else(|| {
+                        Error::Validation("MERGE requires bound node endpoints".to_owned())
+                    })?;
+                    validate_return_variable(variable, bound_variables)?;
+                }
+                for chain in &pattern.chains {
+                    for property in &chain.relationship.properties {
+                        validate_expression(&property.expression, bound_variables)?;
+                    }
+                    if let Some(variable) = &chain.relationship.variable {
+                        if bound_variables.contains(variable) {
+                            return Err(Error::Validation(format!(
+                                "MERGE variable `{variable}` is already bound"
+                            )));
+                        }
+                        bound_variables.push(variable.clone());
+                    }
+                }
+            }
+        },
+    }
+    if let RowUpdate::Merge(
+        crate::cypher::ast::MergeStatement::Node { actions, .. }
+        | crate::cypher::ast::MergeStatement::Relationship { actions, .. },
+    ) = update
+    {
+        for action in actions {
+            for item in &action.items {
+                validate_set_item(item, bound_variables)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_row_relationship_creation(
