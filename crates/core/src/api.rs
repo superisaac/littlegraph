@@ -831,10 +831,27 @@ impl Graph {
                 }
             }
             Some(RowUpdate::Merge(merge)) => match merge {
-                MergeStatement::Node { .. } => {
-                    let result = self.execute_merge(merge.clone(), params)?;
-                    if !plan.finish {
-                        return Ok(result);
+                MergeStatement::Node { node, actions, .. } => {
+                    for row in &mut rows {
+                        self.check_query_control()?;
+                        let properties = node
+                            .properties
+                            .iter()
+                            .map(|property| {
+                                evaluate_row_expression(
+                                    &self.read_storage(),
+                                    row,
+                                    &property.expression,
+                                    params,
+                                )
+                                .map(|value| (property.key.clone(), value))
+                            })
+                            .collect::<Result<Properties>>()?;
+                        let id =
+                            self.merge_node_with_properties(node, actions, properties, params)?;
+                        if let Some(variable) = &node.variable {
+                            row.insert(variable.clone(), Binding::Node(id));
+                        }
                     }
                 }
                 MergeStatement::Relationship {
@@ -2236,6 +2253,38 @@ impl Graph {
         }
     }
 
+    fn merge_node_with_properties(
+        &mut self,
+        node: &NodePattern,
+        actions: &[MergeAction],
+        properties: Properties,
+        params: &Params,
+    ) -> Result<NodeId> {
+        let (node_id, created) = match find_merge_node(&self.read_storage(), node, &properties)? {
+            Some(node_id) => (node_id, false),
+            None => (
+                self.write_storage()?
+                    .create_node(node.labels.clone(), properties)?,
+                true,
+            ),
+        };
+        if let Some(variable) = node.variable.as_deref() {
+            apply_merge_actions(
+                self.write_storage()?,
+                EntityId::Node(node_id),
+                variable,
+                created,
+                actions,
+                params,
+            )?;
+        } else if !actions.is_empty() {
+            return Err(Error::Validation(
+                "MERGE actions require a pattern variable".to_string(),
+            ));
+        }
+        Ok(node_id)
+    }
+
     fn execute_merge_node(
         &mut self,
         node: NodePattern,
@@ -2245,28 +2294,7 @@ impl Graph {
     ) -> Result<QueryResult> {
         let variable = node.variable.clone();
         let properties = create_properties(&self.read_storage(), &node, params)?;
-        let (node_id, created) = match find_merge_node(&self.read_storage(), &node, &properties)? {
-            Some(node_id) => (node_id, false),
-            None => (
-                self.write_storage()?
-                    .create_node(node.labels.clone(), properties.clone())?,
-                true,
-            ),
-        };
-        if let Some(variable) = variable.as_deref() {
-            apply_merge_actions(
-                self.write_storage()?,
-                EntityId::Node(node_id),
-                variable,
-                created,
-                &actions,
-                params,
-            )?;
-        } else if !actions.is_empty() {
-            return Err(Error::Validation(
-                "MERGE actions require a pattern variable".to_string(),
-            ));
-        }
+        let node_id = self.merge_node_with_properties(&node, &actions, properties, params)?;
         let returns = create_returns(&returns, variable.as_deref())?;
         let columns = returns.iter().map(create_return_column).collect::<Vec<_>>();
         let row = returns
@@ -5018,6 +5046,28 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
+    fn conditional_merge_uses_outer_keys_and_returns_outer_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:OuterKey {id: 5})", Params::new())
+            .unwrap();
+        let result = graph.query("CYPHER 25 UNWIND [5,6] AS key RETURN key NEXT WHEN true THEN MERGE (n:OuterKey {id: key}) RETURN key AS input, n.id AS output", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(
+            result.rows[1].values,
+            [Value::Integer(6), Value::Integer(6)]
+        );
+        let result = graph
+            .query("MATCH (n:OuterKey) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(2)]);
     }
 
     #[test]
