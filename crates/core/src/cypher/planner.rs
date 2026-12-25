@@ -353,10 +353,11 @@ fn plan_with_external_bindings(
             foreach_bindings.push(variable.clone());
             for update in updates {
                 match update {
-                    RowUpdate::CreateRelationship(pattern) => {
+                    RowUpdate::CreateRelationship(pattern)
+                    | RowUpdate::InsertRelationship(pattern) => {
                         validate_row_relationship_creation(pattern, &mut foreach_bindings)?
                     }
-                    RowUpdate::CreateNode(node) => {
+                    RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
                         validate_row_node_creation(node, &mut foreach_bindings)?
                     }
                     RowUpdate::Set(item) => validate_set_item(item, &foreach_bindings)?,

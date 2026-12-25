@@ -824,12 +824,16 @@ impl Graph {
                         let mut iteration = row.clone();
                         iteration.insert(variable.clone(), Binding::Value(value));
                         for update in updates {
-                            if let RowUpdate::CreateRelationship(pattern) = update {
+                            if let RowUpdate::CreateRelationship(pattern)
+                            | RowUpdate::InsertRelationship(pattern) = update
+                            {
                                 let patterns = relationship_create_patterns(pattern)?;
                                 self.create_row_relationships(&mut iteration, &patterns, params)?;
                                 continue;
                             }
-                            if let RowUpdate::CreateNode(node) = update {
+                            if let RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) =
+                                update
+                            {
                                 self.create_row_node(&mut iteration, node, params)?;
                                 continue;
                             }
@@ -5374,6 +5378,27 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(3)]);
+    }
+
+    #[test]
+    fn conditional_foreach_inserts_local_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN FOREACH (x IN [1,2] | INSERT (c:LoopInserted {id:x}) INSERT (n)-[:ITERATED]->(c)) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query(
+                "MATCH (:RowTarget)-[:ITERATED]->(n:LoopInserted) RETURN count(n)",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(2)]);
     }
 
     #[test]
