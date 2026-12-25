@@ -319,17 +319,7 @@ fn plan_with_external_bindings(
     }
     match &query.update {
         Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
-            for property in &node.properties {
-                validate_expression(&property.expression, &bound_variables)?;
-            }
-            if let Some(variable) = &node.variable {
-                if bound_variables.contains(variable) {
-                    return Err(Error::Validation(format!(
-                        "CREATE or INSERT variable `{variable}` is already bound"
-                    )));
-                }
-                bound_variables.push(variable.clone());
-            }
+            validate_row_node_creation(node, &mut bound_variables)?
         }
         Some(RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern)) => {
             for endpoint in std::iter::once(&pattern.start)
@@ -385,6 +375,9 @@ fn plan_with_external_bindings(
             foreach_bindings.push(variable.clone());
             for update in updates {
                 match update {
+                    RowUpdate::CreateNode(node) => {
+                        validate_row_node_creation(node, &mut foreach_bindings)?
+                    }
                     RowUpdate::Set(item) => validate_set_item(item, &foreach_bindings)?,
                     RowUpdate::SetItems(items) => {
                         for item in items {
@@ -1240,6 +1233,24 @@ fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Resul
             "RETURN variable `{variable}` is not bound by the MATCH pattern"
         )))
     }
+}
+
+fn validate_row_node_creation(
+    node: &crate::cypher::ast::NodePattern,
+    bound_variables: &mut Vec<String>,
+) -> Result<()> {
+    for property in &node.properties {
+        validate_expression(&property.expression, bound_variables)?;
+    }
+    if let Some(variable) = &node.variable {
+        if bound_variables.contains(variable) {
+            return Err(Error::Validation(format!(
+                "CREATE or INSERT variable `{variable}` is already bound"
+            )));
+        }
+        bound_variables.push(variable.clone());
+    }
+    Ok(())
 }
 
 fn validate_remove_item(

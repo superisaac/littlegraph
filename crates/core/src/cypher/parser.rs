@@ -1758,11 +1758,16 @@ impl QueryBuilder {
         let mut updates = Vec::new();
         for clause in foreach.clauses {
             match clause {
+                Clause::Create(create) => self.push_row_create(
+                    create,
+                    RowUpdate::CreateNode,
+                    RowUpdate::CreateRelationship,
+                )?,
                 Clause::Set(set) => self.push_row_set(set)?,
                 Clause::Remove(remove) => self.push_row_remove(remove)?,
                 _ => {
                     return Err(Error::UnsupportedWriteQuery(
-                        "conditional FOREACH supports SET and REMOVE".to_owned(),
+                        "conditional FOREACH supports CREATE, SET and REMOVE".to_owned(),
                     ))
                 }
             }

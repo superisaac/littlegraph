@@ -691,6 +691,23 @@ impl Graph {
             .collect()
     }
 
+    fn create_row_node(
+        &mut self,
+        row: &mut Row,
+        node: &NodePattern,
+        params: &Params,
+    ) -> Result<()> {
+        self.check_query_control()?;
+        let properties = self.evaluate_row_properties(row, &node.properties, params)?;
+        let id = self
+            .write_storage()?
+            .create_node(node.labels.clone(), properties)?;
+        if let Some(variable) = &node.variable {
+            row.insert(variable.clone(), Binding::Node(id));
+        }
+        Ok(())
+    }
+
     fn execute_row_update(
         &mut self,
         plan: crate::cypher::planner::Plan,
@@ -702,14 +719,7 @@ impl Graph {
         match &plan.update {
             Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
                 for row in &mut rows {
-                    self.check_query_control()?;
-                    let properties = self.evaluate_row_properties(row, &node.properties, params)?;
-                    let id = self
-                        .write_storage()?
-                        .create_node(node.labels.clone(), properties)?;
-                    if let Some(variable) = &node.variable {
-                        row.insert(variable.clone(), Binding::Node(id));
-                    }
+                    self.create_row_node(row, node, params)?;
                 }
             }
             Some(
@@ -806,11 +816,15 @@ impl Graph {
                             "FOREACH expression must evaluate to a list".to_owned(),
                         ));
                     };
-                    let mut iteration = row.clone();
                     for value in values {
                         self.check_query_control()?;
+                        let mut iteration = row.clone();
                         iteration.insert(variable.clone(), Binding::Value(value));
                         for update in updates {
+                            if let RowUpdate::CreateNode(node) = update {
+                                self.create_row_node(&mut iteration, node, params)?;
+                                continue;
+                            }
                             self.execute_property_update(
                                 std::slice::from_ref(&iteration),
                                 update,
@@ -5307,6 +5321,30 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Null]);
+    }
+
+    #[test]
+    fn conditional_foreach_creates_local_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN FOREACH (x IN [1,2] | CREATE (c:LoopChild {id:x}) SET c.v = x + k) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query(
+                "MATCH (n:LoopChild) RETURN count(n), sum(n.v)",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(2), Value::Integer(13)]
+        );
     }
 
     #[test]
