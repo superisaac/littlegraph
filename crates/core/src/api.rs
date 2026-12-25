@@ -7651,6 +7651,35 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn path25_zero_lower() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:PathLeft {id:1})",
+            "CREATE (:PathMiddle {id:2})",
+            "CREATE (:PathRight {id:3})",
+            "MATCH (a:PathLeft),(b:PathMiddle) CREATE (a)-[:STEP]->(b)",
+            "MATCH (a:PathMiddle),(b:PathRight) CREATE (a)-[:STEP]->(b)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        for range in ["{0}", "{,}", "{,0}", "{2,1}"] {
+            let query = format!("CYPHER 25 MATCH ()-[:STEP]->{range}() RETURN count(*)");
+            assert!(graph.query(&query, Params::new()).is_err(), "{query}");
+        }
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (:PathLeft)-[rs:STEP]->{0,1}(:PathLeft) RETURN size(rs) AS hops",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
     fn path25_named_fixed_anonymous_edges() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

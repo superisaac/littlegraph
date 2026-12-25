@@ -123,6 +123,16 @@ fn quantified_range(quantifier: &str) -> Result<String> {
             ))
         }
     };
+    if min.is_none() && max.is_none() {
+        return Err(Error::Validation(
+            "quantified path needs at least one bound".to_owned(),
+        ));
+    }
+    if max == Some(0) {
+        return Err(Error::Validation(
+            "quantified path upper bound must be positive".to_owned(),
+        ));
+    }
     Ok(match (min, max) {
         (Some(min), Some(max)) => {
             if min > max {
