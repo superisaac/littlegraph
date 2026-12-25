@@ -947,7 +947,7 @@ fn apply_unwind_clause(
                 for value in values {
                     storage.check_query_control()?;
                     let mut output_row = row.clone();
-                    output_row.insert(unwind.variable.clone(), Binding::Value(value));
+                    output_row.insert(unwind.variable.clone(), value_binding(value));
                     output_rows.push(output_row);
                 }
             }

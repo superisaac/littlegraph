@@ -7680,6 +7680,27 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn path25_unwind_relationship_list() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:PathLeft {id:1})",
+            "CREATE (:PathMiddle {id:2})",
+            "CREATE (:PathRight {id:3})",
+            "MATCH (a:PathLeft),(b:PathMiddle) CREATE (a)-[:STEP]->(b)",
+            "MATCH (a:PathMiddle),(b:PathRight) CREATE (a)-[:STEP]->(b)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+
+        let result = graph.query("CYPHER 25 MATCH (:PathLeft)-[rs:STEP*2..2]->(:PathRight) UNWIND rs AS rel WITH type(rel) AS kind RETURN count(kind) AS n",Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(2)]);
+    }
+
+    #[test]
     fn path25_named_fixed_anonymous_edges() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
