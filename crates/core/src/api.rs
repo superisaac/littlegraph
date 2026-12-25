@@ -838,18 +838,15 @@ impl Graph {
                     }
                 }
                 MergeStatement::Relationship {
-                    pattern,
-                    actions,
-                    returns,
-                    ..
+                    pattern, actions, ..
                 } => {
                     let merge_pattern = relationship_create_pattern(pattern)?;
                     let start_variable = merge_pattern.start_variable.clone();
                     let end_variable = merge_pattern.end_variable.clone();
                     let relationship_variable = merge_pattern.relationship.variable.clone();
                     let relationship_type = relationship_create_type(&merge_pattern.relationship)?;
-                    let mut relationship_ids = Vec::new();
-                    for row in &rows {
+                    for row in &mut rows {
+                        self.check_query_control()?;
                         let start = match row.get(&start_variable) {
                             Some(Binding::Node(id)) => *id,
                             _ => {
@@ -906,40 +903,8 @@ impl Graph {
                                 actions,
                                 params,
                             )?;
+                            row.insert(variable.to_owned(), Binding::Relationship(relationship_id));
                         }
-                        relationship_ids.push(relationship_id);
-                    }
-                    if !plan.finish {
-                        let relationship_variables =
-                            relationship_variable.iter().cloned().collect::<Vec<_>>();
-                        let return_items =
-                            create_relationship_returns(returns, None, &relationship_variables)?;
-                        let columns = return_items
-                            .iter()
-                            .map(create_return_column)
-                            .collect::<Vec<_>>();
-                        let output_rows = relationship_ids
-                            .iter()
-                            .map(|relationship_id| {
-                                return_items
-                                    .iter()
-                                    .map(|item| {
-                                        project_created_relationship_item(
-                                            &self.read_storage(),
-                                            *relationship_id,
-                                            relationship_variable.as_deref(),
-                                            item,
-                                            params,
-                                        )
-                                    })
-                                    .collect::<Result<Vec<_>>>()
-                                    .map(|values| Record { values })
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        return Ok(QueryResult {
-                            columns,
-                            rows: output_rows,
-                        });
                     }
                 }
             },
@@ -5025,6 +4990,31 @@ mod transaction_option_tests {
         assert!(result.rows.is_empty());
         let result = graph
             .query("MATCH (n) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
+    fn conditional_merge_keeps_relationship_endpoints_in_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:OuterStart {id: 1})", "CREATE (:OuterEnd {id: 2})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (a:OuterStart),(b:OuterEnd) RETURN a,b NEXT WHEN true THEN MERGE (a)-[r:OUTER_EDGE]->(b) RETURN a.id AS x, type(r) AS t, b.id AS y", Params::new()).unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [
+                Value::Integer(1),
+                Value::String("OUTER_EDGE".into()),
+                Value::Integer(2)
+            ]
+        );
+        let result = graph
+            .query("MATCH ()-[r:OUTER_EDGE]->() RETURN count(r)", Params::new())
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(1)]);
