@@ -333,6 +333,12 @@ The repository currently has the following completed checkpoints.
 - `USE` evaluates static graph-selection expressions before execution, including
   string concatenation and supported scalar conversion functions, while still
   rejecting non-embedded graph names.
+- Relationship quantifiers can follow the arrow or the undirected edge.
+  Anonymous group endpoints can join outer nodes. The adapter supports
+  consecutive quantified relationships, property maps and explicit ranges.
+- Graph functions accept computed arguments in row expressions. Projected
+  endpoints and unwound relationships retain entity identity. Computed nodes,
+  relationships and maps support direct property reads.
 - Ordinary fixed and variable-length matches enforce edge uniqueness within a
   path and across comma-separated parts. A new `MATCH` begins a fresh scope.
   Explicit `DIFFERENT RELATIONSHIPS` selects the default behavior.

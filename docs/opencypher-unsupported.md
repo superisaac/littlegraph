@@ -109,10 +109,21 @@ variable-length segments. Read projections support pattern comprehensions with
 fixed and variable-length path matching. Pattern comprehensions in write
 expressions remain limited to fixed, single-hop relationships.
 
-Simple quantified relationship groups such as
-`((a)-[:R]->(b)){1,3}`, `{2}`, `{1,}`, `{,2}`, `+`, and `*` are normalized to
-the existing variable-length path matcher, including incoming and undirected
-single-relationship groups. Complex multi-segment quantified groups remain
+Postfix relationship quantifiers support outgoing, incoming and undirected
+edges, with or without brackets. Bounds include `{1,3}`, `{2}`, `{1,}`, `{,2}`,
+`+` and `*`. For example, this query traverses two consecutive segments and
+returns a property of a computed endpoint:
+
+```cypher
+CYPHER 25
+MATCH p = (:PathLeft)-[:STEP]->{1}()-[:STEP]->{1}(:PathRight)
+RETURN length(p) AS hops, last(nodes(p)).id AS destination
+```
+
+Simple quantified groups such as `(a) (()-[:STEP]->()){1,2} (b)` use the
+variable-length matcher. Anonymous inner endpoints can join adjacent outer
+nodes. The group adapter retains its existing scalar endpoint semantics.
+Full group-variable semantics and repeated multi-segment groups remain
 unsupported.
 
 Within one ordinary `MATCH`, the matcher checks for reused relationships across
@@ -123,7 +134,10 @@ Shortest-path selectors with repeatable elements are unsupported.
 
 For `MATCH p = (a)-[rs:LINK*0..3]->(b)`, `rs` contains the relationships
 in traversal order. At zero hops the list is empty. An unmatched optional
-pattern yields null for both `p` and `rs`.
+pattern yields null for both `p` and `rs`. The path functions `nodes`,
+`relationships` and `length` propagate null. List comprehensions and `UNWIND`
+retain graph entity bindings. Nested entity functions accept expressions such
+as `type(head(rs))`, `labels(endNode(last(rs)))` and `keys(properties(a))`.
 
 ## Expressions And Projection
 
