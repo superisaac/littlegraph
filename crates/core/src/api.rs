@@ -7178,6 +7178,26 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_foreach_nested_iterations_use_both_values() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        graph.query("CYPHER 25 WHEN true THEN FOREACH (x IN [1,2] | FOREACH (y IN [3,4] | CREATE (:LoopPair {v:x + y}))) FINISH", Params::new()).unwrap();
+        let result = graph
+            .query("MATCH (n:LoopPair) RETURN count(n),sum(n.v)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(4), Value::Integer(20)]
+        );
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

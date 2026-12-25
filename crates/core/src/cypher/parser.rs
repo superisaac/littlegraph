@@ -1769,13 +1769,15 @@ impl QueryBuilder {
                     RowUpdate::CreateRelationship,
                 )?,
                 Clause::Merge(merge) => self.push_row_merge(merge)?,
+                Clause::Foreach(nested) => self.push_row_foreach(nested)?,
                 Clause::Delete(delete) => self.push_row_delete(delete)?,
                 Clause::Set(set) => self.push_row_set(set)?,
                 Clause::Remove(remove) => self.push_row_remove(remove)?,
-                _ => return Err(Error::UnsupportedWriteQuery(
-                    "conditional FOREACH supports CREATE, INSERT, MERGE, DELETE, SET and REMOVE"
-                        .to_owned(),
-                )),
+                _ => {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "unsupported update in conditional FOREACH".to_owned(),
+                    ))
+                }
             }
             updates.push(self.update.take().expect("converted FOREACH update"));
         }
