@@ -1785,6 +1785,22 @@ fn shortest_paths_from(
     start_id: NodeId,
     known_best: Option<usize>,
 ) -> Result<Vec<ShortestPathState>> {
+    if chain.relationship.min_hops == 0
+        && endpoint_in_scope(input_row, &chain.node, start_id)
+        && node_matches(
+            storage,
+            input_row,
+            storage_node(storage, start_id)?,
+            &chain.node,
+            params,
+        )?
+    {
+        return Ok(vec![ShortestPathState {
+            node: start_id,
+            nodes: vec![start_id],
+            relationships: Vec::new(),
+        }]);
+    }
     let mut queue = VecDeque::from([ShortestPathState {
         node: start_id,
         nodes: vec![start_id],
