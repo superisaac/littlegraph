@@ -1150,6 +1150,9 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
                 for property in &node.properties {
                     validate_expression(&property.expression, bound_variables)?;
                 }
+                if let Some(property_map) = &node.property_map {
+                    validate_expression(property_map, bound_variables)?;
+                }
                 if let Some(variable) = &node.variable {
                     if bound_variables.contains(variable) {
                         return Err(Error::Validation(format!(
@@ -1171,6 +1174,9 @@ fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) ->
                 for chain in &pattern.chains {
                     for property in &chain.relationship.properties {
                         validate_expression(&property.expression, bound_variables)?;
+                    }
+                    if let Some(property_map) = &chain.relationship.property_map {
+                        validate_expression(property_map, bound_variables)?;
                     }
                     if let Some(variable) = &chain.relationship.variable {
                         if bound_variables.contains(variable) {
@@ -1220,7 +1226,10 @@ fn validate_row_relationship_creation(
             continue;
         };
         if bound_variables.iter().any(|v| v == name) {
-            if !endpoint.labels.is_empty() || !endpoint.properties.is_empty() {
+            if !endpoint.labels.is_empty()
+                || !endpoint.properties.is_empty()
+                || endpoint.property_map.is_some()
+            {
                 return Err(Error::Validation(format!(
                     "CREATE cannot redeclare bound endpoint `{name}`"
                 )));
@@ -1232,6 +1241,9 @@ fn validate_row_relationship_creation(
     for chain in &pattern.chains {
         for property in &chain.relationship.properties {
             validate_expression(&property.expression, bound_variables)?;
+        }
+        if let Some(property_map) = &chain.relationship.property_map {
+            validate_expression(property_map, bound_variables)?;
         }
         if let Some(variable) = &chain.relationship.variable {
             if bound_variables.contains(variable) {
@@ -1259,6 +1271,9 @@ fn validate_row_node_creation(
 ) -> Result<()> {
     for property in &node.properties {
         validate_expression(&property.expression, bound_variables)?;
+    }
+    if let Some(property_map) = &node.property_map {
+        validate_expression(property_map, bound_variables)?;
     }
     if let Some(variable) = &node.variable {
         if bound_variables.contains(variable) {
@@ -2440,11 +2455,31 @@ fn validate_match_predicates_from(
 
     for clause in match_clauses {
         for pattern in &clause.patterns {
+            let map_variables = bound_variables.clone();
+            validate_match_pattern_property_maps(pattern, &map_variables)?;
             bind_pattern_variables(pattern, &mut bound_variables, &mut bindings)?;
         }
         validate_predicate_variables(clause.predicate.as_ref(), &bound_variables)?;
     }
 
+    Ok(())
+}
+
+fn validate_match_pattern_property_maps(
+    pattern: &Pattern,
+    bound_variables: &[String],
+) -> Result<()> {
+    if let Some(property_map) = &pattern.start.property_map {
+        validate_expression(property_map, bound_variables)?;
+    }
+    for chain in &pattern.chains {
+        if let Some(property_map) = &chain.relationship.property_map {
+            validate_expression(property_map, bound_variables)?;
+        }
+        if let Some(property_map) = &chain.node.property_map {
+            validate_expression(property_map, bound_variables)?;
+        }
+    }
     Ok(())
 }
 
@@ -2511,12 +2546,21 @@ fn validate_pattern_predicate(pattern: &Pattern, bound_variables: &[String]) -> 
     for property in &pattern.start.properties {
         validate_expression(&property.expression, bound_variables)?;
     }
+    if let Some(property_map) = &pattern.start.property_map {
+        validate_expression(property_map, bound_variables)?;
+    }
     for chain in &pattern.chains {
         for property in &chain.relationship.properties {
             validate_expression(&property.expression, bound_variables)?;
         }
+        if let Some(property_map) = &chain.relationship.property_map {
+            validate_expression(property_map, bound_variables)?;
+        }
         for property in &chain.node.properties {
             validate_expression(&property.expression, bound_variables)?;
+        }
+        if let Some(property_map) = &chain.node.property_map {
+            validate_expression(property_map, bound_variables)?;
         }
     }
 

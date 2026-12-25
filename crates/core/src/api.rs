@@ -675,15 +675,26 @@ impl Graph {
         &self,
         row: &Row,
         properties: &[crate::cypher::ast::PropertyPredicate],
+        property_map: Option<&Expression>,
         params: &Params,
     ) -> Result<Properties> {
-        properties
+        let mut values = properties
             .iter()
             .map(|property| {
                 evaluate_row_expression(&self.read_storage(), row, &property.expression, params)
                     .map(|value| (property.key.clone(), value))
             })
-            .collect()
+            .collect::<Result<Properties>>()?;
+        if let Some(property_map) = property_map {
+            let value = evaluate_row_expression(&self.read_storage(), row, property_map, params)?;
+            let Value::Map(map) = value else {
+                return Err(Error::Validation(
+                    "pattern property map must evaluate to a map".to_string(),
+                ));
+            };
+            values.extend(map);
+        }
+        Ok(values)
     }
 
     fn create_row_node(
@@ -693,7 +704,7 @@ impl Graph {
         params: &Params,
     ) -> Result<NodeId> {
         self.check_query_control()?;
-        let mut properties = self.evaluate_row_properties(row, &node.properties, params)?;
+        let mut properties = self.evaluate_row_properties(row, &node.properties, node.property_map.as_deref(), params)?;
         properties.retain(|_, value| !matches!(value, Value::Null));
         let id = self
             .write_storage()?
@@ -735,8 +746,12 @@ impl Graph {
             let (start, end) =
                 relationship_write_endpoints(current, next, chain.relationship.direction);
             let relationship_type = relationship_create_type(&chain.relationship)?;
-            let mut properties =
-                self.evaluate_row_properties(row, &chain.relationship.properties, params)?;
+            let mut properties = self.evaluate_row_properties(
+            row,
+            &chain.relationship.properties,
+            chain.relationship.property_map.as_deref(),
+            params,
+        )?;
             properties.retain(|_, value| !matches!(value, Value::Null));
             let relationship_id = self.write_storage()?.create_relationship(
                 start,
@@ -883,7 +898,7 @@ impl Graph {
                     for row in rows {
                         self.check_query_control()?;
                         let properties =
-                            self.evaluate_row_properties(row, &node.properties, params)?;
+                            self.evaluate_row_properties(row, &node.properties, node.property_map.as_deref(), params)?;
                         let (id, created) = self.merge_node_with_properties(node, properties)?;
                         if let Some(variable) = &node.variable {
                             row.insert(variable.clone(), Binding::Node(id));
@@ -922,6 +937,7 @@ impl Graph {
                         let properties = self.evaluate_row_properties(
                             row,
                             &merge_pattern.relationship.properties,
+                            merge_pattern.relationship.property_map.as_deref(),
                             params,
                         )?;
                         let (relationship_id, created) = match find_merge_relationship(
@@ -2795,13 +2811,25 @@ fn create_properties(
     params: &Params,
 ) -> Result<Properties> {
     let ids = BTreeMap::new();
-    node.properties
+    let mut properties = node
+        .properties
         .iter()
         .map(|property| {
             evaluate_write_expression_with_entities(storage, &ids, &property.expression, params)
                 .map(|value| (property.key.clone(), value))
         })
-        .collect()
+        .collect::<Result<Properties>>()?;
+    if let Some(property_map) = &node.property_map {
+        let value =
+            evaluate_write_expression_with_entities(storage, &ids, property_map, params)?;
+        let Value::Map(map) = value else {
+            return Err(Error::Validation(
+                "node property map must evaluate to a map".to_string(),
+            ));
+        };
+        properties.extend(map);
+    }
+    Ok(properties)
 }
 
 #[cfg(test)]
@@ -3214,6 +3242,70 @@ mod transaction_option_tests {
                 Value::Integer(42)
             ]
         );
+    }
+
+    #[test]
+    fn cypher25_pattern_property_maps_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let props = Value::Map(BTreeMap::from([
+            ("name".to_owned(), Value::String("Ada".to_owned())),
+            ("age".to_owned(), Value::Integer(36)),
+        ]));
+        let params = Params::from([("props".to_owned(), props.clone())]);
+        graph
+            .query("CREATE (n:Person $props) RETURN n", params.clone())
+            .unwrap();
+        graph
+            .query("CREATE (:Person {name: 'Grace'})", Params::new())
+            .unwrap();
+        let matched = graph
+            .query(
+                "MATCH (n:Person $props) RETURN n.name AS name",
+                params.clone(),
+            )
+            .unwrap();
+        assert_eq!(matched.rows[0].values, [Value::String("Ada".to_owned())]);
+
+        let created = graph
+            .query(
+                "MATCH (a:Person {name: 'Ada'}), (b:Person {name: 'Grace'}) \
+                 CREATE (a)-[r:KNOWS $rel_props]->(b) RETURN r.since AS since",
+                Params::from([(
+                    "rel_props".to_owned(),
+                    Value::Map(BTreeMap::from([(
+                        "since".to_owned(),
+                        Value::Integer(2020),
+                    )])),
+                )]),
+            )
+            .unwrap();
+        assert_eq!(created.rows[0].values, [Value::Integer(2020)]);
+        let relationship_match = graph
+            .query(
+                "MATCH ()-[r:KNOWS {since: 2020}]->() RETURN r.since AS since",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            relationship_match.rows[0].values,
+            [Value::Integer(2020)]
+        );
+        let unmatched = graph
+            .query(
+                "MATCH (n:Person $missing) RETURN count(n) AS total",
+                Params::from([(
+                    "missing".to_owned(),
+                    Value::Map(BTreeMap::from([(
+                        "name".to_owned(),
+                        Value::String("Other".to_owned()),
+                    )])),
+                )]),
+            )
+            .unwrap();
+        assert_eq!(unmatched.rows[0].values, [Value::Integer(0)]);
     }
 
     #[test]
@@ -10164,14 +10256,25 @@ fn relationship_properties_with_entities(
     relationship: &RelationshipPattern,
     params: &Params,
 ) -> Result<Properties> {
-    relationship
+    let mut properties = relationship
         .properties
         .iter()
         .map(|property| {
             evaluate_write_expression_with_entities(storage, ids, &property.expression, params)
                 .map(|value| (property.key.clone(), value))
         })
-        .collect()
+        .collect::<Result<Properties>>()?;
+    if let Some(property_map) = &relationship.property_map {
+        let value =
+            evaluate_write_expression_with_entities(storage, ids, property_map, params)?;
+        let Value::Map(map) = value else {
+            return Err(Error::Validation(
+                "relationship property map must evaluate to a map".to_string(),
+            ));
+        };
+        properties.extend(map);
+    }
+    Ok(properties)
 }
 
 fn entity_id_from_external_id(
@@ -11616,6 +11719,25 @@ fn write_node_matches(
         }
     }
 
+    if let Some(property_map) = &pattern.property_map {
+        let value = evaluate_write_expression_with_entities(storage, ids, property_map, params)?;
+        match value {
+            Value::Map(expected) => {
+                if expected
+                    .iter()
+                    .any(|(key, value)| node.properties.get(key) != Some(value))
+                {
+                    return Ok(false);
+                }
+            }
+            Value::Null => return Ok(false),
+            _ => {
+                return Err(Error::Validation(
+                    "pattern property map must evaluate to a map".to_string(),
+                ))
+            }
+        }
+    }
     write_properties_match(storage, ids, &node.properties, &pattern.properties, params)
 }
 
@@ -11635,6 +11757,25 @@ fn write_relationship_matches(
         return Ok(false);
     }
 
+    if let Some(property_map) = &pattern.property_map {
+        let value = evaluate_write_expression_with_entities(storage, ids, property_map, params)?;
+        match value {
+            Value::Map(expected) => {
+                if expected
+                    .iter()
+                    .any(|(key, value)| relationship.properties.get(key) != Some(value))
+                {
+                    return Ok(false);
+                }
+            }
+            Value::Null => return Ok(false),
+            _ => {
+                return Err(Error::Validation(
+                    "pattern property map must evaluate to a map".to_string(),
+                ))
+            }
+        }
+    }
     write_properties_match(
         storage,
         ids,

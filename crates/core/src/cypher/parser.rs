@@ -2143,24 +2143,15 @@ fn convert_pattern(pattern: CypherPattern) -> Result<Pattern> {
 }
 
 fn convert_node(node: CypherNodePattern) -> Result<NodePattern> {
-    if node.property_map.is_some() {
-        return Err(Error::UnsupportedQueryFeature(
-            "dynamic node property maps".to_string(),
-        ));
-    }
     Ok(NodePattern {
         variable: node.var,
         labels: node.labels,
         properties: convert_properties(node.properties)?,
+        property_map: node.property_map.map(|value| convert_expression(value).map(Box::new)).transpose()?,
     })
 }
 
 fn convert_relationship(relationship: CypherRelPattern) -> Result<RelationshipPattern> {
-    if relationship.property_map.is_some() {
-        return Err(Error::UnsupportedQueryFeature(
-            "dynamic relationship property maps".to_string(),
-        ));
-    }
     let (variable_length, min_hops, max_hops) = match relationship.range {
         Some(range) => (
             true,
@@ -2181,6 +2172,7 @@ fn convert_relationship(relationship: CypherRelPattern) -> Result<RelationshipPa
         min_hops,
         max_hops,
         properties: convert_properties(relationship.properties)?,
+        property_map: relationship.property_map.map(|value| convert_expression(value).map(Box::new)).transpose()?,
     })
 }
 
@@ -3318,6 +3310,7 @@ fn empty_match_clause() -> MatchClause {
             variable: None,
             labels: Vec::new(),
             properties: Vec::new(),
+            property_map: None,
         },
         chains: Vec::new(),
     };

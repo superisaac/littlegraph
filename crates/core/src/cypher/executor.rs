@@ -1918,9 +1918,18 @@ fn path_length(row: &Row, variable: &str) -> Result<usize> {
 
 fn validate_params(pattern: &Pattern, params: &Params) -> Result<()> {
     validate_property_params(&pattern.start.properties, params)?;
+    if let Some(property_map) = &pattern.start.property_map {
+        validate_expression_parameter_refs(property_map, params)?;
+    }
     for chain in &pattern.chains {
         validate_property_params(&chain.relationship.properties, params)?;
+        if let Some(property_map) = &chain.relationship.property_map {
+            validate_expression_parameter_refs(property_map, params)?;
+        }
         validate_property_params(&chain.node.properties, params)?;
+        if let Some(property_map) = &chain.node.property_map {
+            validate_expression_parameter_refs(property_map, params)?;
+        }
     }
     Ok(())
 }
@@ -2497,7 +2506,14 @@ fn node_matches(
         }
     }
 
-    properties_match(storage, row, &node.properties, &pattern.properties, params)
+    properties_match(
+        storage,
+        row,
+        &node.properties,
+        &pattern.properties,
+        pattern.property_map.as_deref(),
+        params,
+    )
 }
 
 fn relationship_matches(
@@ -2521,6 +2537,7 @@ fn relationship_matches(
         row,
         &relationship.properties,
         &pattern.properties,
+        pattern.property_map.as_deref(),
         params,
     )
 }
@@ -2530,8 +2547,28 @@ fn properties_match(
     row: &Row,
     properties: &crate::value::Properties,
     predicates: &[PropertyPredicate],
+    property_map: Option<&Expression>,
     params: &Params,
 ) -> Result<bool> {
+    if let Some(property_map) = property_map {
+        let value = evaluate_row_expression(storage, row, property_map, params)?;
+        match value {
+            Value::Map(expected) => {
+                if expected
+                    .iter()
+                    .any(|(key, value)| properties.get(key) != Some(value))
+                {
+                    return Ok(false);
+                }
+            }
+            Value::Null => return Ok(false),
+            _ => {
+                return Err(Error::Validation(
+                    "pattern property map must evaluate to a map".to_string(),
+                ))
+            }
+        }
+    }
     for predicate in predicates {
         let Some(actual) = properties.get(&predicate.key) else {
             return Ok(false);
@@ -7296,6 +7333,7 @@ mod query_control_tests {
             variable: None,
             labels: vec!["Missing".to_owned()],
             properties: Vec::new(),
+            property_map: None,
         };
 
         assert!(matches!(
@@ -7326,6 +7364,7 @@ mod query_control_tests {
             min_hops: 1,
             max_hops: Some(1),
             properties: Vec::new(),
+            property_map: None,
         };
 
         assert!(matches!(
@@ -7409,6 +7448,7 @@ mod query_control_tests {
                 variable: Some("start".to_owned()),
                 labels: Vec::new(),
                 properties: Vec::new(),
+                property_map: None,
             },
             chains: vec![crate::cypher::ast::PatternChain {
                 left_variable: Some("start".to_owned()),
@@ -7420,11 +7460,13 @@ mod query_control_tests {
                     min_hops: 1,
                     max_hops: None,
                     properties: Vec::new(),
+                    property_map: None,
                 },
                 node: NodePattern {
                     variable: Some("end".to_owned()),
                     labels: Vec::new(),
                     properties: Vec::new(),
+                    property_map: None,
                 },
             }],
         };

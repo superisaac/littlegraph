@@ -490,6 +490,7 @@ pub struct NodePattern {
     pub variable: Option<String>,
     pub labels: Vec<String>,
     pub properties: Vec<PropertyPredicate>,
+    pub property_map: Option<Box<Expression>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -501,6 +502,7 @@ pub struct RelationshipPattern {
     pub min_hops: usize,
     pub max_hops: Option<usize>,
     pub properties: Vec<PropertyPredicate>,
+    pub property_map: Option<Box<Expression>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
