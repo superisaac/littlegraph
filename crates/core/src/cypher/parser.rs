@@ -2901,6 +2901,18 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     crate::cypher::ast::GraphFunction::EndNode,
                     argument,
                 )),
+                "length" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::Length,
+                    argument,
+                )),
+                "nodes" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::Nodes,
+                    argument,
+                )),
+                "relationships" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::Relationships,
+                    argument,
+                )),
                 "abs" => Ok(Expression::Abs(argument)),
                 "sqrt" => Ok(Expression::Sqrt(argument)),
                 "round" => Ok(Expression::Round(argument)),
