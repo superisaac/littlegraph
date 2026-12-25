@@ -7777,6 +7777,30 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn path25_computed_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:PathLeft {id:1})",
+            "CREATE (:PathMiddle {id:2})",
+            "CREATE (:PathRight {id:3})",
+            "MATCH (a:PathLeft),(b:PathMiddle) CREATE (a)-[:STEP]->(b)",
+            "MATCH (a:PathMiddle),(b:PathRight) CREATE (a)-[:STEP]->(b)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+
+        let result = graph.query("CYPHER 25 MATCH p = (:PathLeft)-[:STEP*2..2]->(:PathRight) RETURN head(labels(last(nodes(p)))) AS label",Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::String("PathRight".to_owned())]
+        );
+    }
+
+    #[test]
     fn path25_named_fixed_anonymous_edges() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

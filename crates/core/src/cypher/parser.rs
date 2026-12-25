@@ -2913,6 +2913,10 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     crate::cypher::ast::GraphFunction::Relationships,
                     argument,
                 )),
+                "labels" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::Labels,
+                    argument,
+                )),
                 "abs" => Ok(Expression::Abs(argument)),
                 "sqrt" => Ok(Expression::Sqrt(argument)),
                 "round" => Ok(Expression::Round(argument)),
