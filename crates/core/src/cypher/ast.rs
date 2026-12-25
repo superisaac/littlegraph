@@ -699,6 +699,7 @@ pub enum Expression {
         predicate: Option<Box<Predicate>>,
         projection: Box<Expression>,
     },
+    PatternExpression(Box<Pattern>),
     Reduce {
         accumulator: String,
         initial: Box<Expression>,

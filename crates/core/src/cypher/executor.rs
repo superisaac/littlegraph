@@ -1562,6 +1562,27 @@ pub(crate) fn pattern_matches(
     Ok(!match_pattern(storage, params, row, pattern)?.is_empty())
 }
 
+fn evaluate_pattern_expression_value(
+    storage: &dyn StorageInterface,
+    row: &Row,
+    pattern: &Pattern,
+    params: &Params,
+) -> Result<Value> {
+    let variable = pattern
+        .variable
+        .clone()
+        .unwrap_or_else(|| "\0pattern_expression".to_owned());
+    let mut named_pattern = pattern.clone();
+    named_pattern.variable = Some(variable.clone());
+    let mut values = Vec::new();
+    for mut matched in match_pattern(storage, params, row, &named_pattern)? {
+        if let Some(Binding::Path(path)) = matched.remove(&variable) {
+            values.push(path_value(storage, &path)?);
+        }
+    }
+    Ok(Value::List(values))
+}
+
 fn evaluate_pattern_comprehension_value(
     storage: &dyn StorageInterface,
     row: &Row,
@@ -2224,6 +2245,7 @@ fn validate_expression_parameter_refs(expression: &Expression, params: &Params) 
             }
             validate_expression_parameter_refs(projection, params)
         }
+        Expression::PatternExpression(_) => Ok(()),
         Expression::PatternComprehension {
             predicate,
             projection,
@@ -2686,6 +2708,15 @@ fn evaluate_expression(expression: &Expression, params: &Params) -> Result<Value
         | Expression::MapProjectionExpression { .. } => Err(Error::UnsupportedQueryFeature(
             "map projection requires a matched row".to_string(),
         )),
+        Expression::PatternExpression(pattern) => {
+            let rows = match_pattern(
+                &EmptyEntityLookup,
+                params,
+                &Row::new(),
+                pattern,
+            )?;
+            Ok(Value::Boolean(!rows.is_empty()))
+        }
         Expression::PatternComprehension { .. } => Err(Error::UnsupportedQueryFeature(
             "pattern comprehension requires a matched row".to_string(),
         )),
@@ -3278,6 +3309,9 @@ pub(crate) fn evaluate_row_expression(
                 )
             },
         ),
+        Expression::PatternExpression(pattern) => {
+            evaluate_pattern_expression_value(storage, row, pattern, params)
+        }
         Expression::PatternComprehension {
             pattern,
             predicate,
@@ -6712,6 +6746,7 @@ fn scalar_expression_column(expression: &Expression) -> String {
                 .join(", ");
             format!("{} {{ {items} }}", scalar_expression_column(base))
         }
+        Expression::PatternExpression(_) => "pattern_expression".to_string(),
         Expression::PatternComprehension { projection, .. } => {
             format!("[pattern | {}]", scalar_expression_column(projection))
         }

@@ -4065,6 +4065,58 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn cypher25_pattern_expressions_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:PatternNode {name: 'a'})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:PatternNode {name: 'b'})", Params::new())
+            .unwrap();
+        graph
+            .query(
+                "MATCH (a:PatternNode {name: 'a'}), (b:PatternNode {name: 'b'}) \
+                 CREATE (a)-[:PATTERN_LINK]->(b)",
+                Params::new(),
+            )
+            .unwrap();
+        let result = graph
+            .query(
+                "MATCH (a:PatternNode {name: 'a'}), (b:PatternNode {name: 'b'}) \
+                 RETURN EXISTS((a)-[:PATTERN_LINK]->(b)) AS forward, \
+                        EXISTS((b)-[:PATTERN_LINK]->(a)) AS reverse, \
+                        size((a)-[:PATTERN_LINK]->()) AS paths, \
+                        size(shortestPath((a)-[*]-(b))) AS shortest",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.rows[0].values,
+            [
+                Value::Boolean(true),
+                Value::Boolean(false),
+                Value::Integer(1),
+                Value::Integer(1)
+            ]
+        );
+        let values = graph
+            .query(
+                "MATCH (a:PatternNode {name: 'a'}), (b:PatternNode {name: 'b'}) \
+                 RETURN (a)-[:PATTERN_LINK]->(b) AS paths",
+                Params::new(),
+            )
+            .unwrap();
+        let Value::List(paths) = &values.rows[0].values[0] else {
+            panic!("expected path list");
+        };
+        assert_eq!(paths.len(), 1);
+        assert!(matches!(paths[0], Value::Path(_)));
+    }
+
+    #[test]
     fn wildcard_projections_execute_through_public_api() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -10145,7 +10197,7 @@ fn collect_expression_variables_inner(expression: &Expression, variables: &mut B
             collect_expression_variables_inner(else_expression, variables);
         }
         Expression::Predicate(predicate) => collect_predicate_variables(predicate, variables),
-        Expression::CountSubquery(_) => {}
+        Expression::CountSubquery(_) | Expression::PatternExpression(_) => {}
     }
 }
 
@@ -10647,7 +10699,7 @@ fn substitute_expression_value(
                 value,
             )),
         },
-        Expression::CountSubquery(_) => expression.clone(),
+        Expression::CountSubquery(_) | Expression::PatternExpression(_) => expression.clone(),
         Expression::Predicate(predicate) => Expression::Predicate(Box::new(
             substitute_predicate_value(predicate, variable, value),
         )),

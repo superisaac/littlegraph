@@ -1759,6 +1759,9 @@ fn validate_static_expression(expression: &crate::cypher::ast::Expression) -> Re
             }
             Ok(())
         }
+        crate::cypher::ast::Expression::PatternExpression(_) => Err(Error::Validation(
+            "row count expressions cannot depend on pattern expressions".to_string(),
+        )),
         crate::cypher::ast::Expression::MapProjection { .. }
         | crate::cypher::ast::Expression::MapProjectionExpression { .. } => {
             Err(Error::Validation(
@@ -2192,6 +2195,9 @@ fn scalar_expression_column(expression: &crate::cypher::ast::Expression) -> Stri
                 .join(", ");
             format!("{} {{ {items} }}", scalar_expression_column(base))
         }
+        crate::cypher::ast::Expression::PatternExpression(_) => {
+            "pattern_expression".to_string()
+        }
         crate::cypher::ast::Expression::PatternComprehension { projection, .. } => {
             format!("[pattern | {}]", scalar_expression_column(projection))
         }
@@ -2622,6 +2628,34 @@ fn validate_pattern_predicate(pattern: &Pattern, bound_variables: &[String]) -> 
     Ok(())
 }
 
+fn validate_pattern_expression(pattern: &Pattern, bound_variables: &[String]) -> Result<()> {
+    validate_pattern_predicate(pattern, bound_variables)?;
+    if let Some(variable) = &pattern.start.variable {
+        if !is_internal_variable(variable) && !bound_variables.contains(variable) {
+            return Err(Error::Validation(format!(
+                "pattern expression variable `{variable}` is not bound"
+            )));
+        }
+    }
+    for chain in &pattern.chains {
+        if let Some(variable) = &chain.relationship.variable {
+            if !is_internal_variable(variable) && !bound_variables.contains(variable) {
+                return Err(Error::Validation(format!(
+                    "pattern expression variable `{variable}` is not bound"
+                )));
+            }
+        }
+        if let Some(variable) = &chain.node.variable {
+            if !is_internal_variable(variable) && !bound_variables.contains(variable) {
+                return Err(Error::Validation(format!(
+                    "pattern expression variable `{variable}` is not bound"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_operand(operand: &Operand, bound_variables: &[String]) -> Result<()> {
     let variable = match operand {
         Operand::Property { variable, .. }
@@ -2716,6 +2750,9 @@ fn validate_expression(
                 validate_predicate(predicate, &local_bound_variables)?;
             }
             validate_expression(projection, &local_bound_variables)
+        }
+        crate::cypher::ast::Expression::PatternExpression(pattern) => {
+            validate_pattern_expression(pattern, bound_variables)
         }
         crate::cypher::ast::Expression::PatternComprehension {
             pattern,

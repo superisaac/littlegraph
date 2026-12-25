@@ -2913,6 +2913,9 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             expression: convert_expression(*expression)?,
             labels,
         }))),
+        Expr::PatternExpression { pattern } => Ok(Expression::PatternExpression(Box::new(
+            convert_pattern(*pattern)?,
+        ))),
         Expr::PatternComprehension {
             pattern,
             predicate,
@@ -3081,6 +3084,20 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 variable: variable.clone(),
                 key: "__littlegraph_element_id".to_owned(),
             }))
+        }
+        Expr::FunctionCall {
+            name,
+            arguments: FunctionArguments::Expressions(arguments),
+            ..
+        } if name.eq_ignore_ascii_case("exists")
+            && matches!(arguments.as_slice(), [Expr::PatternExpression { .. }]) =>
+        {
+            let [Expr::PatternExpression { pattern }] = arguments.as_slice() else {
+                unreachable!();
+            };
+            Ok(Expression::Predicate(Box::new(Predicate::Pattern(
+                convert_pattern((**pattern).clone())?,
+            ))))
         }
         Expr::FunctionCall {
             name,
@@ -3430,19 +3447,23 @@ fn convert_predicate(expression: Expr) -> Result<Predicate> {
             arguments: FunctionArguments::Expressions(arguments),
             ..
         } if name.eq_ignore_ascii_case("exists") && arguments.len() == 1 => {
-            let Expr::Property { base, key } =
-                arguments.into_iter().next().expect("exists argument")
-            else {
-                return Err(Error::Validation(
-                    "exists() requires a property expression".to_string(),
-                ));
-            };
-            let Expr::Variable(variable) = *base else {
-                return Err(Error::Validation(
-                    "exists() requires a variable property".to_string(),
-                ));
-            };
-            Ok(Predicate::Exists(Operand::Property { variable, key }))
+            match arguments.into_iter().next().expect("exists argument") {
+                Expr::PatternExpression { pattern } => {
+                    Ok(Predicate::Pattern(convert_pattern(*pattern)?))
+                }
+                Expr::Variable(variable) => Ok(Predicate::Exists(Operand::Variable(variable))),
+                Expr::Property { base, key } => {
+                    let Expr::Variable(variable) = *base else {
+                        return Err(Error::Validation(
+                            "exists() requires a variable property".to_string(),
+                        ));
+                    };
+                    Ok(Predicate::Exists(Operand::Property { variable, key }))
+                }
+                _ => Err(Error::Validation(
+                    "exists() requires a property or pattern expression".to_string(),
+                )),
+            }
         }
         Expr::Subquery {
             kind: cypher_rs_zk::SubqueryExprKind::Exists,
