@@ -782,6 +782,11 @@ impl Graph {
         params: &Params,
     ) -> Result<()> {
         match update {
+            RowUpdate::Sequence(updates) => {
+                for update in updates {
+                    self.apply_row_update(rows, update, params)?;
+                }
+            }
             RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
                 for row in rows {
                     self.create_row_node(row, node, params)?;
@@ -7292,6 +7297,17 @@ mod transaction_option_tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("MERGE action target"), "{error}");
+    }
+
+    #[test]
+    fn conditional_sequence_binds_nodes_and_edges() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 WHEN true THEN { CREATE (a:SeqLeft {id:1}) CREATE (b:SeqRight) CREATE (a)-[r:SEQ_EDGE]->(b) SET r.v = a.id + 2 RETURN r.v AS value }", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(3)]);
     }
 
     #[test]

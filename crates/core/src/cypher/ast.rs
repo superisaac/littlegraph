@@ -286,6 +286,7 @@ impl Query {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowUpdate {
+    Sequence(Vec<RowUpdate>),
     CreateNode(NodePattern),
     InsertNode(NodePattern),
     CreateRelationship(Pattern),

@@ -1103,6 +1103,11 @@ fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Resul
 
 fn validate_row_update(update: &RowUpdate, bound_variables: &mut Vec<String>) -> Result<()> {
     match update {
+        RowUpdate::Sequence(updates) => {
+            for update in updates {
+                validate_row_update(update, bound_variables)?;
+            }
+        }
         RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node) => {
             validate_row_node_creation(node, bound_variables)?
         }

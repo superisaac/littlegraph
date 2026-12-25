@@ -1213,6 +1213,32 @@ impl QueryBuilder {
     }
 
     fn push(&mut self, clause: Clause) -> Result<()> {
+        if self.allow_row_updates
+            && self.update.is_some()
+            && self.returns.is_none()
+            && !self.finish
+            && matches!(
+                clause,
+                Clause::Create(_)
+                    | Clause::Insert(_)
+                    | Clause::Set(_)
+                    | Clause::Remove(_)
+                    | Clause::Merge(_)
+                    | Clause::Delete(_)
+                    | Clause::Foreach(_)
+            )
+        {
+            let previous = self.update.take().expect("preceding update");
+            self.push(clause)?;
+            let next = self.update.take().expect("following update");
+            let mut updates = match previous {
+                RowUpdate::Sequence(updates) => updates,
+                update => vec![update],
+            };
+            updates.push(next);
+            self.update = Some(RowUpdate::Sequence(updates));
+            return Ok(());
+        }
         if (self.update.is_some() || !self.transaction_subqueries.is_empty())
             && !matches!(
                 clause,
