@@ -1236,15 +1236,32 @@ fn validate_row_relationship_creation(
     pattern: &crate::cypher::ast::Pattern,
     bound_variables: &mut Vec<String>,
 ) -> Result<()> {
+    if pattern.shortest_path.is_some()
+        || pattern
+            .chains
+            .iter()
+            .any(|chain| chain.relationship.variable_length)
+    {
+        return Err(Error::UnsupportedWriteQuery(
+            "Relationship creation requires a fixed-length pattern".to_owned(),
+        ));
+    }
     for endpoint in
         std::iter::once(&pattern.start).chain(pattern.chains.iter().map(|chain| &chain.node))
     {
-        let name = endpoint.variable.as_deref().ok_or_else(|| {
-            Error::UnsupportedWriteQuery(
-                "Conditional relationship creation requires named endpoints".to_owned(),
-            )
-        })?;
-        validate_return_variable(name, bound_variables)?;
+        let name = endpoint
+            .variable
+            .as_deref()
+            .ok_or_else(|| Error::Validation("CREATE requires named endpoints".to_owned()))?;
+        if bound_variables.iter().any(|v| v == name) {
+            if !endpoint.labels.is_empty() || !endpoint.properties.is_empty() {
+                return Err(Error::Validation(format!(
+                    "CREATE cannot redeclare bound endpoint `{name}`"
+                )));
+            }
+        } else {
+            validate_row_node_creation(endpoint, bound_variables)?;
+        }
     }
     for chain in &pattern.chains {
         for property in &chain.relationship.properties {

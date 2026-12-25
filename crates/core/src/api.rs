@@ -703,43 +703,49 @@ impl Graph {
         Ok(())
     }
 
+    fn create_row_endpoint(
+        &mut self,
+        row: &mut Row,
+        node: &NodePattern,
+        params: &Params,
+    ) -> Result<NodeId> {
+        let name = node
+            .variable
+            .as_ref()
+            .expect("planner requires named endpoints");
+        if !row.contains_key(name) {
+            self.create_row_node(row, node, params)?;
+        }
+        match row.get(name) {
+            Some(Binding::Node(id)) => Ok(*id),
+            _ => Err(Error::Validation(format!(
+                "CREATE endpoint `{name}` must bind a node"
+            ))),
+        }
+    }
+
     fn create_row_relationships(
         &mut self,
         row: &mut Row,
-        create_patterns: &[RelationshipCreatePattern],
+        pattern: &Pattern,
         params: &Params,
     ) -> Result<()> {
-        for create_pattern in create_patterns {
-            let start = match row.get(&create_pattern.start_variable) {
-                Some(Binding::Node(id)) => *id,
-                _ => {
-                    return Err(Error::Validation(format!(
-                        "CREATE relationship start `{}` must bind a node",
-                        create_pattern.start_variable
-                    )))
-                }
-            };
-            let end = match row.get(&create_pattern.end_variable) {
-                Some(Binding::Node(id)) => *id,
-                _ => {
-                    return Err(Error::Validation(format!(
-                        "CREATE relationship end `{}` must bind a node",
-                        create_pattern.end_variable
-                    )))
-                }
-            };
+        let mut current = self.create_row_endpoint(row, &pattern.start, params)?;
+        for chain in &pattern.chains {
+            let next = self.create_row_endpoint(row, &chain.node, params)?;
             let (start, end) =
-                relationship_write_endpoints(start, end, create_pattern.relationship.direction);
-            let relationship_type = relationship_create_type(&create_pattern.relationship)?;
+                relationship_write_endpoints(current, next, chain.relationship.direction);
+            let relationship_type = relationship_create_type(&chain.relationship)?;
             let properties =
-                self.evaluate_row_properties(row, &create_pattern.relationship.properties, params)?;
+                self.evaluate_row_properties(row, &chain.relationship.properties, params)?;
             let relationship_id = self.write_storage()?.create_relationship(
                 start,
                 end,
                 relationship_type,
                 properties,
             )?;
-            if let Some(variable) = &create_pattern.relationship.variable {
+            current = next;
+            if let Some(variable) = &chain.relationship.variable {
                 row.insert(variable.clone(), Binding::Relationship(relationship_id));
             }
         }
@@ -793,9 +799,8 @@ impl Graph {
                 }
             }
             RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern) => {
-                let create_patterns = relationship_create_patterns(pattern)?;
                 for row in rows {
-                    self.create_row_relationships(row, &create_patterns, params)?;
+                    self.create_row_relationships(row, pattern, params)?;
                 }
             }
             RowUpdate::DeleteItems { variables, detach } => {
@@ -5235,7 +5240,7 @@ mod transaction_option_tests {
         for pattern in [
             "(a)-[:T {ok:1, bad:missing}]->(b)",
             "(a)-[a:T]->(b)",
-            "(a)-[:T]->(unknown)",
+            "(a)-[:T]->(b:Redeclared)",
         ] {
             let query = format!(
                 "CYPHER 25 MATCH (a),(b) RETURN a,b NEXT WHEN false THEN CREATE {pattern} FINISH"
@@ -7321,6 +7326,20 @@ mod transaction_option_tests {
         assert_eq!(
             result.rows[0].values,
             [Value::Integer(3), Value::String("ACROSS_PATTERNS".into())]
+        );
+    }
+
+    #[test]
+    fn conditional_create_binds_fresh_endpoints() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 WHEN true THEN CREATE (a:FreshStart {v:3})-[r:FRESH]->(b:FreshEnd {v:4}) RETURN a.v AS x,b.v AS y", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(3), Value::Integer(4)]
         );
     }
 
