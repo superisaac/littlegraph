@@ -5071,6 +5071,29 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_merge_validates_unselected_branch_dependencies() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:ScopeAnchor)", "CREATE (:ScopeOther)"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph
+            .query(
+                "CYPHER 25 WHEN false THEN MERGE (n:BadScope {id: missing}) FINISH",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(result.to_string().contains("missing"));
+        let result = graph
+            .query("MATCH (n) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(2)]);
+    }
+
+    #[test]
     fn consecutive_create_writes_are_atomic() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

@@ -396,19 +396,37 @@ fn plan_with_external_bindings(
         }
         Some(RowUpdate::Merge(merge)) => match merge {
             crate::cypher::ast::MergeStatement::Node { node, .. } => {
+                for property in &node.properties {
+                    validate_expression(&property.expression, &bound_variables)?;
+                }
                 if let Some(variable) = &node.variable {
+                    if bound_variables.contains(variable) {
+                        return Err(Error::Validation(format!(
+                            "MERGE variable `{variable}` is already bound"
+                        )));
+                    }
                     bound_variables.push(variable.clone());
                 }
             }
             crate::cypher::ast::MergeStatement::Relationship { pattern, .. } => {
-                if let Some(variable) = &pattern.start.variable {
+                for endpoint in std::iter::once(&pattern.start)
+                    .chain(pattern.chains.iter().map(|chain| &chain.node))
+                {
+                    let variable = endpoint.variable.as_ref().ok_or_else(|| {
+                        Error::Validation("MERGE requires bound node endpoints".to_owned())
+                    })?;
                     validate_return_variable(variable, &bound_variables)?;
                 }
                 for chain in &pattern.chains {
-                    if let Some(variable) = &chain.relationship.variable {
-                        bound_variables.push(variable.clone());
+                    for property in &chain.relationship.properties {
+                        validate_expression(&property.expression, &bound_variables)?;
                     }
-                    if let Some(variable) = &chain.node.variable {
+                    if let Some(variable) = &chain.relationship.variable {
+                        if bound_variables.contains(variable) {
+                            return Err(Error::Validation(format!(
+                                "MERGE variable `{variable}` is already bound"
+                            )));
+                        }
                         bound_variables.push(variable.clone());
                     }
                 }
