@@ -229,8 +229,12 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
             }
         };
         let edge = quantified_edge(input, captures.get(3), &range)?;
-        let replacement = format!("({start}){}{edge}{}({end})", direction.0, direction.1);
         output.push_str(&input[copied_until..whole.start()]);
+        let has_left_boundary = mask[..whole.start()].trim_end().ends_with(')');
+        if !has_left_boundary || !start.is_empty() {
+            output.push_str(&format!("({start})"));
+        }
+        let replacement = format!("{}{edge}{}({end})", direction.0, direction.1);
         output.push_str(&replacement);
         copied_until = whole.end();
     }
