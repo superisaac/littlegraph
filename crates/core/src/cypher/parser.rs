@@ -748,15 +748,15 @@ fn convert_admin_command(
         cypher_rs_zk::AdminCommand::ShowWithYield {
             kind,
             database_target,
-            alias_target,
-            transaction_targets,
-            setting_targets,
+            alias_target: _,
+            transaction_targets: _,
+            setting_targets: _,
             function_category,
             index_type,
             constraint_filter,
-            role_options,
-            privilege_options,
-            executable_by,
+            role_options: _,
+            privilege_options: _,
+            executable_by: _,
             yield_all,
             yields,
             yield_page,
@@ -766,17 +766,6 @@ fn convert_admin_command(
             skip,
             limit,
         } => {
-            if alias_target.is_some()
-                || !transaction_targets.is_empty()
-                || !setting_targets.is_empty()
-                || role_options.is_some()
-                || privilege_options.is_some()
-                || executable_by.is_some()
-            {
-                return Err(Error::UnsupportedQueryFeature(
-                    "SHOW selector requires an embedded administration capability".to_owned(),
-                ));
-            }
             let filter = convert_show_filter(
                 database_target,
                 index_type,

@@ -1419,10 +1419,84 @@ impl Graph {
                 let metadata = storage.database_metadata().ok_or_else(|| {
                     Error::Execution("database metadata is unavailable".to_owned())
                 })?;
+                let database_id = metadata
+                    .external_store_id
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<String>();
                 Ok(QueryResult {
-                    columns: vec!["name".to_owned()],
+                    columns: [
+                        "name",
+                        "type",
+                        "aliases",
+                        "access",
+                        "databaseID",
+                        "serverID",
+                        "address",
+                        "role",
+                        "writer",
+                        "requestedStatus",
+                        "currentStatus",
+                        "statusMessage",
+                        "default",
+                        "home",
+                        "currentPrimariesCount",
+                        "currentSecondariesCount",
+                        "currentPropertyShardReplicas",
+                        "requestedPrimariesCount",
+                        "requestedSecondariesCount",
+                        "requestedPropertyShardReplicas",
+                        "creationTime",
+                        "lastStartTime",
+                        "lastStopTime",
+                        "store",
+                        "lastCommittedTxn",
+                        "replicationLag",
+                        "shardTxnLag",
+                        "constituents",
+                        "graphShards",
+                        "propertyShards",
+                        "defaultLanguage",
+                        "options",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                     rows: vec![Record {
-                        values: vec![Value::String(metadata.name.clone())],
+                        values: vec![
+                            Value::String(metadata.name.clone()),
+                            Value::String("standard".to_owned()),
+                            Value::List(Vec::new()),
+                            Value::String("read-write".to_owned()),
+                            Value::String(database_id),
+                            Value::String("embedded".to_owned()),
+                            Value::String("embedded".to_owned()),
+                            Value::String("primary".to_owned()),
+                            Value::Boolean(true),
+                            Value::String("Online".to_owned()),
+                            Value::String("Online".to_owned()),
+                            Value::String("Database is available".to_owned()),
+                            Value::Boolean(true),
+                            Value::Boolean(true),
+                            Value::Integer(1),
+                            Value::Integer(0),
+                            Value::Integer(0),
+                            Value::Integer(1),
+                            Value::Integer(0),
+                            Value::Integer(0),
+                            Value::Integer(metadata.creation_time_millis),
+                            Value::Null,
+                            Value::Null,
+                            Value::String("record".to_owned()),
+                            Value::Null,
+                            Value::Integer(0),
+                            Value::Integer(0),
+                            Value::List(Vec::new()),
+                            Value::Integer(1),
+                            Value::Integer(0),
+                            Value::String("CYPHER 25".to_owned()),
+                            Value::Map(BTreeMap::new()),
+                        ],
                     }],
                 })
             }
@@ -1515,20 +1589,62 @@ impl Graph {
             AdminCommand::ShowProcedures | AdminCommand::ShowFunctions => {
                 let functions = matches!(commands[0], AdminCommand::ShowFunctions);
                 if functions {
+                    let columns = vec![
+                        "name",
+                        "category",
+                        "description",
+                        "signature",
+                        "isBuiltIn",
+                        "argumentDescription",
+                        "returnDescription",
+                        "aggregating",
+                        "rolesExecution",
+                        "rolesBoostedExecution",
+                        "isDeprecated",
+                        "deprecatedBy",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
                     let rows = crate::cypher::procedure::function_catalog()
                         .iter()
                         .map(|(name, description)| Record {
                             values: vec![
                                 Value::String((*name).to_owned()),
+                                Value::String("BUILT-IN".to_owned()),
                                 Value::String((*description).to_owned()),
+                                Value::Null,
+                                Value::Boolean(true),
+                                Value::Null,
+                                Value::Null,
+                                Value::Boolean(false),
+                                Value::Null,
+                                Value::Null,
+                                Value::Boolean(false),
+                                Value::Null,
                             ],
                         })
                         .collect::<Vec<_>>();
-                    Ok(QueryResult {
-                        columns: vec!["name".to_owned(), "description".to_owned()],
-                        rows,
-                    })
+                    Ok(QueryResult { columns, rows })
                 } else {
+                    let columns = vec![
+                        "name",
+                        "description",
+                        "mode",
+                        "worksOnSystem",
+                        "signature",
+                        "argumentDescription",
+                        "returnDescription",
+                        "admin",
+                        "rolesExecution",
+                        "rolesBoostedExecution",
+                        "isDeprecated",
+                        "deprecatedBy",
+                        "option",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
                     let rows = crate::cypher::procedure::catalog()
                         .iter()
                         .map(|procedure| Record {
@@ -1537,18 +1653,19 @@ impl Graph {
                                 Value::String(procedure.description.to_owned()),
                                 Value::String(procedure.mode.to_string()),
                                 Value::Boolean(false),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
+                                Value::Boolean(false),
+                                Value::Null,
+                                Value::Null,
+                                Value::Boolean(false),
+                                Value::Null,
+                                Value::Null,
                             ],
                         })
                         .collect();
-                    Ok(QueryResult {
-                        columns: vec![
-                            "name".to_owned(),
-                            "description".to_owned(),
-                            "mode".to_owned(),
-                            "worksOnSystem".to_owned(),
-                        ],
-                        rows,
-                    })
+                    Ok(QueryResult { columns, rows })
                 }
             }
             AdminCommand::ShowSupportedPrivileges => {
@@ -1562,12 +1679,21 @@ impl Graph {
                     ("EXECUTE", "Execute procedures and functions."),
                 ];
                 Ok(QueryResult {
-                    columns: vec!["action".to_owned(), "description".to_owned()],
+                    columns: vec![
+                        "action".to_owned(),
+                        "qualifier".to_owned(),
+                        "target".to_owned(),
+                        "scope".to_owned(),
+                        "description".to_owned(),
+                    ],
                     rows: privileges
                         .into_iter()
                         .map(|(action, description)| Record {
                             values: vec![
                                 Value::String(action.to_owned()),
+                                Value::Null,
+                                Value::Null,
+                                Value::Null,
                                 Value::String(description.to_owned()),
                             ],
                         })
@@ -1595,27 +1721,45 @@ impl Graph {
                 }],
             }),
             AdminCommand::ShowCurrentUser => Ok(QueryResult {
-                columns: vec!["user".to_owned()],
+                columns: vec![
+                    "user".to_owned(),
+                    "roles".to_owned(),
+                    "passwordChangeRequired".to_owned(),
+                    "suspended".to_owned(),
+                    "home".to_owned(),
+                    "tags".to_owned(),
+                ],
                 rows: vec![Record {
-                    values: vec![Value::String("anonymous".to_owned())],
+                    values: vec![
+                        Value::String("anonymous".to_owned()),
+                        Value::List(vec![Value::String("reader".to_owned())]),
+                        Value::Boolean(false),
+                        Value::Boolean(false),
+                        Value::Null,
+                        Value::List(Vec::new()),
+                    ],
                 }],
             }),
             AdminCommand::ShowTransactions => Ok(QueryResult {
                 columns: vec![
                     "transactionId".to_owned(),
+                    "username".to_owned(),
                     "status".to_owned(),
-                    "database".to_owned(),
-                    "currentQuery".to_owned(),
                 ],
                 rows: Vec::new(),
             }),
             AdminCommand::ShowAliases => Ok(QueryResult {
                 columns: vec![
                     "name".to_owned(),
+                    "composite".to_owned(),
                     "database".to_owned(),
                     "location".to_owned(),
+                    "url".to_owned(),
+                    "credentials".to_owned(),
                     "user".to_owned(),
                     "driver".to_owned(),
+                    "properties".to_owned(),
+                    "defaultLanguage".to_owned(),
                 ],
                 rows: Vec::new(),
             }),
@@ -1624,8 +1768,9 @@ impl Graph {
                     "user".to_owned(),
                     "roles".to_owned(),
                     "passwordChangeRequired".to_owned(),
+                    "suspended".to_owned(),
                     "home".to_owned(),
-                    "status".to_owned(),
+                    "tags".to_owned(),
                 ],
                 rows: Vec::new(),
             }),
@@ -1634,21 +1779,34 @@ impl Graph {
                     "user".to_owned(),
                     "roles".to_owned(),
                     "passwordChangeRequired".to_owned(),
+                    "suspended".to_owned(),
                     "home".to_owned(),
-                    "status".to_owned(),
+                    "provider".to_owned(),
                     "auth".to_owned(),
+                    "tags".to_owned(),
                 ],
                 rows: Vec::new(),
             }),
             AdminCommand::ShowRoles => Ok(QueryResult {
-                columns: vec!["role".to_owned(), "roles".to_owned()],
+                columns: vec![
+                    "role".to_owned(),
+                    "member".to_owned(),
+                    "authRule".to_owned(),
+                    "command".to_owned(),
+                ],
                 rows: Vec::new(),
             }),
             AdminCommand::ShowSettings => Ok(QueryResult {
                 columns: vec![
                     "name".to_owned(),
                     "value".to_owned(),
+                    "isDynamic".to_owned(),
+                    "defaultValue".to_owned(),
                     "description".to_owned(),
+                    "startupValue".to_owned(),
+                    "isExplicitlySet".to_owned(),
+                    "validValues".to_owned(),
+                    "isDeprecated".to_owned(),
                 ],
                 rows: Vec::new(),
             }),
@@ -1658,7 +1816,12 @@ impl Graph {
                     "action".to_owned(),
                     "resource".to_owned(),
                     "graph".to_owned(),
+                    "segment".to_owned(),
                     "role".to_owned(),
+                    "immutable".to_owned(),
+                    "user".to_owned(),
+                    "command".to_owned(),
+                    "users".to_owned(),
                 ],
                 rows: Vec::new(),
             }),
@@ -3622,6 +3785,47 @@ mod transaction_option_tests {
             lets.rows[0].values,
             [Value::Integer(1), Value::Integer(2), Value::Integer(3)]
         );
+    }
+
+    #[test]
+    fn cypher25_show_selectors_execute_through_public_api() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CYPHER 25 SHOW SETTINGS 'a' YIELD name RETURN name",
+            "CYPHER 25 SHOW TRANSACTIONS 'neo4j-transaction-1' YIELD transactionId RETURN transactionId",
+            "CYPHER 25 SHOW ROLES WITH USERS YIELD role RETURN role",
+            "CYPHER 25 SHOW ROLE neo4j PRIVILEGES AS COMMANDS YIELD command RETURN command",
+            "CYPHER 25 SHOW ALIASES composite.reporting FOR DATABASE YIELD name RETURN name",
+        ] {
+            let result = graph.query(query, Params::new()).unwrap();
+            assert!(result.rows.is_empty(), "{query}");
+        }
+        let procedures = graph
+            .query(
+                "CYPHER 25 SHOW PROCEDURES EXECUTABLE BY CURRENT USER YIELD name RETURN name",
+                Params::new(),
+            )
+            .unwrap();
+        assert!(procedures
+            .rows
+            .iter()
+            .any(|row| row.values.first() == Some(&Value::String("db.ping".to_owned()))));
+        for query in [
+            "CREATE DATABASE other",
+            "DROP DATABASE neo4j",
+            "CREATE USER alice",
+            "GRANT admin TO alice",
+            "TERMINATE TRANSACTIONS ['x']",
+        ] {
+            let error = graph.query(query, Params::new()).unwrap_err();
+            assert!(
+                error.to_string().contains("administration command backend"),
+                "{query}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -6824,7 +7028,8 @@ mod transaction_option_tests {
         let admin = graph
             .query("CYPHER 25 SHOW DATABASES", Params::new())
             .expect("SHOW DATABASES backend");
-        assert_eq!(admin.columns, ["name"]);
+        assert_eq!(admin.columns[0], "name");
+        assert!(admin.columns.contains(&"databaseID".to_owned()));
         assert_eq!(admin.rows.len(), 1);
         let selected_database = graph
             .query(
@@ -13699,19 +13904,24 @@ fn show_schema_rows(
         ]
     }
 
-    let mut columns = [
-        "id",
-        "name",
-        "type",
-        "entityType",
-        "labelsOrTypes",
-        "properties",
-    ]
-    .to_vec();
+    let mut columns = vec!["id".to_owned(), "name".to_owned(), "state".to_owned(), "populationPercent".to_owned(), "type".to_owned(), "entityType".to_owned(), "labelsOrTypes".to_owned(), "properties".to_owned()];
     let mut rows = Vec::new();
     let filter = show.filter.as_ref();
     if matches!(show.source, AdminCommand::ShowIndexes) {
-        columns.extend(["indexProvider", "owningConstraint"]);
+        columns.extend(
+            [
+                "indexProvider",
+                "owningConstraint",
+                "lastRead",
+                "readCount",
+                "trackedSince",
+                "options",
+                "failureMessage",
+                "createStatement",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         let mut indexes = metadata.indexes.iter().collect::<Vec<_>>();
         indexes.sort_by(|left, right| left.name.cmp(&right.name));
         for index in indexes {
@@ -13727,20 +13937,44 @@ fn show_schema_rows(
             let mut values = vec![
                 Value::Integer(index.id as i64),
                 Value::String(index.name.clone()),
+                Value::String("ONLINE".to_owned()),
+                Value::Float(100.0),
                 Value::String(index.index_type.clone()),
             ];
             values.extend(schema_values(&index.schema));
             values.push(Value::String(index.provider.clone()));
             values.push(constraint.map_or(Value::Null, |rule| Value::String(rule.name.clone())));
+            values.push(Value::Null);
+            values.push(Value::Integer(0));
+            values.push(Value::Null);
+            values.push(Value::Map(BTreeMap::new()));
+            values.push(Value::Null);
+            values.push(Value::String(format!(
+                "CREATE {}INDEX `{}` FOR ({})",
+                if index.index_type == "RANGE" { "RANGE " } else { "" },
+                index.name,
+                index
+                    .schema
+                    .entity_tokens
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
+            )));
             rows.push(Record { values });
         }
     } else {
-        columns.extend([
-            "enforcedLabel",
-            "classification",
-            "ownedIndex",
-            "propertyType",
-        ]);
+        columns.extend(
+            [
+                "enforcedLabel",
+                "classification",
+                "ownedIndex",
+                "propertyType",
+                "options",
+                "createStatement",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         let legacy = show
             .projection
             .options
@@ -13767,6 +14001,8 @@ fn show_schema_rows(
             let mut values = vec![
                 Value::Integer(constraint.id as i64),
                 Value::String(constraint.name.clone()),
+                Value::String("ONLINE".to_owned()),
+                Value::Float(100.0),
                 Value::String(show_constraint_type(constraint, legacy)),
             ];
             values.extend(schema_values(&constraint.schema));
@@ -13780,11 +14016,16 @@ fn show_schema_rows(
             } else {
                 Value::String(constraint.property_types.join(" | "))
             });
+            values.push(Value::Map(BTreeMap::new()));
+            values.push(Value::String(format!(
+                "CREATE CONSTRAINT `{}`",
+                constraint.name
+            )));
             rows.push(Record { values });
         }
     }
     QueryResult {
-        columns: columns.into_iter().map(str::to_owned).collect(),
+        columns,
         rows,
     }
 }
