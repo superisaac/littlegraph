@@ -290,10 +290,6 @@ pub enum RowUpdate {
     InsertNode(NodePattern),
     CreateRelationship(Pattern),
     InsertRelationship(Pattern),
-    Delete {
-        variable: String,
-        detach: bool,
-    },
     DeleteItems {
         variables: Vec<String>,
         detach: bool,

@@ -1705,17 +1705,10 @@ impl QueryBuilder {
                 )),
             })
             .collect::<Result<Vec<_>>>()?;
-        self.update = if variables.len() == 1 {
-            Some(RowUpdate::Delete {
-                variable: variables.into_iter().next().expect("one variable"),
-                detach: delete.detach,
-            })
-        } else {
-            Some(RowUpdate::DeleteItems {
-                variables,
-                detach: delete.detach,
-            })
-        };
+        self.update = Some(RowUpdate::DeleteItems {
+            variables,
+            detach: delete.detach,
+        });
         Ok(())
     }
 

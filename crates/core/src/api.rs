@@ -762,63 +762,29 @@ impl Graph {
                     }
                 }
             }
-            Some(RowUpdate::Delete { variable, detach }) => {
-                for row in &rows {
-                    self.check_query_control()?;
-                    match row.get(variable) {
-                        Some(Binding::Node(id)) => {
-                            if *detach {
-                                self.write_storage()?.detach_delete_node(*id)?;
-                            } else {
-                                self.write_storage()?.delete_node(*id)?;
-                            }
-                        }
-                        Some(Binding::Relationship(id)) => {
-                            self.write_storage()?.delete_relationship(*id)?;
-                        }
-                        Some(Binding::Null) | None => {}
-                        Some(Binding::Value(_)) => {
-                            return Err(Error::Validation(format!(
-                                "DELETE variable `{variable}` is not a graph entity"
-                            )));
-                        }
-                        Some(Binding::Path(_)) => {
-                            return Err(Error::Validation(format!(
-                                "DELETE variable `{variable}` is a path, not a graph entity"
-                            )));
-                        }
-                    }
-                }
-            }
             Some(RowUpdate::DeleteItems { variables, detach }) => {
+                let mut nodes = BTreeSet::new();
+                let mut relationships = BTreeSet::new();
                 for row in &rows {
                     self.check_query_control()?;
                     for variable in variables {
                         match row.get(variable) {
                             Some(Binding::Node(id)) => {
-                                if *detach {
-                                    self.write_storage()?.detach_delete_node(*id)?;
-                                } else {
-                                    self.write_storage()?.delete_node(*id)?;
-                                }
+                                nodes.insert(*id);
                             }
                             Some(Binding::Relationship(id)) => {
-                                self.write_storage()?.delete_relationship(*id)?;
+                                relationships.insert(*id);
                             }
                             Some(Binding::Null) | None => {}
-                            Some(Binding::Value(_)) => {
+                            _ => {
                                 return Err(Error::Validation(format!(
                                     "DELETE variable `{variable}` is not a graph entity"
-                                )));
-                            }
-                            Some(Binding::Path(_)) => {
-                                return Err(Error::Validation(format!(
-                                    "DELETE variable `{variable}` is a path, not a graph entity"
-                                )));
+                                )))
                             }
                         }
                     }
                 }
+                self.delete_entities(relationships, nodes, *detach)?;
             }
             Some(RowUpdate::Set(item)) => {
                 self.execute_row_set_items(&rows, std::slice::from_ref(item), params)?;
@@ -2188,23 +2154,33 @@ impl Graph {
             }
         }
 
+        self.delete_entities(relationship_ids, node_ids, delete.detach)?;
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    fn delete_entities(
+        &mut self,
+        relationship_ids: BTreeSet<RelationshipId>,
+        node_ids: BTreeSet<NodeId>,
+        detach: bool,
+    ) -> Result<()> {
         for relationship_id in relationship_ids {
             self.check_query_control()?;
             self.write_storage()?.delete_relationship(relationship_id)?;
         }
         for node_id in node_ids {
             self.check_query_control()?;
-            if delete.detach {
+            if detach {
                 self.write_storage()?.detach_delete_node(node_id)?;
             } else {
                 self.write_storage()?.delete_node(node_id)?;
             }
         }
 
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-        })
+        Ok(())
     }
 
     fn execute_remove(&mut self, remove: RemoveStatement, params: &Params) -> Result<QueryResult> {
@@ -5030,6 +5006,28 @@ mod transaction_option_tests {
             result.rows[0].values,
             [Value::Integer(3), Value::Integer(4)]
         );
+    }
+
+    #[test]
+    fn conditional_delete_handles_aliases_and_node_first_order() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:OrderLeft)",
+            "CREATE (:OrderRight)",
+            "MATCH (a:OrderLeft),(b:OrderRight) CREATE (a)-[:ORDER_LINK]->(b)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (a:OrderLeft)-[r:ORDER_LINK]->(b) RETURN a,r,r AS alias NEXT WHEN true THEN DETACH DELETE a,r,alias FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH (n) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(1)]);
     }
 
     #[test]

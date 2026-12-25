@@ -348,9 +348,6 @@ fn plan_with_external_bindings(
                 }
             }
         }
-        Some(RowUpdate::Delete { variable, .. }) => {
-            validate_return_variable(variable, &bound_variables)?;
-        }
         Some(RowUpdate::DeleteItems { variables, .. }) => {
             for variable in variables {
                 validate_return_variable(variable, &bound_variables)?;
