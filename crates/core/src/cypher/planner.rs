@@ -2828,14 +2828,16 @@ fn bind_pattern_variables(
     )?;
 
     for chain in &pattern.chains {
-        if !chain.relationship.variable_length {
-            bind_variable(
-                bound_variables,
-                bindings,
-                chain.relationship.variable.as_ref(),
-                BindingKind::Relationship,
-            )?;
-        }
+        bind_variable(
+            bound_variables,
+            bindings,
+            chain.relationship.variable.as_ref(),
+            if chain.relationship.variable_length {
+                BindingKind::RelationshipList
+            } else {
+                BindingKind::Relationship
+            },
+        )?;
         bind_variable(
             bound_variables,
             bindings,
@@ -2849,6 +2851,7 @@ fn bind_pattern_variables(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingKind {
+    RelationshipList,
     Node,
     Relationship,
     Path,
@@ -2954,21 +2957,9 @@ mod tests {
     }
 
     #[test]
-    fn accepts_variable_length_relationship_without_binding_relationship_variable() {
-        let query = parse_query("MATCH (a)-[r*]->(b) RETURN a, b").expect("parse query");
-
-        let plan = plan(query).expect("plan variable length query");
-
-        assert_eq!(plan.bound_variables, vec!["a".to_string(), "b".to_string()]);
-    }
-
-    #[test]
-    fn rejects_returning_variable_length_relationship_variable() {
-        let query = parse_query("MATCH (a)-[r*]->(b) RETURN r").expect("parse query");
-
-        let error = plan(query).expect_err("variable-length relationship variable is unbound");
-
-        assert!(matches!(error, Error::Validation(message) if message.contains("r")));
+    fn accepts_returning_variable_length_relationship_lists() {
+        let query = parse_query("MATCH (a)-[r*]->(b) RETURN r").unwrap();
+        assert_eq!(plan(query).unwrap().bound_variables, ["a", "r", "b"]);
     }
 
     #[test]

@@ -2265,6 +2265,22 @@ fn expand_fixed_length_chain(
     Ok(())
 }
 
+fn bind_relationship_list(
+    storage: &dyn StorageInterface,
+    row: &mut Row,
+    variable: Option<&String>,
+    relationships: &[RelationshipId],
+) -> Result<bool> {
+    let Some(variable) = variable else {
+        return Ok(true);
+    };
+    let values = relationships
+        .iter()
+        .map(|id| relationship_value(storage, storage_relationship(storage, *id)?))
+        .collect::<Result<Vec<_>>>()?;
+    bind(row, variable, Binding::Value(Value::List(values)))
+}
+
 fn expand_variable_length_chain(
     storage: &dyn StorageInterface,
     params: &Params,
@@ -2306,7 +2322,14 @@ fn expand_variable_length_from(
         let endpoint = storage_node(storage, source_id)?;
         if node_matches(storage, row, endpoint, &chain.node, params)? {
             let mut next_row = row.clone();
-            if bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
+            if bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)?
+                && bind_relationship_list(
+                    storage,
+                    &mut next_row,
+                    chain.relationship.variable.as_ref(),
+                    relationships,
+                )?
+            {
                 if let Some(path_variable) = path_variable {
                     if !bind(
                         &mut next_row,
