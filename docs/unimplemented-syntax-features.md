@@ -11,6 +11,9 @@ The public parser adapter supports:
 
 - `MATCH` and `OPTIONAL MATCH`, including repeated clauses and
   comma-separated patterns;
+- node and relationship pattern property maps from parameters or expressions;
+- arbitrary `WITH`/`LET` projection chains and multiple statements with
+  per-statement options;
 - variable-length relationship ranges, named paths, and shortest-path modes;
 - fixed-length node and relationship patterns, labels, relationship types,
   directions, and inline property maps;
@@ -30,15 +33,19 @@ The public parser adapter supports:
 - wildcard projection is also expanded for node and relationship `INSERT`
   returns;
 - scalar literals, parameters, lists, maps, variable/property references,
-  arithmetic, list and pattern comprehensions, collection predicates,
-  `CASE`, dynamic property access, aggregate projections, graph metadata
-  functions, string and numeric functions, and `elementId(node_or_relationship)`;
+  arithmetic including exponentiation, `XOR`, regex `=~`, chained
+  comparisons, label predicates, list and pattern comprehensions, pattern
+  expressions, `FILTER`/`EXTRACT`/`REDUCE`, collection predicates, `CASE`,
+  dynamic property/subscript access, distinct aggregate expressions, graph
+  metadata functions, string and numeric functions, and
+  `elementId(node_or_relationship)`;
 - `EXISTS { ... }` and `COUNT { ... }` subquery expressions over supported read
   query bodies, including correlated outer bindings and nested subqueries.
 
-`START` index lookups, remote `LOAD CSV` URLs, and quantified path patterns
-have explicit support boundaries. Pattern predicates use the shared matcher,
-including multi-hop and supported variable-length forms. Pattern
+`START` index lookups and complex quantified path groups have explicit
+support boundaries; local, HTTP, and HTTPS `LOAD CSV` URLs are supported.
+Pattern predicates and pattern expressions use the shared matcher, including
+multi-hop and supported variable-length and shortest-path forms. Pattern
 comprehensions in write expressions remain limited to fixed single-hop
 relationships.
 
@@ -56,21 +63,22 @@ string and numeric expressions.
 Writes require `Graph::open_neo4j_writable`. The parser accepts these
 restricted statement shapes:
 
-- one standalone node pattern in `CREATE`;
-- one node pattern in `CREATE` or `INSERT` inside a `WHEN` branch or a
-  `NEXT` segment;
-- one relationship pattern in `CREATE` after one or more `MATCH` clauses;
-- standalone node `MERGE`, or relationship `MERGE` after `MATCH`, with
+- standalone or matched node, relationship, and multi-pattern `CREATE`,
+  `INSERT`, and `REPLACE` patterns, including writes inside `WHEN` branches,
+  `CALL` subqueries, and `NEXT` segments;
+- node `MERGE` and single- or multi-hop relationship `MERGE` with
   `ON CREATE SET` and `ON MATCH SET`;
-- `MATCH ... SET` for properties, property-map merge/replacement, and labels;
-- `MATCH ... REMOVE` for properties and labels; and
-- `MATCH ... DELETE` and `MATCH ... DETACH DELETE` for bound variables;
-- `MATCH ... FOREACH (... | SET ...)` for writable graph updates.
+- `MATCH ... SET` for properties (including nested property targets),
+  property-map merge/replacement, and labels;
+- `MATCH ... REMOVE` for properties and labels;
+- `MATCH ... DELETE` and `MATCH ... DETACH DELETE` for bound variables; and
+- `FOREACH` loops with `CREATE`, `INSERT`, `MERGE`, `DELETE`, `SET`,
+  `REMOVE`, and nested loops, both standalone and in conditional branches.
 
 `CREATE`, `MERGE`, `SET`, and `REMOVE` may be followed directly by `RETURN`.
-`DELETE` does not support a trailing clause. A query may contain only one
-write clause, and write prefixes currently consist only of `MATCH` and its
-immediately following `WHERE`.
+Writes may be preceded by `MATCH`, `WHERE`, `WITH`, `UNWIND`, and procedure
+clauses, and consecutive write clauses may share row scope. `DELETE` does not
+support a trailing clause.
 
 The Cypher surface and the Neo4j writer have separate restrictions. A write
 that parses successfully can still return `Error::UnsupportedWriteQuery` when

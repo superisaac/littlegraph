@@ -83,16 +83,22 @@ an administration service have an explicit capability boundary.
 
 The public `Graph::query` path does not currently support:
 
-- schema mutation commands other than non-unique range indexes in an empty
-  schema store. Vector, text, point, fulltext, and constraint commands return
-  explicit backend capability errors, or administration commands
-  outside `SHOW DATABASES`, `SHOW INDEXES`, `SHOW CONSTRAINTS`, and
-  `SHOW PROCEDURES`, `SHOW SUPPORTED PRIVILEGES`, `SHOW SERVERS`,
-  `SHOW CURRENT USER`, `SHOW TRANSACTIONS`, `SHOW ALIASES`, `SHOW USERS`, and
-  `SHOW ROLES`, `SHOW USERS WITH AUTH`, `SHOW SETTINGS`, and `SHOW PRIVILEGES`;
-- more than two `WITH` clauses; or
-- arbitrary interleaving of `MATCH`, `UNWIND`, and `WITH` beyond the scopes
-  described in [Cypher Syntax Support](unimplemented-syntax-features.md).
+- administration commands outside the supported `SHOW` catalog surface
+  (database, alias, user, role, privilege, and transaction lifecycles return
+  stable capability errors);
+- arbitrary interleaving of writes and later `MATCH`/`WITH` segments beyond
+  the supported row-update scopes described in
+  [Cypher Syntax Support](unimplemented-syntax-features.md); or
+- complex quantified path group variable semantics beyond simple relationship
+  groups described below.
+
+Schema commands support named Range, Text, Point, Fulltext, and Vector indexes
+plus existence, uniqueness, and node-key constraints with create, drop,
+metadata visibility, and write-time validation. Vector option maps are
+validated for dimensions and similarity functions. Constraint enforcement
+covers node and relationship existence plus node uniqueness; physical index
+population and property-type constraint grammar remain outside the current
+boundary.
 
 ## Patterns
 
@@ -185,18 +191,13 @@ recreates the selected node with replacement labels and properties.
 Relationship `INSERT` and `REPLACE` use the existing relationship-create
 backend while retaining separate statement variants.
 
-The following write forms are unsupported:
+The following write forms remain outside the public execution surface:
 
-- standalone `FOREACH` bodies beyond `SET` and conditional `FOREACH` bodies beyond
-  `CREATE`, `INSERT`, `MERGE`, `SET`, `REMOVE`, `DELETE` and nested `FOREACH`;
-- complex standalone multiple-write clauses that depend on the output scope of a prior
-  write;
-- multiple patterns in a standalone `CREATE` clause;
-- a standalone relationship `CREATE` or relationship `MERGE` without a
-  preceding `MATCH` that binds its endpoints;
-- write prefixes containing clauses other than `MATCH` and its `WHERE`; and
-- clauses after a write other than the restricted `RETURN` supported by
-  `CREATE`, `MERGE`, `SET`, and `REMOVE`.
+- clauses after a write other than `RETURN`, `FINISH`, `NEXT`, or a
+  `WHEN`/`CALL` boundary supported by the row executor;
+- delete expressions that are not bound variables or paths; and
+- write expressions that require unsupported storage value shapes such as
+  map-valued properties.
 
 Even supported write syntax may be rejected by the offline Neo4j writer when
 the database format or record layout is outside its compatibility boundary.
