@@ -841,7 +841,7 @@ fn validate_procedure_row(
     Ok(())
 }
 
-fn value_binding(value: Value) -> Binding {
+pub(crate) fn value_binding(value: Value) -> Binding {
     match value {
         Value::Node(node) => node
             .record_id

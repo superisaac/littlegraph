@@ -840,7 +840,10 @@ impl Graph {
                     for value in values {
                         self.check_query_control()?;
                         let mut iteration = row.clone();
-                        iteration.insert(variable.clone(), Binding::Value(value));
+                        iteration.insert(
+                            variable.clone(),
+                            crate::cypher::executor::value_binding(value),
+                        );
                         for update in updates {
                             self.apply_row_update(
                                 std::slice::from_mut(&mut iteration),
@@ -7215,6 +7218,23 @@ mod transaction_option_tests {
             .query("MATCH (n:NullKey) RETURN count(n)", Params::new())
             .unwrap();
         assert_eq!(result.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
+    fn conditional_foreach_iterates_node_entities() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        graph.query("CYPHER 25 MATCH (n:RowTarget) RETURN n NEXT WHEN true THEN FOREACH (x IN [n] | SET x.v = 9) FINISH", Params::new()).unwrap();
+        let result = graph
+            .query("MATCH (n:RowTarget) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(9)]);
     }
 
     #[test]
