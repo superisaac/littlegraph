@@ -22,8 +22,8 @@ use crate::cypher::ast::{
 };
 use crate::cypher::executor::{
     evaluate_count_query, evaluate_exists_query, evaluate_plan_rows, evaluate_row_expression,
-    evaluate_write_procedure_invocations, execute, execute_with_rows, pattern_matches,
-    project_plan_rows, query_result_to_rows, reorder_record, select_when_branch,
+    evaluate_write_calls, execute, execute_with_rows, pattern_matches, prepare_write_rows,
+    project_plan_rows, query_result_to_rows, reorder_record, resume_write_rows, select_when_branch,
     validate_graph_selection, Binding, Row, WriteProcedureStage,
 };
 use crate::cypher::parser::parse_statement_with_options;
@@ -642,7 +642,7 @@ impl Graph {
             ));
         }
         validate_graph_selection(&self.read_storage(), plan.graph_selection.as_ref(), params)?;
-        let wrote = self.invoke_segment_writes(&mut plan, params, &input_rows)?;
+
         let segments = std::mem::take(&mut plan.next_segments);
         let mut result = if !plan.union_parts.is_empty() {
             execute_with_rows(&self.read_storage(), plan, params, input_rows)?
@@ -653,7 +653,9 @@ impl Graph {
             self.execute_conditional_rows(&branches, params, input_rows, !segments.is_empty())?
         } else if plan.update.is_some() {
             self.execute_row_update(plan, params, input_rows, !segments.is_empty())?
-        } else if plan.finish || (wrote && plan.returns.is_empty()) {
+        } else if Self::has_write_procedure(&plan) {
+            self.execute_segment_writes(plan, params, input_rows)?
+        } else if plan.finish {
             QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -1556,7 +1558,7 @@ impl Graph {
 
     fn execute_plan_without_next(
         &mut self,
-        mut plan: crate::cypher::planner::Plan,
+        plan: crate::cypher::planner::Plan,
         params: &Params,
     ) -> Result<QueryResult> {
         if !plan.transaction_subqueries.is_empty() {
@@ -1579,8 +1581,10 @@ impl Graph {
             let has_next_segment = !plan.next_segments.is_empty();
             return self.execute_row_update(plan, params, vec![Row::new()], has_next_segment);
         }
-        let wrote = self.invoke_segment_writes(&mut plan, params, &[Row::new()])?;
-        if plan.finish || plan.returns.is_empty() && wrote {
+        if Self::has_write_procedure(&plan) {
+            return self.execute_segment_writes(plan, params, vec![Row::new()]);
+        }
+        if plan.finish {
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -1589,72 +1593,70 @@ impl Graph {
         execute(&self.read_storage(), plan, params)
     }
 
-    fn invoke_segment_writes(
+    fn has_write_procedure(plan: &crate::cypher::planner::Plan) -> bool {
+        plan.procedure_calls
+            .iter()
+            .chain(&plan.post_with_procedure_calls)
+            .chain(&plan.post_with_with_procedure_calls)
+            .any(|call| call.mode == ProcedureMode::Write)
+    }
+
+    fn execute_segment_writes(
         &mut self,
-        plan: &mut crate::cypher::planner::Plan,
+        mut plan: crate::cypher::planner::Plan,
         params: &Params,
-        input: &[Row],
-    ) -> Result<bool> {
+        input: Vec<Row>,
+    ) -> Result<QueryResult> {
         let procedure_stages = [
             &plan.procedure_calls,
             &plan.post_with_procedure_calls,
             &plan.post_with_with_procedure_calls,
         ];
-        let has_write = procedure_stages
+        if procedure_stages
             .iter()
             .flat_map(|calls| calls.iter())
-            .any(|call| call.mode == ProcedureMode::Write);
-        if has_write {
-            if procedure_stages
-                .iter()
-                .flat_map(|calls| calls.iter())
-                .any(|call| call.mode != ProcedureMode::Write)
-            {
-                return Err(Error::Validation(
-                    "mixing READ and WRITE procedures in one query is not supported".to_owned(),
-                ));
-            }
-            if procedure_stages
-                .iter()
-                .filter(|calls| !calls.is_empty())
-                .count()
-                != 1
-            {
-                return Err(Error::Validation(
-                    "WRITE procedures in multiple query stages are not supported".to_owned(),
-                ));
-            }
-            let invocations = evaluate_write_procedure_invocations(
-                &self.read_storage(),
-                params,
-                input.to_vec(),
-                plan,
-            )?;
-            let calls = match invocations.stage {
-                WriteProcedureStage::Initial => &plan.procedure_calls,
-                WriteProcedureStage::PostWith => &plan.post_with_procedure_calls,
-                WriteProcedureStage::PostSecondWith => &plan.post_with_with_procedure_calls,
+            .any(|call| call.mode != ProcedureMode::Write)
+        {
+            return Err(Error::Validation(
+                "mixing READ and WRITE procedures in one query is not supported".to_owned(),
+            ));
+        }
+        if procedure_stages
+            .iter()
+            .filter(|calls| !calls.is_empty())
+            .count()
+            != 1
+        {
+            return Err(Error::Validation(
+                "WRITE procedures in multiple query stages are not supported".to_owned(),
+            ));
+        }
+        let (stage, rows) = prepare_write_rows(&self.read_storage(), params, input, &plan)?;
+        let calls = match stage {
+            WriteProcedureStage::Initial => &plan.procedure_calls,
+            WriteProcedureStage::PostWith => &plan.post_with_procedure_calls,
+            WriteProcedureStage::PostSecondWith => &plan.post_with_with_procedure_calls,
+        };
+        let arguments = evaluate_write_calls(&self.read_storage(), params, &rows, calls)?;
+        for (call, arguments_by_row) in calls.iter().zip(arguments) {
+            let signature = resolve_procedure(&call.name)?;
+            let ProcedureHandler::Write(handler) = signature.handler else {
+                return Err(Error::Validation(format!(
+                    "procedure `{}` does not have a WRITE handler",
+                    call.name
+                )));
             };
-            for (call, arguments_by_row) in calls.iter().zip(invocations.arguments_by_call) {
-                let signature = resolve_procedure(&call.name)?;
-                let ProcedureHandler::Write(handler) = signature.handler else {
-                    return Err(Error::Validation(format!(
-                        "procedure `{}` does not have a WRITE handler",
-                        call.name
-                    )));
-                };
-                for arguments in arguments_by_row {
-                    self.check_query_control()?;
-                    handler(self.write_storage()?, &arguments)?;
-                }
-            }
-            match invocations.stage {
-                WriteProcedureStage::Initial => plan.procedure_calls.clear(),
-                WriteProcedureStage::PostWith => plan.post_with_procedure_calls.clear(),
-                WriteProcedureStage::PostSecondWith => plan.post_with_with_procedure_calls.clear(),
+            for arguments in arguments_by_row {
+                self.check_query_control()?;
+                handler(self.write_storage()?, &arguments)?;
             }
         }
-        Ok(has_write)
+        match stage {
+            WriteProcedureStage::Initial => plan.procedure_calls.clear(),
+            WriteProcedureStage::PostWith => plan.post_with_procedure_calls.clear(),
+            WriteProcedureStage::PostSecondWith => plan.post_with_with_procedure_calls.clear(),
+        }
+        resume_write_rows(&self.read_storage(), params, &plan, stage, rows)
     }
 
     fn check_query_control(&self) -> Result<()> {
@@ -6992,6 +6994,23 @@ mod transaction_option_tests {
             .collect::<Vec<_>>();
         assert!(!property_keys.contains(&Value::String("rollbackOne".to_owned())));
         assert!(!property_keys.contains(&Value::String("rollbackTwo".to_owned())));
+    }
+
+    #[test]
+    fn write_procedure_uses_csv_rows_for_arguments_and_projection() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let csv = home.path().join("keys.csv");
+        std::fs::write(&csv, "name\nCsvFirst\nCsvSecond\n").unwrap();
+        let query = format!("CYPHER 25 LOAD CSV WITH HEADERS FROM '{}' AS row CALL db.createProperty(row.name) RETURN row.name AS k", csv.display());
+        let result = graph.query(&query, Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 2);
+        let keys = graph
+            .query("CALL db.propertyKeys()", Params::new())
+            .unwrap();
+        assert_eq!(keys.rows, result.rows);
     }
 
     #[test]

@@ -220,6 +220,12 @@ fn plan_with_external_bindings(
     let pre_with_match_clauses = query_pre_with_match_clauses(&query);
     let mut match_bound_variables = external_bindings.to_vec();
     match_bound_variables.extend(collect_match_bound_variables(&pre_with_match_clauses)?);
+    for load_csv in &query.load_csv {
+        match_bound_variables.push(load_csv.variable.clone());
+    }
+    for start in &query.start {
+        match_bound_variables.push(start.variable.clone());
+    }
     let unwind_bound_variables = plan_unwinds(&query.unwinds, &match_bound_variables)?;
     let unwind_bound_variables =
         collect_match_bound_variables_from(&query.post_unwind_matches, unwind_bound_variables)?;
@@ -311,12 +317,6 @@ fn plan_with_external_bindings(
         &query.post_call_with_matches,
         post_call_with_unwind_bound_variables.clone(),
     )?;
-    for load_csv in &query.load_csv {
-        bound_variables.push(load_csv.variable.clone());
-    }
-    for start in &query.start {
-        bound_variables.push(start.variable.clone());
-    }
     match &query.update {
         Some(RowUpdate::CreateNode(node) | RowUpdate::InsertNode(node)) => {
             validate_row_node_creation(node, &mut bound_variables)?
