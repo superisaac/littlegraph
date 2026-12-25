@@ -7659,6 +7659,33 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn path25_default_trail_and_repeatable_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:PathLeft {id:1})",
+            "CREATE (:PathMiddle {id:2})",
+            "CREATE (:PathRight {id:3})",
+            "MATCH (a:PathLeft),(b:PathMiddle) CREATE (a)-[:STEP]->(b)",
+            "MATCH (a:PathMiddle),(b:PathRight) CREATE (a)-[:STEP]->(b)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph
+            .query(
+                "CYPHER 25 MATCH (:PathLeft)-[:STEP]->(b)<-[:STEP]-(c) RETURN count(c)",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        let walks = graph.query("CYPHER 25 MATCH REPEATABLE ELEMENTS (:PathLeft)-[:STEP]->(b)<-[:STEP]-(c) RETURN count(c)", Params::new()).unwrap();
+        assert_eq!(walks.rows[0].values, [Value::Integer(1)]);
+        assert_eq!(result.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");

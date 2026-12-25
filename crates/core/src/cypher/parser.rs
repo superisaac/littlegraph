@@ -195,7 +195,7 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
 
 fn normalize_repeatable_elements(input: &str) -> Result<Cow<'_, str>> {
     static REPEATABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\brepeatable\s+elements\b").expect("repeatable elements regex")
+        Regex::new(r"(?i)\bmatch\s+repeatable\s+elements\b").expect("repeatable elements regex")
     });
     let mask = mask_quoted_text_and_comments(input);
     let mut output = String::new();
@@ -208,6 +208,9 @@ fn normalize_repeatable_elements(input: &str) -> Result<Cow<'_, str>> {
             ));
         }
         output.push_str(&input[copied_until..capture.start()]);
+        // The dependency lacks match modes. A private zero-hop part carries
+        // the mode to convert_match, including inside nested queries.
+        output.push_str("MATCH (`\0repeatable`), ");
         copied_until = capture.end();
     }
     if copied_until == 0 {
@@ -1990,11 +1993,20 @@ fn convert_transaction_error_mode(
 }
 
 fn convert_match(clause: CypherMatchClause) -> Result<MatchClause> {
-    let patterns = clause
+    let mut patterns = clause
         .patterns
         .into_iter()
         .map(convert_pattern)
         .collect::<Result<Vec<_>>>()?;
+    if patterns
+        .first()
+        .is_some_and(|part| part.start.variable.as_deref() == Some("\0repeatable"))
+    {
+        patterns.remove(0);
+        for part in &mut patterns {
+            part.repeatable = true;
+        }
+    }
     let pattern = patterns
         .first()
         .cloned()
@@ -2026,6 +2038,7 @@ fn convert_pattern(pattern: CypherPattern) -> Result<Pattern> {
         cypher_rs_zk::ShortestPathMode::All => crate::cypher::ast::ShortestPathMode::All,
     });
     Ok(Pattern {
+        repeatable: false,
         variable: path_variable,
         shortest_path,
         start,
@@ -3021,6 +3034,7 @@ fn convert_literal(literal: Literal) -> Value {
 
 fn empty_match_clause() -> MatchClause {
     let pattern = Pattern {
+        repeatable: false,
         variable: None,
         shortest_path: None,
         start: NodePattern {

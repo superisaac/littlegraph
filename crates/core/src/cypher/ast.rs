@@ -465,6 +465,7 @@ pub struct CallSubquery {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pattern {
+    pub repeatable: bool,
     pub variable: Option<String>,
     pub shortest_path: Option<ShortestPathMode>,
     pub start: NodePattern,

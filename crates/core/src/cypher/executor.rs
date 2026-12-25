@@ -1388,8 +1388,13 @@ fn match_pattern(
         return match_shortest_path_pattern(storage, params, input_row, pattern, mode);
     }
 
-    let (pattern, mut internal_variables) = bind_anonymous_pattern_nodes(pattern);
+    let (mut pattern, mut internal_variables) = bind_anonymous_pattern_nodes(pattern);
 
+    if !pattern.repeatable && pattern.chains.len() > 1 && pattern.variable.is_none() {
+        let name = "\0trail".to_owned();
+        pattern.variable = Some(name.clone());
+        internal_variables.push(name);
+    }
     let mut rows = Vec::new();
     for node_id in start_node_ids_for_row(storage, input_row, &pattern.start)? {
         storage.check_query_control()?;
@@ -1613,9 +1618,11 @@ fn bind_anonymous_pattern_nodes(pattern: &Pattern) -> (Pattern, Vec<String>) {
         left_variable = Some(variable.clone());
         internal_variables.push(variable);
     }
+    let bind_edges =
+        pattern.variable.is_some() || (!pattern.repeatable && pattern.chains.len() > 1);
     for (index, chain) in pattern.chains.iter_mut().enumerate() {
         chain.left_variable = left_variable.clone();
-        if pattern.variable.is_some()
+        if bind_edges
             && chain.relationship.variable.is_none()
             && !chain.relationship.variable_length
         {
@@ -4807,6 +4814,15 @@ fn bind_path(storage: &dyn StorageInterface, row: &mut Row, pattern: &Pattern) -
         nodes.push(bound_node(row, node_variable)?);
     }
 
+    if !pattern.repeatable {
+        let mut seen = BTreeSet::new();
+        for id in &relationships {
+            storage.check_query_control()?;
+            if !seen.insert(*id) {
+                return Ok(false);
+            }
+        }
+    }
     bind(
         row,
         variable,
@@ -7145,6 +7161,7 @@ mod query_control_tests {
             ),
         ]);
         let pattern = Pattern {
+            repeatable: false,
             variable: Some("path".to_owned()),
             shortest_path: None,
             start: NodePattern {
