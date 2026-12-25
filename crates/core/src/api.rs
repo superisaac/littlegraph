@@ -2101,7 +2101,8 @@ impl Graph {
 
     fn execute_create(&mut self, create: CreateStatement, params: &Params) -> Result<QueryResult> {
         let variable = create.node.variable.clone();
-        let properties = create_properties(&self.read_storage(), &create.node, params)?;
+        let mut properties = create_properties(&self.read_storage(), &create.node, params)?;
+        properties.retain(|_, value| !matches!(value, Value::Null));
         let node_id = self
             .write_storage()?
             .create_node(create.node.labels.clone(), properties)?;
@@ -2321,12 +2322,13 @@ impl Graph {
                 let (start, end) =
                     relationship_write_endpoints(start, end, create_pattern.relationship.direction);
                 let relationship_type = relationship_create_type(&create_pattern.relationship)?;
-                let properties = relationship_properties_with_entities(
+                let mut properties = relationship_properties_with_entities(
                     &self.read_storage(),
                     &ids,
                     &create_pattern.relationship,
                     params,
                 )?;
+                properties.retain(|_, value| !matches!(value, Value::Null));
                 let relationship_id = self.write_storage()?.create_relationship(
                     start,
                     end,
@@ -4169,6 +4171,59 @@ mod transaction_option_tests {
             )
             .unwrap();
         assert_eq!(count.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
+    fn cypher25_schema_constraints_validate_writes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query(
+                "CREATE CONSTRAINT unique_email FOR (n:UniqueNode) REQUIRE n.email IS UNIQUE",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CREATE CONSTRAINT required_name FOR (n:RequiredNode) REQUIRE n.name IS NOT NULL",
+                Params::new(),
+            )
+            .unwrap();
+        graph
+            .query(
+                "CREATE (:UniqueNode {email: 'a@example.com'})",
+                Params::new(),
+            )
+            .unwrap();
+        let duplicate = graph
+            .query(
+                "CREATE (:UniqueNode {email: 'a@example.com'})",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(duplicate.to_string().contains("unique constraint"), "{duplicate}");
+        graph
+            .query("CREATE (:UniqueNode {email: null})", Params::new())
+            .unwrap();
+        graph
+            .query("CREATE (:UniqueNode {email: null})", Params::new())
+            .unwrap();
+        let missing = graph
+            .query("CREATE (:RequiredNode {id: 1})", Params::new())
+            .unwrap_err();
+        assert!(missing.to_string().contains("requires property"), "{missing}");
+        graph
+            .query("CREATE (:RequiredNode {name: 'ok'})", Params::new())
+            .unwrap();
+        let removal = graph
+            .query(
+                "MATCH (n:RequiredNode) REMOVE n.name",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(removal.to_string().contains("requires property"), "{removal}");
     }
 
     #[test]

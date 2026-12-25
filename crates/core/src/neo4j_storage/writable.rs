@@ -778,6 +778,121 @@ impl Neo4jWritableStorage {
         self.finish_mutation(())
     }
 
+    fn validate_node_constraints(
+        &self,
+        node_id: Option<crate::graph_model::NodeId>,
+        labels: &[String],
+        properties: &crate::value::Properties,
+    ) -> Result<()> {
+        use crate::storage_interface::SchemaEntityType;
+        let Some(metadata) = self.storage.schema_metadata() else {
+            return Ok(());
+        };
+        for constraint in &metadata.constraints {
+            if constraint.schema.entity_type != SchemaEntityType::Node {
+                continue;
+            }
+            if !constraint
+                .schema
+                .entity_tokens
+                .iter()
+                .all(|token| labels.iter().any(|label| label == token))
+            {
+                continue;
+            }
+            let requires_property = matches!(
+                constraint.constraint_type.as_str(),
+                "EXISTS" | "UNIQUE_EXISTS"
+            );
+            if requires_property {
+                for key in &constraint.schema.property_keys {
+                    if !matches!(properties.get(key), Some(value) if !matches!(value, Value::Null))
+                    {
+                        return Err(Error::Validation(format!(
+                            "node with label `{}` requires property `{key}` for constraint `{}`",
+                            constraint.schema.entity_tokens.join(":"),
+                            constraint.name
+                        )));
+                    }
+                }
+            }
+            if matches!(
+                constraint.constraint_type.as_str(),
+                "UNIQUE" | "UNIQUE_EXISTS"
+            ) && constraint
+                .schema
+                .property_keys
+                .iter()
+                .all(|key| matches!(properties.get(key), Some(value) if !matches!(value, Value::Null)))
+            {
+                for existing_id in self.storage.node_ids() {
+                    if Some(existing_id) == node_id {
+                        continue;
+                    }
+                    let Some(existing) = self.storage.node(existing_id) else {
+                        continue;
+                    };
+                    if !constraint
+                        .schema
+                        .entity_tokens
+                        .iter()
+                        .all(|token| existing.labels.iter().any(|label| label == token))
+                    {
+                        continue;
+                    }
+                    if constraint.schema.property_keys.iter().all(|key| {
+                        existing.properties.get(key) == properties.get(key)
+                    }) {
+                        return Err(Error::Validation(format!(
+                            "node violates unique constraint `{}` on properties {:?}",
+                            constraint.name, constraint.schema.property_keys
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_relationship_constraints(
+        &self,
+        relationship_type: &str,
+        properties: &crate::value::Properties,
+    ) -> Result<()> {
+        use crate::storage_interface::SchemaEntityType;
+        let Some(metadata) = self.storage.schema_metadata() else {
+            return Ok(());
+        };
+        for constraint in &metadata.constraints {
+            if constraint.schema.entity_type != SchemaEntityType::Relationship {
+                continue;
+            }
+            if !constraint
+                .schema
+                .entity_tokens
+                .iter()
+                .any(|token| token == relationship_type)
+            {
+                continue;
+            }
+            if matches!(
+                constraint.constraint_type.as_str(),
+                "EXISTS" | "UNIQUE_EXISTS"
+            ) {
+                for key in &constraint.schema.property_keys {
+                    if !matches!(properties.get(key), Some(value) if !matches!(value, Value::Null))
+                    {
+                        return Err(Error::Validation(format!(
+                            "relationship of type `{relationship_type}` requires property `{key}` for constraint `{}`",
+                            constraint.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn refresh_read_view(&mut self) -> Result<()> {
         if self.transaction.is_some() {
             return Ok(());
@@ -4389,6 +4504,7 @@ impl WritableStorage for Neo4jWritableStorage {
         for label in &labels {
             self.ensure_label_token(label)?;
         }
+        self.validate_node_constraints(None, &labels, &properties)?;
         let labels = self.storage.existing_labels(&labels)?;
         let labels_without_counts = labels
             .iter()
@@ -4489,6 +4605,7 @@ impl WritableStorage for Neo4jWritableStorage {
             self.storage.node_relationship_state(start)?;
         let (end_neo4j_id, end_head, end_dense) = self.storage.node_relationship_state(end)?;
         self.ensure_relationship_type_token(&relationship_type)?;
+        self.validate_relationship_constraints(&relationship_type, &properties)?;
         let type_id = self.storage.relationship_type_id(&relationship_type)?;
         let (record_id, reused_record) = self.relationship_allocation_candidate()?;
         if start_dense {
@@ -4649,13 +4766,18 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn set_node_property(&mut self, id: NodeId, key: String, value: Value) -> Result<()> {
         self.active_transaction_mut()?;
-        let node = self
-            .storage
-            .node(id)
-            .ok_or_else(|| Error::Execution(format!("node id {id} does not exist")))?;
-        if node.properties.get(&key) == Some(&value) {
-            return Ok(());
-        }
+        let (labels, mut projected) = {
+            let node = self
+                .storage
+                .node(id)
+                .ok_or_else(|| Error::Execution(format!("node id {id} does not exist")))?;
+            if node.properties.get(&key) == Some(&value) {
+                return Ok(());
+            }
+            (node.labels.clone(), node.properties.clone())
+        };
+        projected.insert(key.clone(), value.clone());
+        self.validate_node_constraints(Some(id), &labels, &projected)?;
         let existing_dynamic = self.storage.node_dynamic_property(id, &key)?;
         self.ensure_property_key_token(&key)?;
         let (allocation_id, reused_candidate) = self.property_allocation_candidate()?;
@@ -4695,6 +4817,15 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn remove_node_property(&mut self, id: NodeId, key: &str) -> Result<()> {
         self.active_transaction_mut()?;
+        let (labels, mut projected) = {
+            let node = self
+                .storage
+                .node(id)
+                .ok_or_else(|| Error::Execution(format!("node id {id} does not exist")))?;
+            (node.labels.clone(), node.properties.clone())
+        };
+        projected.remove(key);
+        self.validate_node_constraints(Some(id), &labels, &projected)?;
         let dynamic = self.storage.node_dynamic_property(id, key)?;
         let dynamic_deletion = self.prepare_dynamic_property_deletion(dynamic, None)?;
         let Some(removal) = self.storage.stage_node_property_removal(id, key)? else {
@@ -4717,12 +4848,14 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn replace_node_properties(&mut self, id: NodeId, properties: Properties) -> Result<()> {
         self.active_transaction_mut()?;
-        let current = self
-            .storage
-            .node(id)
-            .ok_or_else(|| Error::Execution(format!("node id {id} does not exist")))?
-            .properties
-            .clone();
+        let (labels, current) = {
+            let node = self
+                .storage
+                .node(id)
+                .ok_or_else(|| Error::Execution(format!("node id {id} does not exist")))?;
+            (node.labels.clone(), node.properties.clone())
+        };
+        self.validate_node_constraints(Some(id), &labels, &properties)?;
         for (key, value) in &properties {
             if current.get(key) != Some(value) {
                 self.set_node_property(id, key.clone(), value.clone())?;
@@ -4745,6 +4878,10 @@ impl WritableStorage for Neo4jWritableStorage {
         if node.labels.contains(&label) {
             return Ok(());
         }
+        let mut projected_labels = node.labels.clone();
+        projected_labels.push(label.clone());
+        let projected_properties = node.properties.clone();
+        self.validate_node_constraints(Some(id), &projected_labels, &projected_properties)?;
         self.ensure_label_token(&label)?;
         let resolved = self.storage.existing_labels(std::slice::from_ref(&label))?;
         let label_id = resolved[0].0;
@@ -4824,13 +4961,18 @@ impl WritableStorage for Neo4jWritableStorage {
         value: Value,
     ) -> Result<()> {
         self.active_transaction_mut()?;
-        let relationship = self
-            .storage
-            .relationship(id)
-            .ok_or_else(|| Error::Execution(format!("relationship id {id} does not exist")))?;
-        if relationship.properties.get(&key) == Some(&value) {
-            return Ok(());
-        }
+        let (relationship_type, mut projected) = {
+            let relationship = self
+                .storage
+                .relationship(id)
+                .ok_or_else(|| Error::Execution(format!("relationship id {id} does not exist")))?;
+            if relationship.properties.get(&key) == Some(&value) {
+                return Ok(());
+            }
+            (relationship.r#type.clone(), relationship.properties.clone())
+        };
+        projected.insert(key.clone(), value.clone());
+        self.validate_relationship_constraints(&relationship_type, &projected)?;
         let existing_dynamic = self.storage.relationship_dynamic_property(id, &key)?;
         self.ensure_property_key_token(&key)?;
         let (allocation_id, reused_candidate) = self.property_allocation_candidate()?;
@@ -4870,6 +5012,15 @@ impl WritableStorage for Neo4jWritableStorage {
 
     fn remove_relationship_property(&mut self, id: RelationshipId, key: &str) -> Result<()> {
         self.active_transaction_mut()?;
+        let (relationship_type, mut projected) = {
+            let relationship = self
+                .storage
+                .relationship(id)
+                .ok_or_else(|| Error::Execution(format!("relationship id {id} does not exist")))?;
+            (relationship.r#type.clone(), relationship.properties.clone())
+        };
+        projected.remove(key);
+        self.validate_relationship_constraints(&relationship_type, &projected)?;
         let dynamic = self.storage.relationship_dynamic_property(id, key)?;
         let dynamic_deletion = self.prepare_dynamic_property_deletion(dynamic, None)?;
         let Some(removal) = self.storage.stage_relationship_property_removal(id, key)? else {
@@ -4899,12 +5050,14 @@ impl WritableStorage for Neo4jWritableStorage {
         properties: Properties,
     ) -> Result<()> {
         self.active_transaction_mut()?;
-        let current = self
-            .storage
-            .relationship(id)
-            .ok_or_else(|| Error::Execution(format!("relationship id {id} does not exist")))?
-            .properties
-            .clone();
+        let (relationship_type, current) = {
+            let relationship = self
+                .storage
+                .relationship(id)
+                .ok_or_else(|| Error::Execution(format!("relationship id {id} does not exist")))?;
+            (relationship.r#type.clone(), relationship.properties.clone())
+        };
+        self.validate_relationship_constraints(&relationship_type, &properties)?;
         for (key, value) in &properties {
             if current.get(key) != Some(value) {
                 self.set_relationship_property(id, key.clone(), value.clone())?;
