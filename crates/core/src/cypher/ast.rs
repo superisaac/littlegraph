@@ -576,6 +576,7 @@ impl GraphFunction {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
     PropertyAccess(Box<Expression>, String),
@@ -789,6 +790,7 @@ pub enum InverseTrigonometricMode {
     Atan,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Predicate {
     Comparison {

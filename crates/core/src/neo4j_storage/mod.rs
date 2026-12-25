@@ -707,6 +707,7 @@ impl Neo4jStorage {
             .any(|name| name == relationship_type)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_schema_index(
         &mut self,
         id: u64,

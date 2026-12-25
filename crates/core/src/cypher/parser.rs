@@ -2954,7 +2954,7 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 projection
                     .map(|value| convert_expression(*value))
                     .transpose()?
-                    .unwrap_or_else(|| Expression::Operand(Operand::Variable(variable))),
+                    .unwrap_or(Expression::Operand(Operand::Variable(variable))),
             ),
         }),
         Expr::LabelPredicate { expression, labels } => {
