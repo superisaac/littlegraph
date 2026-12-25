@@ -45,6 +45,15 @@ pub(crate) struct PathBinding {
     relationships: Vec<RelationshipId>,
 }
 
+impl PathBinding {
+    pub(crate) fn node_ids(&self) -> &[NodeId] {
+        &self.nodes
+    }
+    pub(crate) fn relationship_ids(&self) -> &[RelationshipId] {
+        &self.relationships
+    }
+}
+
 impl Binding {
     fn is_null(&self) -> bool {
         matches!(self, Binding::Null)
@@ -851,6 +860,25 @@ pub(crate) fn value_binding(value: Value) -> Binding {
             .record_id
             .map(|id| Binding::Relationship(id as RelationshipId))
             .unwrap_or(Binding::Value(Value::Relationship(relationship))),
+        Value::Path(path) => {
+            let nodes = path
+                .nodes
+                .iter()
+                .map(|node| node.record_id.map(|id| id as NodeId))
+                .collect::<Option<Vec<_>>>();
+            let relationships = path
+                .relationships
+                .iter()
+                .map(|rel| rel.record_id.map(|id| id as RelationshipId))
+                .collect::<Option<Vec<_>>>();
+            match (nodes, relationships) {
+                (Some(nodes), Some(relationships)) => Binding::Path(PathBinding {
+                    nodes,
+                    relationships,
+                }),
+                _ => Binding::Value(Value::Path(path)),
+            }
+        }
         Value::Null => Binding::Null,
         value => Binding::Value(value),
     }

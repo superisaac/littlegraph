@@ -806,6 +806,10 @@ impl Graph {
                             Some(Binding::Relationship(id)) => {
                                 relationships.insert(*id);
                             }
+                            Some(Binding::Path(path)) => {
+                                nodes.extend(path.node_ids().iter().copied());
+                                relationships.extend(path.relationship_ids().iter().copied());
+                            }
                             Some(Binding::Null) | None => {}
                             _ => {
                                 return Err(Error::Validation(format!(
@@ -7252,6 +7256,27 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(4)]);
+    }
+
+    #[test]
+    fn conditional_delete_path_and_explicit_edge() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in [
+            "CREATE (:RowTarget)",
+            "CREATE (:RowSource)",
+            "MATCH (n:RowTarget),(m:RowSource) CREATE (n)-[:ERASE]->(m)",
+        ] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        graph.query("CYPHER 25 MATCH p = (a:RowTarget)-[r:ERASE]->(b) RETURN p,r NEXT WHEN true THEN DELETE p,r FINISH", Params::new()).unwrap();
+        let result = graph
+            .query("MATCH (n) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(0)]);
     }
 
     #[test]
