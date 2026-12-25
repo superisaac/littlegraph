@@ -2893,6 +2893,14 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                     crate::cypher::ast::GraphFunction::Type,
                     argument,
                 )),
+                "startnode" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::StartNode,
+                    argument,
+                )),
+                "endnode" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::EndNode,
+                    argument,
+                )),
                 "abs" => Ok(Expression::Abs(argument)),
                 "sqrt" => Ok(Expression::Sqrt(argument)),
                 "round" => Ok(Expression::Round(argument)),

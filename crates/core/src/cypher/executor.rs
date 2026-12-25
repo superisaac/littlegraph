@@ -1271,7 +1271,7 @@ fn project_with_row(
             ),
             ReturnExpression::Scalar(expression) => (
                 item.alias.clone().unwrap_or_else(|| return_column(item)),
-                Binding::Value(evaluate_row_expression(
+                value_binding(evaluate_row_expression(
                     storage,
                     &evaluation_row,
                     expression,
@@ -1290,7 +1290,7 @@ fn project_with_row(
             | ReturnExpression::Relationships(_)
             | ReturnExpression::Length(_) => (
                 item.alias.clone().unwrap_or_else(|| return_column(item)),
-                Binding::Value(project_item(storage, &evaluation_row, item, params)?),
+                value_binding(project_item(storage, &evaluation_row, item, params)?),
             ),
             _ => {
                 return Err(Error::UnsupportedQueryFeature(
@@ -5995,6 +5995,12 @@ pub(crate) fn graph_function_value(
     let binding = value_binding(value);
     match function {
         GraphFunction::Type => relationship_type_value(storage, &binding),
+        GraphFunction::StartNode => {
+            relationship_endpoint_value(storage, &binding, RelationshipEndpoint::Start)
+        }
+        GraphFunction::EndNode => {
+            relationship_endpoint_value(storage, &binding, RelationshipEndpoint::End)
+        }
     }
 }
 
