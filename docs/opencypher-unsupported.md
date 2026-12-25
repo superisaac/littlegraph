@@ -26,13 +26,16 @@ boolean. All branches must return the same set of uniquely named columns, and
 the first branch determines their order. Conditional segments export branch
 columns to a following `NEXT`. Braced branch bodies preserve outer bindings
 across internal `NEXT` segments. Nested `WHEN` branches execute in branch bodies
-and read-only `CALL` subqueries. Conditional write bodies support one node
-pattern in `CREATE` or `INSERT`, or one bound graph entity in `DELETE`, within
-the enclosing statement transaction. `DETACH DELETE` supports node bindings.
-One property, property-map, or label `SET` item is also supported for a bound
-node or relationship.
-Conditional relationship creation supports one fixed-length relationship
-pattern whose endpoint nodes are bound in the outer row.
+and read-only `CALL` subqueries. Conditional branches support node creation and fixed-length
+relationship creation between bound endpoints. They can merge a node or one
+relationship between bound nodes, delete multiple variables, and apply multiple
+`SET` and `REMOVE` items. All branch writes share the statement transaction.
+
+Read-only `UNION` arms can feed a writable `NEXT` segment. `UNION` removes
+duplicate rows before the next segment runs. `UNION ALL` passes every row.
+A subsequent `CALL` can use those rows as arguments to a write procedure.
+Read-only transactions reject write procedures in later segments and
+conditional branches during statement classification.
 
 `USE 'neo4j'` is executable for the embedded database. Other graph names and
 dynamic graph expressions return explicit validation or capability errors.
