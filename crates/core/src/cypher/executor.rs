@@ -2308,14 +2308,16 @@ fn expand_variable_length_from(
             let mut next_row = row.clone();
             if bind_node(&mut next_row, chain.node.variable.as_ref(), endpoint.id)? {
                 if let Some(path_variable) = path_variable {
-                    bind(
+                    if !bind(
                         &mut next_row,
                         path_variable,
                         Binding::Path(PathBinding {
                             nodes: nodes.clone(),
                             relationships: relationships.clone(),
                         }),
-                    )?;
+                    )? {
+                        return Ok(());
+                    }
                 }
                 next_rows.push(next_row);
             }
