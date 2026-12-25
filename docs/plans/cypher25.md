@@ -333,9 +333,15 @@ The repository currently has the following completed checkpoints.
 - `USE` evaluates static graph-selection expressions before execution, including
   string concatenation and supported scalar conversion functions, while still
   rejecting non-embedded graph names.
-- Simple fixed `REPEATABLE ELEMENTS` patterns are accepted and execute through
-  the shared fixed-length matcher. Match modes and complex repeated groups
-  remain separate planner work.
+- Ordinary fixed and variable-length matches enforce edge uniqueness within a
+  path and across comma-separated parts. A new `MATCH` begins a fresh scope.
+  Explicit `DIFFERENT RELATIONSHIPS` selects the default behavior.
+- `REPEATABLE ELEMENTS` permits edge reuse for fixed patterns and finite
+  variable-length walks. Unbounded walks and shortest-path selectors with this
+  mode return capability errors.
+- Named paths support anonymous edges. Named variable-length relationships
+  expose ordered lists, including empty lists at zero hops. Missing optional
+  paths and their relationship lists project as null.
 - Matched node `REPLACE` deletes the selected node and recreates it with the
   replacement labels and properties in the enclosing transaction. Relationship
   replacement retains the existing dedicated dispatch boundary.

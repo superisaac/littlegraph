@@ -112,9 +112,18 @@ expressions remain limited to fixed, single-hop relationships.
 Simple quantified relationship groups such as
 `((a)-[:R]->(b)){1,3}`, `{2}`, `{1,}`, `{,2}`, `+`, and `*` are normalized to
 the existing variable-length path matcher, including incoming and undirected
-single-relationship groups. Complex multi-segment quantified groups and
-repeatable-element binding semantics remain unsupported. Simple fixed
-`REPEATABLE ELEMENTS` patterns use the shared fixed-length matcher.
+single-relationship groups. Complex multi-segment quantified groups remain
+unsupported.
+
+Within one ordinary `MATCH`, the matcher checks for reused relationships across
+segments and comma-separated parts. `MATCH DIFFERENT RELATIONSHIPS` requests
+the same behavior explicitly. `MATCH REPEATABLE ELEMENTS` allows reuse in
+fixed-length patterns and variable-length patterns with finite upper bounds.
+Shortest-path selectors with repeatable elements are unsupported.
+
+For `MATCH p = (a)-[rs:LINK*0..3]->(b)`, `rs` contains the relationships
+in traversal order. At zero hops the list is empty. An unmatched optional
+pattern yields null for both `p` and `rs`.
 
 ## Expressions And Projection
 
