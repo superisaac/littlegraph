@@ -1698,20 +1698,25 @@ impl QueryBuilder {
         node_update: fn(NodePattern) -> RowUpdate,
         relationship_update: fn(Pattern) -> RowUpdate,
     ) -> Result<()> {
-        let [raw]: [_; 1] = create.patterns.try_into().map_err(|_| {
-            Error::UnsupportedWriteQuery("conditional CREATE supports one pattern".to_owned())
-        })?;
-        let pattern = convert_pattern(raw)?;
-        if pattern.chains.is_empty() {
-            if pattern.variable.is_some() || pattern.shortest_path.is_some() {
-                return Err(Error::UnsupportedWriteQuery(
-                    "conditional CREATE supports an unnamed node pattern".to_owned(),
-                ));
+        let mut updates = Vec::new();
+        for raw in create.patterns {
+            let pattern = convert_pattern(raw)?;
+            if pattern.chains.is_empty() {
+                if pattern.variable.is_some() || pattern.shortest_path.is_some() {
+                    return Err(Error::UnsupportedWriteQuery(
+                        "conditional CREATE supports an unnamed node pattern".to_owned(),
+                    ));
+                }
+                updates.push(node_update(pattern.start));
+            } else {
+                updates.push(relationship_update(pattern));
             }
-            self.update = Some(node_update(pattern.start));
-        } else {
-            self.update = Some(relationship_update(pattern));
         }
+        self.update = Some(match updates.len() {
+            0 => return Err(Error::Validation("CREATE requires a pattern".to_owned())),
+            1 => updates.pop().expect("one pattern"),
+            _ => RowUpdate::Sequence(updates),
+        });
         Ok(())
     }
 

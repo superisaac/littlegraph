@@ -7311,6 +7311,20 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_create_multiple_patterns_bind_in_order() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 WHEN true THEN CREATE (a:FirstPattern {id:3}), (b:SecondPattern), (a)-[r:ACROSS_PATTERNS]->(b) RETURN a.id AS id, type(r) AS kind", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].values,
+            [Value::Integer(3), Value::String("ACROSS_PATTERNS".into())]
+        );
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
