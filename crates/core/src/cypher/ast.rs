@@ -75,6 +75,11 @@ pub enum SetItem {
         key: String,
         expression: Expression,
     },
+    NestedProperty {
+        variable: String,
+        path: Vec<String>,
+        expression: Expression,
+    },
     PropertiesMerge {
         variable: String,
         expression: Expression,
@@ -108,6 +113,10 @@ pub enum RemoveItem {
     Property {
         variable: String,
         key: String,
+    },
+    NestedProperty {
+        variable: String,
+        path: Vec<String>,
     },
     Label {
         variable: String,

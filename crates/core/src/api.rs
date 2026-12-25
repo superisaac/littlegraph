@@ -1126,6 +1126,7 @@ impl Graph {
                 let mut evaluated = item.clone();
                 match &mut evaluated {
                     SetItem::Property { expression, .. }
+                    | SetItem::NestedProperty { expression, .. }
                     | SetItem::PropertiesMerge { expression, .. }
                     | SetItem::PropertiesReplace { expression, .. } => {
                         *expression = Expression::Literal(evaluate_row_expression(
@@ -9915,6 +9916,7 @@ fn find_merge_relationship(
 fn set_item_variable(item: &SetItem) -> String {
     match item {
         SetItem::Property { variable, .. }
+        | SetItem::NestedProperty { variable, .. }
         | SetItem::PropertiesMerge { variable, .. }
         | SetItem::PropertiesReplace { variable, .. }
         | SetItem::Label { variable, .. } => variable.clone(),
@@ -9930,6 +9932,7 @@ fn collect_expression_variables(expression: &Expression) -> BTreeSet<String> {
 fn collect_set_item_variables(item: &SetItem) -> BTreeSet<String> {
     match item {
         SetItem::Property { expression, .. }
+        | SetItem::NestedProperty { expression, .. }
         | SetItem::PropertiesMerge { expression, .. }
         | SetItem::PropertiesReplace { expression, .. } => collect_expression_variables(expression),
         SetItem::Label { .. } => BTreeSet::new(),
@@ -10212,6 +10215,15 @@ fn substitute_set_item_value(item: &SetItem, variable: &str, value: &Value) -> S
         } => SetItem::Property {
             variable: item_variable.clone(),
             key: key.clone(),
+            expression: substitute_expression_value(expression, variable, value),
+        },
+        SetItem::NestedProperty {
+            variable: item_variable,
+            path,
+            expression,
+        } => SetItem::NestedProperty {
+            variable: item_variable.clone(),
+            path: path.clone(),
             expression: substitute_expression_value(expression, variable, value),
         },
         SetItem::PropertiesMerge {
@@ -10725,9 +10737,9 @@ fn substitute_operand_value(operand: &Operand, variable: &str, value: &Value) ->
 
 fn remove_item_variable(item: &RemoveItem) -> String {
     match item {
-        RemoveItem::Property { variable, .. } | RemoveItem::Label { variable, .. } => {
-            variable.clone()
-        }
+        RemoveItem::Property { variable, .. }
+        | RemoveItem::NestedProperty { variable, .. }
+        | RemoveItem::Label { variable, .. } => variable.clone(),
     }
 }
 
@@ -10767,6 +10779,17 @@ fn apply_set_item(
                 }
             }
             Ok(())
+        }
+        SetItem::NestedProperty {
+            path, expression, ..
+        } => {
+            let value = evaluate_write_expression_with_entities(storage, ids, expression, params)?;
+            let value = if matches!(value, Value::Null) {
+                None
+            } else {
+                Some(value)
+            };
+            apply_nested_property(storage, entity_id, path, value)
         }
         SetItem::PropertiesReplace { expression, .. } => {
             let properties = evaluate_write_map_expression_with_entities(
@@ -10815,6 +10838,106 @@ fn apply_set_item(
     }
 }
 
+fn entity_property_value_by_id(
+    storage: &dyn StorageInterface,
+    entity_id: EntityId,
+    key: &str,
+) -> Result<Value> {
+    match entity_id {
+        EntityId::Node(node_id) => Ok(storage
+            .node(node_id)
+            .ok_or_else(|| Error::Execution(format!("node id {node_id} does not exist")))?
+            .properties
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)),
+        EntityId::Relationship(relationship_id) => Ok(storage
+            .relationship(relationship_id)
+            .ok_or_else(|| {
+                Error::Execution(format!("relationship id {relationship_id} does not exist"))
+            })?
+            .properties
+            .get(key)
+            .cloned()
+            .unwrap_or(Value::Null)),
+    }
+}
+
+fn set_entity_property_by_id(
+    storage: &mut dyn WritableStorage,
+    entity_id: EntityId,
+    key: &str,
+    value: Option<Value>,
+) -> Result<()> {
+    match (entity_id, value) {
+        (EntityId::Node(node_id), None) => storage.remove_node_property(node_id, key),
+        (EntityId::Node(node_id), Some(value)) => {
+            storage.set_node_property(node_id, key.to_owned(), value)
+        }
+        (EntityId::Relationship(relationship_id), None) => {
+            storage.remove_relationship_property(relationship_id, key)
+        }
+        (EntityId::Relationship(relationship_id), Some(value)) => {
+            storage.set_relationship_property(relationship_id, key.to_owned(), value)
+        }
+    }
+}
+
+fn set_nested_map_value(
+    map: &mut BTreeMap<String, Value>,
+    path: &[String],
+    value: Option<Value>,
+) {
+    let Some((first, rest)) = path.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        match value {
+            Some(value) => {
+                map.insert(first.clone(), value);
+            }
+            None => {
+                map.remove(first);
+            }
+        }
+        return;
+    }
+    let nested = map
+        .entry(first.clone())
+        .or_insert_with(|| Value::Map(BTreeMap::new()));
+    if !matches!(nested, Value::Map(_)) {
+        *nested = Value::Map(BTreeMap::new());
+    }
+    if let Value::Map(nested_map) = nested {
+        set_nested_map_value(nested_map, rest, value);
+    }
+}
+
+fn apply_nested_property(
+    storage: &mut dyn WritableStorage,
+    entity_id: EntityId,
+    path: &[String],
+    value: Option<Value>,
+) -> Result<()> {
+    let Some((first, rest)) = path.split_first() else {
+        return Err(Error::Validation(
+            "nested property target must not be empty".to_owned(),
+        ));
+    };
+    let current = entity_property_value_by_id(storage, entity_id, first)?;
+    let mut map = match current {
+        Value::Map(map) => map,
+        Value::Null => BTreeMap::new(),
+        _ => {
+            return Err(Error::Validation(format!(
+                "nested property target `{first}` is not a map"
+            )))
+        }
+    };
+    set_nested_map_value(&mut map, rest, value);
+    set_entity_property_by_id(storage, entity_id, first, Some(Value::Map(map)))
+}
+
 fn evaluate_write_map_expression_with_entities(
     storage: &dyn StorageInterface,
     ids: &BTreeMap<String, EntityId>,
@@ -10851,6 +10974,9 @@ fn apply_remove_item(
                 storage.remove_relationship_property(relationship_id, key)
             }
         },
+        RemoveItem::NestedProperty { path, .. } => {
+            apply_nested_property(storage, entity_id, path, None)
+        }
         RemoveItem::Label { labels, .. } => {
             let EntityId::Node(node_id) = entity_id else {
                 return Err(Error::Validation(

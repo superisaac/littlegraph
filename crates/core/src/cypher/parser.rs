@@ -1317,22 +1317,40 @@ fn convert_merge_action(action: CypherMergeAction) -> Result<MergeAction> {
     })
 }
 
+fn property_path(expression: Expr) -> Option<(String, Vec<String>)> {
+    let Expr::Property { base, key } = expression else {
+        return None;
+    };
+    match *base {
+        Expr::Variable(variable) => Some((variable, vec![key])),
+        base => {
+            let (variable, mut path) = property_path(base)?;
+            path.push(key);
+            Some((variable, path))
+        }
+    }
+}
+
 fn convert_set_item(item: CypherSetItem) -> Result<SetItem> {
     match item {
         CypherSetItem::Property { property, value } => {
-            let Expr::Property { base, key } = property else {
+            let Some((variable, mut path)) = property_path(property.clone()) else {
                 return Err(Error::Parse("SET property target is invalid".to_string()));
             };
-            let Expr::Variable(variable) = *base else {
-                return Err(Error::UnsupportedWriteQuery(
-                    "nested SET property targets".to_string(),
-                ));
-            };
-            Ok(SetItem::Property {
-                variable: variable.clone(),
-                key,
-                expression: convert_expression(value)?,
-            })
+            let expression = convert_expression(value)?;
+            if path.len() == 1 {
+                Ok(SetItem::Property {
+                    variable,
+                    key: path.remove(0),
+                    expression,
+                })
+            } else {
+                Ok(SetItem::NestedProperty {
+                    variable,
+                    path,
+                    expression,
+                })
+            }
         }
         CypherSetItem::AllProperties { variable, value } => Ok(SetItem::PropertiesReplace {
             variable,
@@ -1348,16 +1366,18 @@ fn convert_set_item(item: CypherSetItem) -> Result<SetItem> {
 
 fn convert_remove_item(item: cypher_rs_zk::ast::RemoveItem) -> Result<RemoveItem> {
     match item {
-        cypher_rs_zk::ast::RemoveItem::Property(Expr::Property { base, key }) => {
-            let Expr::Variable(variable) = *base else {
-                return Err(Error::UnsupportedWriteQuery(
-                    "nested REMOVE property targets".to_owned(),
-                ));
+        cypher_rs_zk::ast::RemoveItem::Property(expression) => {
+            let Some((variable, mut path)) = property_path(expression) else {
+                return Err(Error::Parse("REMOVE property target is invalid".to_owned()));
             };
-            Ok(RemoveItem::Property { variable, key })
-        }
-        cypher_rs_zk::ast::RemoveItem::Property(_) => {
-            Err(Error::Parse("REMOVE property target is invalid".to_owned()))
+            if path.len() == 1 {
+                Ok(RemoveItem::Property {
+                    variable,
+                    key: path.remove(0),
+                })
+            } else {
+                Ok(RemoveItem::NestedProperty { variable, path })
+            }
         }
         cypher_rs_zk::ast::RemoveItem::Labels { variable, labels } => {
             Ok(RemoveItem::Label { variable, labels })
@@ -2683,10 +2703,38 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
                             ReturnExpression::CollectExpression(convert_expression(expression)?)
                         }
                     }
-                    "sum" => ReturnExpression::SumExpression(convert_expression(expression)?),
-                    "avg" => ReturnExpression::AvgExpression(convert_expression(expression)?),
-                    "min" => ReturnExpression::MinExpression(convert_expression(expression)?),
-                    "max" => ReturnExpression::MaxExpression(convert_expression(expression)?),
+                    "sum" => {
+                        let expression = convert_expression(expression)?;
+                        if distinct {
+                            ReturnExpression::SumDistinctExpression(expression)
+                        } else {
+                            ReturnExpression::SumExpression(expression)
+                        }
+                    }
+                    "avg" => {
+                        let expression = convert_expression(expression)?;
+                        if distinct {
+                            ReturnExpression::AvgDistinctExpression(expression)
+                        } else {
+                            ReturnExpression::AvgExpression(expression)
+                        }
+                    }
+                    "min" => {
+                        let expression = convert_expression(expression)?;
+                        if distinct {
+                            ReturnExpression::MinDistinctExpression(expression)
+                        } else {
+                            ReturnExpression::MinExpression(expression)
+                        }
+                    }
+                    "max" => {
+                        let expression = convert_expression(expression)?;
+                        if distinct {
+                            ReturnExpression::MaxDistinctExpression(expression)
+                        } else {
+                            ReturnExpression::MaxExpression(expression)
+                        }
+                    }
                     _ => unreachable!(),
                 },
             };

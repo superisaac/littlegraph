@@ -1341,6 +1341,7 @@ fn validate_remove_item(
 ) -> Result<()> {
     let variable = match item {
         crate::cypher::ast::RemoveItem::Property { variable, .. }
+        | crate::cypher::ast::RemoveItem::NestedProperty { variable, .. }
         | crate::cypher::ast::RemoveItem::Label { variable, .. } => variable,
     };
     validate_return_variable(variable, bound_variables)
@@ -1349,6 +1350,11 @@ fn validate_remove_item(
 fn validate_set_item(item: &crate::cypher::ast::SetItem, bound_variables: &[String]) -> Result<()> {
     let (variable, expression) = match item {
         crate::cypher::ast::SetItem::Property {
+            variable,
+            expression,
+            ..
+        }
+        | crate::cypher::ast::SetItem::NestedProperty {
             variable,
             expression,
             ..
