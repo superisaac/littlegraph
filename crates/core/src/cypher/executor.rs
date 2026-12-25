@@ -4238,7 +4238,7 @@ fn evaluate_row_expression_with_local(
     params: &Params,
 ) -> Result<Value> {
     let mut row = row.clone();
-    row.insert(variable.to_string(), Binding::Value(value.clone()));
+    row.insert(variable.to_string(), value_binding(value.clone()));
     evaluate_row_expression(storage, &row, expression, params)
 }
 
@@ -4249,7 +4249,7 @@ fn evaluate_expression_with_local(
     params: &Params,
 ) -> Result<Value> {
     let mut row = Row::new();
-    row.insert(variable.to_string(), Binding::Value(value.clone()));
+    row.insert(variable.to_string(), value_binding(value.clone()));
     evaluate_row_expression(&EmptyEntityLookup, &row, expression, params)
 }
 
@@ -4321,7 +4321,7 @@ fn evaluate_row_predicate_with_local(
         )? != Value::Null),
         Predicate::ExistsSubquery(matches) => {
             let mut row = row.clone();
-            row.insert(variable.to_string(), Binding::Value(value.clone()));
+            row.insert(variable.to_string(), value_binding(value.clone()));
             evaluate_exists_subquery(storage, &row, matches, params)
         }
         Predicate::Boolean(expression) => {
