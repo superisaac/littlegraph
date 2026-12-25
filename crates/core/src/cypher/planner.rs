@@ -322,29 +322,7 @@ fn plan_with_external_bindings(
             validate_row_node_creation(node, &mut bound_variables)?
         }
         Some(RowUpdate::CreateRelationship(pattern) | RowUpdate::InsertRelationship(pattern)) => {
-            for endpoint in std::iter::once(&pattern.start)
-                .chain(pattern.chains.iter().map(|chain| &chain.node))
-            {
-                let name = endpoint.variable.as_deref().ok_or_else(|| {
-                    Error::UnsupportedWriteQuery(
-                        "Conditional relationship creation requires named endpoints".to_owned(),
-                    )
-                })?;
-                validate_return_variable(name, &bound_variables)?;
-            }
-            for chain in &pattern.chains {
-                for property in &chain.relationship.properties {
-                    validate_expression(&property.expression, &bound_variables)?;
-                }
-                if let Some(variable) = &chain.relationship.variable {
-                    if bound_variables.contains(variable) {
-                        return Err(Error::Validation(format!(
-                            "Relationship variable `{variable}` is already bound"
-                        )));
-                    }
-                    bound_variables.push(variable.clone());
-                }
-            }
+            validate_row_relationship_creation(pattern, &mut bound_variables)?
         }
         Some(RowUpdate::DeleteItems { variables, .. }) => {
             for variable in variables {
@@ -375,6 +353,9 @@ fn plan_with_external_bindings(
             foreach_bindings.push(variable.clone());
             for update in updates {
                 match update {
+                    RowUpdate::CreateRelationship(pattern) => {
+                        validate_row_relationship_creation(pattern, &mut foreach_bindings)?
+                    }
                     RowUpdate::CreateNode(node) => {
                         validate_row_node_creation(node, &mut foreach_bindings)?
                     }
@@ -1233,6 +1214,36 @@ fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Resul
             "RETURN variable `{variable}` is not bound by the MATCH pattern"
         )))
     }
+}
+
+fn validate_row_relationship_creation(
+    pattern: &crate::cypher::ast::Pattern,
+    bound_variables: &mut Vec<String>,
+) -> Result<()> {
+    for endpoint in
+        std::iter::once(&pattern.start).chain(pattern.chains.iter().map(|chain| &chain.node))
+    {
+        let name = endpoint.variable.as_deref().ok_or_else(|| {
+            Error::UnsupportedWriteQuery(
+                "Conditional relationship creation requires named endpoints".to_owned(),
+            )
+        })?;
+        validate_return_variable(name, bound_variables)?;
+    }
+    for chain in &pattern.chains {
+        for property in &chain.relationship.properties {
+            validate_expression(&property.expression, bound_variables)?;
+        }
+        if let Some(variable) = &chain.relationship.variable {
+            if bound_variables.contains(variable) {
+                return Err(Error::Validation(format!(
+                    "Relationship variable `{variable}` is already bound"
+                )));
+            }
+            bound_variables.push(variable.clone());
+        }
+    }
+    Ok(())
 }
 
 fn validate_row_node_creation(

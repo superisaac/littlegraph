@@ -708,6 +708,49 @@ impl Graph {
         Ok(())
     }
 
+    fn create_row_relationships(
+        &mut self,
+        row: &mut Row,
+        create_patterns: &[RelationshipCreatePattern],
+        params: &Params,
+    ) -> Result<()> {
+        for create_pattern in create_patterns {
+            let start = match row.get(&create_pattern.start_variable) {
+                Some(Binding::Node(id)) => *id,
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "CREATE relationship start `{}` must bind a node",
+                        create_pattern.start_variable
+                    )))
+                }
+            };
+            let end = match row.get(&create_pattern.end_variable) {
+                Some(Binding::Node(id)) => *id,
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "CREATE relationship end `{}` must bind a node",
+                        create_pattern.end_variable
+                    )))
+                }
+            };
+            let (start, end) =
+                relationship_write_endpoints(start, end, create_pattern.relationship.direction);
+            let relationship_type = relationship_create_type(&create_pattern.relationship)?;
+            let properties =
+                self.evaluate_row_properties(row, &create_pattern.relationship.properties, params)?;
+            let relationship_id = self.write_storage()?.create_relationship(
+                start,
+                end,
+                relationship_type,
+                properties,
+            )?;
+            if let Some(variable) = &create_pattern.relationship.variable {
+                row.insert(variable.clone(), Binding::Relationship(relationship_id));
+            }
+        }
+        Ok(())
+    }
+
     fn execute_row_update(
         &mut self,
         plan: crate::cypher::planner::Plan,
@@ -727,47 +770,7 @@ impl Graph {
             ) => {
                 let create_patterns = relationship_create_patterns(pattern)?;
                 for row in &mut rows {
-                    for create_pattern in &create_patterns {
-                        let start = match row.get(&create_pattern.start_variable) {
-                            Some(Binding::Node(id)) => *id,
-                            _ => {
-                                return Err(Error::Validation(format!(
-                                    "CREATE relationship start `{}` must bind a node",
-                                    create_pattern.start_variable
-                                )))
-                            }
-                        };
-                        let end = match row.get(&create_pattern.end_variable) {
-                            Some(Binding::Node(id)) => *id,
-                            _ => {
-                                return Err(Error::Validation(format!(
-                                    "CREATE relationship end `{}` must bind a node",
-                                    create_pattern.end_variable
-                                )))
-                            }
-                        };
-                        let (start, end) = relationship_write_endpoints(
-                            start,
-                            end,
-                            create_pattern.relationship.direction,
-                        );
-                        let relationship_type =
-                            relationship_create_type(&create_pattern.relationship)?;
-                        let properties = self.evaluate_row_properties(
-                            row,
-                            &create_pattern.relationship.properties,
-                            params,
-                        )?;
-                        let relationship_id = self.write_storage()?.create_relationship(
-                            start,
-                            end,
-                            relationship_type,
-                            properties,
-                        )?;
-                        if let Some(variable) = &create_pattern.relationship.variable {
-                            row.insert(variable.clone(), Binding::Relationship(relationship_id));
-                        }
-                    }
+                    self.create_row_relationships(row, &create_patterns, params)?;
                 }
             }
             Some(RowUpdate::DeleteItems { variables, detach }) => {
@@ -821,6 +824,11 @@ impl Graph {
                         let mut iteration = row.clone();
                         iteration.insert(variable.clone(), Binding::Value(value));
                         for update in updates {
+                            if let RowUpdate::CreateRelationship(pattern) = update {
+                                let patterns = relationship_create_patterns(pattern)?;
+                                self.create_row_relationships(&mut iteration, &patterns, params)?;
+                                continue;
+                            }
                             if let RowUpdate::CreateNode(node) = update {
                                 self.create_row_node(&mut iteration, node, params)?;
                                 continue;
@@ -5345,6 +5353,27 @@ mod transaction_option_tests {
             result.rows[0].values,
             [Value::Integer(2), Value::Integer(13)]
         );
+    }
+
+    #[test]
+    fn conditional_foreach_links_local_nodes() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN FOREACH (x IN [1,2] | CREATE (c:LoopChild {id:x}) CREATE (n)-[r:LOOP_EDGE]->(c) SET r.v = x) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query(
+                "MATCH (:RowTarget)-[n:LOOP_EDGE]->(:LoopChild) RETURN sum(n.v)",
+                Params::new(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(3)]);
     }
 
     #[test]
