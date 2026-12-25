@@ -5995,6 +5995,8 @@ pub(crate) fn graph_function_value(
     let binding = value_binding(value);
     match function {
         GraphFunction::Type => relationship_type_value(storage, &binding),
+        GraphFunction::Id => id_value(&binding),
+        GraphFunction::ElementId => element_id_value(storage, &binding),
         GraphFunction::Properties => properties_value(storage, &binding),
         GraphFunction::Keys => keys_value(storage, &binding),
         GraphFunction::Labels => labels_value(storage, &binding),

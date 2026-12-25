@@ -2422,7 +2422,9 @@ fn convert_return_item(expression: Expr, alias: Option<String>) -> Result<Return
             name,
             arguments: FunctionArguments::Expressions(arguments),
             ..
-        } if name.eq_ignore_ascii_case("elementId") => {
+        } if name.eq_ignore_ascii_case("elementId")
+            && matches!(arguments.as_slice(), [Expr::Variable(_)]) =>
+        {
             let [Expr::Variable(variable)] = arguments.as_slice() else {
                 return Err(Error::Validation(
                     "elementId() requires one node or relationship variable".to_owned(),
@@ -2703,7 +2705,9 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
             name,
             arguments: FunctionArguments::Expressions(arguments),
             ..
-        } if name.eq_ignore_ascii_case("elementId") => {
+        } if name.eq_ignore_ascii_case("elementId")
+            && matches!(arguments.as_slice(), [Expr::Variable(_)]) =>
+        {
             let [Expr::Variable(variable)] = arguments.as_slice() else {
                 return Err(Error::Validation(
                     "elementId() requires one node or relationship variable".to_owned(),
@@ -2923,6 +2927,14 @@ fn convert_expression(expression: Expr) -> Result<Expression> {
                 )),
                 "keys" => Ok(Expression::GraphFunction(
                     crate::cypher::ast::GraphFunction::Keys,
+                    argument,
+                )),
+                "id" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::Id,
+                    argument,
+                )),
+                "elementid" => Ok(Expression::GraphFunction(
+                    crate::cypher::ast::GraphFunction::ElementId,
                     argument,
                 )),
                 "abs" => Ok(Expression::Abs(argument)),
