@@ -2020,6 +2020,11 @@ fn convert_match(clause: CypherMatchClause) -> Result<MatchClause> {
         .first()
         .is_some_and(|part| part.start.variable.as_deref() == Some("\0repeatable"))
     {
+        if patterns.iter().any(|part| part.shortest_path.is_some()) {
+            return Err(Error::UnsupportedQueryFeature(
+                "REPEATABLE ELEMENTS with shortestPath requires a walk selector".to_owned(),
+            ));
+        }
         if patterns.iter().flat_map(|part| &part.chains).any(|chain| {
             chain.relationship.variable_length && chain.relationship.max_hops.is_none()
         }) {
