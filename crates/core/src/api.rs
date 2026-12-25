@@ -7430,6 +7430,24 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_sequence_rolls_back_all_writes_on_late_error() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        graph
+            .query("CREATE (:SequenceAnchor {value:1})", Params::new())
+            .unwrap();
+        let err = graph.query("CYPHER 25 MATCH (a:SequenceAnchor) RETURN a NEXT WHEN true THEN { SET a.value = 8 CREATE (:SequenceNew) FOREACH (k IN [1,null] | MERGE (:SequenceKey {id:k})) FINISH }",Params::new()).unwrap_err();
+        assert!(err.to_string().contains("cannot be null"), "{err}");
+        let result = graph
+            .query("MATCH (a) RETURN a.value", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(1)]);
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
