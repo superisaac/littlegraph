@@ -2292,6 +2292,7 @@ impl Graph {
         node: &NodePattern,
         properties: Properties,
     ) -> Result<(NodeId, bool)> {
+        validate_merge_properties(&properties)?;
         let (node_id, created) = match find_merge_node(&self.read_storage(), node, &properties)? {
             Some(node_id) => (node_id, false),
             None => (
@@ -7198,6 +7199,25 @@ mod transaction_option_tests {
     }
 
     #[test]
+    fn conditional_merge_null_property_rolls_back_loop() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let err = graph
+            .query(
+                "CYPHER 25 WHEN true THEN FOREACH (x IN [1,null] | MERGE (:NullKey {id:x})) FINISH",
+                Params::new(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be null"), "{err}");
+        let result = graph
+            .query("MATCH (n:NullKey) RETURN count(n)", Params::new())
+            .unwrap();
+        assert_eq!(result.rows[0].values, [Value::Integer(0)]);
+    }
+
+    #[test]
     fn write_procedures_execute_after_supported_with_scopes() {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("data/databases/neo4j");
@@ -7802,6 +7822,18 @@ fn find_merge_node(
     Ok(None)
 }
 
+fn validate_merge_properties(properties: &Properties) -> Result<()> {
+    if let Some((key, _)) = properties
+        .iter()
+        .find(|(_, value)| matches!(value, Value::Null))
+    {
+        return Err(Error::Validation(format!(
+            "MERGE property `{key}` cannot be null"
+        )));
+    }
+    Ok(())
+}
+
 fn find_merge_relationship(
     storage: &dyn StorageInterface,
     start: NodeId,
@@ -7810,6 +7842,7 @@ fn find_merge_relationship(
     relationship_types: &[String],
     properties: &Properties,
 ) -> Result<Option<RelationshipId>> {
+    validate_merge_properties(properties)?;
     for relationship_id in storage.outgoing_relationships(start) {
         storage.check_query_control()?;
         let relationship = storage.relationship(*relationship_id).ok_or_else(|| {
