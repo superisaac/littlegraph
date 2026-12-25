@@ -77,6 +77,97 @@ fn mask_quoted_text_and_comments(input: &str) -> String {
     String::from_utf8(masked).expect("mask preserves UTF-8 byte boundaries")
 }
 
+fn quantified_range(quantifier: &str) -> Result<String> {
+    let (min, max) = match quantifier {
+        "+" => (Some(1), None),
+        "*" => (Some(0), None),
+        quantifier if quantifier.starts_with('{') => {
+            let bounds = quantifier
+                .strip_prefix('{')
+                .and_then(|value| value.strip_suffix('}'))
+                .expect("quantified path bounds");
+            if let Some((start, end)) = bounds.split_once(',') {
+                let start = start.trim();
+                let end = end.trim();
+                let min = if start.is_empty() {
+                    None
+                } else {
+                    Some(start.parse::<u64>().map_err(|_| {
+                        Error::UnsupportedQueryFeature(
+                            "quantified path lower bound must be a non-negative integer".to_owned(),
+                        )
+                    })?)
+                };
+                let max = if end.is_empty() {
+                    None
+                } else {
+                    Some(end.parse::<u64>().map_err(|_| {
+                        Error::UnsupportedQueryFeature(
+                            "quantified path upper bound must be a non-negative integer".to_owned(),
+                        )
+                    })?)
+                };
+                (min, max)
+            } else {
+                let bound = bounds.trim().parse::<u64>().map_err(|_| {
+                    Error::UnsupportedQueryFeature(
+                        "quantified path bound must be a non-negative integer".to_owned(),
+                    )
+                })?;
+                (Some(bound), Some(bound))
+            }
+        }
+        _ => {
+            return Err(Error::UnsupportedQueryFeature(
+                "quantified path requires a simple quantifier".to_owned(),
+            ))
+        }
+    };
+    Ok(match (min, max) {
+        (Some(min), Some(max)) => {
+            if min > max {
+                return Err(Error::UnsupportedQueryFeature(
+                    "quantified path lower bound cannot exceed upper bound".to_owned(),
+                ));
+            }
+            format!("{min}..{max}")
+        }
+        (Some(min), None) => format!("{min}.."),
+        (None, Some(max)) => format!("0..{max}"),
+        (None, None) => "0..".to_owned(),
+    })
+}
+
+fn normalize_relationship_quantifiers(input: &str) -> Result<Cow<'_, str>> {
+    static POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(-\[[^\]]*\])(->)\s*(\{[^}]*\}|[+*])\s*\(").expect("relationship quantifier")
+    });
+    if !input.contains(['{', '+', '*']) {
+        return Ok(Cow::Borrowed(input));
+    }
+    let mask = mask_quoted_text_and_comments(input);
+    let mut output = String::new();
+    let mut offset = 0;
+    for captures in POSTFIX.captures_iter(&mask) {
+        let whole = captures.get(0).expect("quantified relationship");
+        let edge = captures.get(1).expect("relationship details");
+        if edge.as_str().contains('*') {
+            return Err(Error::Validation(
+                "relationship cannot have two quantifiers".to_owned(),
+            ));
+        }
+        let range = quantified_range(&captures[3])?;
+        output.push_str(&input[offset..edge.end() - 1]);
+        output.push_str(&format!("*{range}]{}(", &captures[2]));
+        offset = whole.end();
+    }
+    if offset == 0 {
+        return Ok(Cow::Borrowed(input));
+    }
+    output.push_str(&input[offset..]);
+    Ok(Cow::Owned(output))
+}
+
 fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
     static QUANTIFIED_GROUP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -108,66 +199,7 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
             .expect("quantified path bounds")
             .as_str()
             .trim();
-        let (min, max) = match quantifier {
-            "+" => (Some(1), None),
-            "*" => (Some(0), None),
-            quantifier if quantifier.starts_with('{') => {
-                let bounds = quantifier
-                    .strip_prefix('{')
-                    .and_then(|value| value.strip_suffix('}'))
-                    .expect("quantified path bounds");
-                if let Some((start, end)) = bounds.split_once(',') {
-                    let start = start.trim();
-                    let end = end.trim();
-                    let min = if start.is_empty() {
-                        None
-                    } else {
-                        Some(start.parse::<u64>().map_err(|_| {
-                            Error::UnsupportedQueryFeature(
-                                "quantified path lower bound must be a non-negative integer"
-                                    .to_owned(),
-                            )
-                        })?)
-                    };
-                    let max = if end.is_empty() {
-                        None
-                    } else {
-                        Some(end.parse::<u64>().map_err(|_| {
-                            Error::UnsupportedQueryFeature(
-                                "quantified path upper bound must be a non-negative integer"
-                                    .to_owned(),
-                            )
-                        })?)
-                    };
-                    (min, max)
-                } else {
-                    let bound = bounds.trim().parse::<u64>().map_err(|_| {
-                        Error::UnsupportedQueryFeature(
-                            "quantified path bound must be a non-negative integer".to_owned(),
-                        )
-                    })?;
-                    (Some(bound), Some(bound))
-                }
-            }
-            _ => {
-                return Err(Error::UnsupportedQueryFeature(
-                    "quantified path requires a simple quantifier".to_owned(),
-                ))
-            }
-        };
-        let range = match (min, max) {
-            (Some(min), Some(max)) => {
-                if min > max {
-                    return Err(Error::UnsupportedQueryFeature(
-                        "quantified path lower bound cannot exceed upper bound".to_owned(),
-                    ));
-                }
-                format!("{min}..{max}")
-            }
-            (Some(min), None) => format!("{min}.."),
-            (None, Some(max)) => format!("0..{max}"),
-            (None, None) => "0..".to_owned(),
-        };
+        let range = quantified_range(quantifier)?;
         let direction = match (left, right) {
             ("-", "->") | ("<-", "-") => (left, right),
             ("-", "-") => ("-", "-"),
@@ -244,7 +276,8 @@ pub fn parse_statement(input: &str) -> Result<Statement> {
 }
 
 pub(crate) fn parse_statement_with_options(input: &str) -> Result<(Statement, QueryOptions)> {
-    let quantified = normalize_quantified_paths(input)?;
+    let postfix = normalize_relationship_quantifiers(input)?;
+    let quantified = normalize_quantified_paths(&postfix)?;
     let input = normalize_repeatable_elements(quantified.as_ref())?;
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
@@ -268,7 +301,8 @@ fn build_query_statement(clauses: Vec<Clause>, options: &QueryOptions) -> Result
 
 #[allow(dead_code)]
 pub fn parse_query(input: &str) -> Result<Query> {
-    let quantified = normalize_quantified_paths(input)?;
+    let postfix = normalize_relationship_quantifiers(input)?;
+    let quantified = normalize_quantified_paths(&postfix)?;
     let input = normalize_repeatable_elements(quantified.as_ref())?;
     let query = cypher_rs_zk::parse(&input).map_err(|error| Error::Parse(error.to_string()))?;
     let options = convert_query_options(&query.options)?;
