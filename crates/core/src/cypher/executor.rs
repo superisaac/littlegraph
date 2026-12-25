@@ -1341,15 +1341,7 @@ fn apply_match_clause(
 
     for input_row in input_rows {
         storage.check_query_control()?;
-        let mut matched_rows = vec![input_row.clone()];
-        for pattern in &clause.patterns {
-            let mut next_rows = Vec::new();
-            for row in &matched_rows {
-                storage.check_query_control()?;
-                next_rows.extend(match_pattern(storage, params, row, pattern)?);
-            }
-            matched_rows = next_rows;
-        }
+        let mut matched_rows = match_clause_parts(storage, params, &input_row, &clause.patterns)?;
 
         if let Some(predicate) = &clause.predicate {
             matched_rows = matched_rows
@@ -1376,6 +1368,54 @@ fn apply_match_clause(
     }
 
     Ok(output_rows)
+}
+
+fn match_clause_parts(
+    storage: &dyn StorageInterface,
+    params: &Params,
+    input: &Row,
+    patterns: &[Pattern],
+) -> Result<Vec<Row>> {
+    let enforce_unique = patterns
+        .iter()
+        .filter(|pattern| !pattern.chains.is_empty())
+        .take(2)
+        .count()
+        == 2;
+    let mut rows = vec![(input.clone(), BTreeSet::new())];
+    for part in patterns {
+        let track = enforce_unique && !part.repeatable && !part.chains.is_empty();
+        let mut named;
+        let pattern = if track && part.variable.is_none() {
+            named = part.clone();
+            named.variable = Some("\0clause_path".to_owned());
+            &named
+        } else {
+            part
+        };
+        let mut next = Vec::new();
+        for (row, used) in rows {
+            storage.check_query_control()?;
+            for mut matched in match_pattern(storage, params, &row, pattern)? {
+                let mut seen = used.clone();
+                if track {
+                    let name = pattern.variable.as_ref().expect("tracked path");
+                    let Some(Binding::Path(path)) = matched.get(name) else {
+                        return Err(Error::Execution("missing MATCH path binding".to_owned()));
+                    };
+                    if !path.relationships.iter().all(|id| seen.insert(*id)) {
+                        continue;
+                    }
+                    if part.variable.is_none() {
+                        matched.remove(name);
+                    }
+                }
+                next.push((matched, seen));
+            }
+        }
+        rows = next;
+    }
+    Ok(rows.into_iter().map(|(row, _)| row).collect())
 }
 
 fn match_pattern(
