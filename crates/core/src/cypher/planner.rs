@@ -369,32 +369,40 @@ fn plan_with_external_bindings(
                 validate_set_item(item, &bound_variables)?;
             }
         }
-        Some(RowUpdate::Remove(item)) => {
-            let variable = match item {
-                crate::cypher::ast::RemoveItem::Property { variable, .. }
-                | crate::cypher::ast::RemoveItem::Label { variable, .. } => variable,
-            };
-            validate_return_variable(variable, &bound_variables)?;
-        }
+        Some(RowUpdate::Remove(item)) => validate_remove_item(item, &bound_variables)?,
         Some(RowUpdate::RemoveItems(items)) => {
             for item in items {
-                let variable = match item {
-                    crate::cypher::ast::RemoveItem::Property { variable, .. }
-                    | crate::cypher::ast::RemoveItem::Label { variable, .. } => variable,
-                };
-                validate_return_variable(variable, &bound_variables)?;
+                validate_remove_item(item, &bound_variables)?;
             }
         }
         Some(RowUpdate::Foreach {
             variable,
             expression,
-            items,
+            updates,
         }) => {
             validate_expression(expression, &bound_variables)?;
             let mut foreach_bindings = bound_variables.clone();
             foreach_bindings.push(variable.clone());
-            for item in items {
-                validate_set_item(item, &foreach_bindings)?;
+            for update in updates {
+                match update {
+                    RowUpdate::Set(item) => validate_set_item(item, &foreach_bindings)?,
+                    RowUpdate::SetItems(items) => {
+                        for item in items {
+                            validate_set_item(item, &foreach_bindings)?;
+                        }
+                    }
+                    RowUpdate::Remove(item) => validate_remove_item(item, &foreach_bindings)?,
+                    RowUpdate::RemoveItems(items) => {
+                        for item in items {
+                            validate_remove_item(item, &foreach_bindings)?;
+                        }
+                    }
+                    _ => {
+                        return Err(Error::UnsupportedWriteQuery(
+                            "unsupported FOREACH update".to_owned(),
+                        ))
+                    }
+                }
             }
             if bound_variables.contains(variable) {
                 return Err(Error::Validation(format!(
@@ -1232,6 +1240,17 @@ fn validate_return_variable(variable: &str, bound_variables: &[String]) -> Resul
             "RETURN variable `{variable}` is not bound by the MATCH pattern"
         )))
     }
+}
+
+fn validate_remove_item(
+    item: &crate::cypher::ast::RemoveItem,
+    bound_variables: &[String],
+) -> Result<()> {
+    let variable = match item {
+        crate::cypher::ast::RemoveItem::Property { variable, .. }
+        | crate::cypher::ast::RemoveItem::Label { variable, .. } => variable,
+    };
+    validate_return_variable(variable, bound_variables)
 }
 
 fn validate_set_item(item: &crate::cypher::ast::SetItem, bound_variables: &[String]) -> Result<()> {

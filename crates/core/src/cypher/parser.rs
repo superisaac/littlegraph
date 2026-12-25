@@ -1755,31 +1755,26 @@ impl QueryBuilder {
     }
 
     fn push_row_foreach(&mut self, foreach: cypher_rs_zk::ForeachClause) -> Result<()> {
-        let mut items = Vec::new();
+        let mut updates = Vec::new();
         for clause in foreach.clauses {
             match clause {
-                Clause::Set(set) => items.extend(
-                    set.items
-                        .into_iter()
-                        .map(convert_set_item)
-                        .collect::<Result<Vec<_>>>()?,
-                ),
+                Clause::Set(set) => self.push_row_set(set)?,
+                Clause::Remove(remove) => self.push_row_remove(remove)?,
                 _ => {
                     return Err(Error::UnsupportedWriteQuery(
-                        "conditional FOREACH currently supports SET items".to_owned(),
+                        "conditional FOREACH supports SET and REMOVE".to_owned(),
                     ))
                 }
             }
+            updates.push(self.update.take().expect("converted FOREACH update"));
         }
-        if items.is_empty() {
-            return Err(Error::UnsupportedWriteQuery(
-                "conditional FOREACH requires SET items".to_owned(),
-            ));
+        if updates.is_empty() {
+            return Err(Error::Validation("FOREACH requires an update".to_owned()));
         }
         self.update = Some(RowUpdate::Foreach {
             variable: foreach.variable,
             expression: convert_expression(foreach.expression)?,
-            items,
+            updates,
         });
         Ok(())
     }

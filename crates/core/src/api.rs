@@ -784,22 +784,16 @@ impl Graph {
                 }
                 self.delete_entities(relationships, nodes, *detach)?;
             }
-            Some(RowUpdate::Set(item)) => {
-                self.execute_row_set_items(&rows, std::slice::from_ref(item), params)?;
-            }
-            Some(RowUpdate::SetItems(items)) => {
-                self.execute_row_set_items(&rows, items, params)?;
-            }
-            Some(RowUpdate::Remove(item)) => {
-                self.execute_row_remove_items(&rows, std::slice::from_ref(item))?;
-            }
-            Some(RowUpdate::RemoveItems(items)) => {
-                self.execute_row_remove_items(&rows, items)?;
-            }
+            Some(
+                update @ (RowUpdate::Set(_)
+                | RowUpdate::SetItems(_)
+                | RowUpdate::Remove(_)
+                | RowUpdate::RemoveItems(_)),
+            ) => self.execute_property_update(&rows, update, params)?,
             Some(RowUpdate::Foreach {
                 variable,
                 expression,
-                items,
+                updates,
             }) => {
                 for row in &rows {
                     let value =
@@ -816,11 +810,13 @@ impl Graph {
                     for value in values {
                         self.check_query_control()?;
                         iteration.insert(variable.clone(), Binding::Value(value));
-                        self.execute_row_set_items(
-                            std::slice::from_ref(&iteration),
-                            items,
-                            params,
-                        )?;
+                        for update in updates {
+                            self.execute_property_update(
+                                std::slice::from_ref(&iteration),
+                                update,
+                                params,
+                            )?;
+                        }
                     }
                 }
             }
@@ -912,6 +908,34 @@ impl Graph {
             });
         }
         project_plan_rows(&self.read_storage(), &plan, params, rows)
+    }
+
+    fn execute_property_update(
+        &mut self,
+        rows: &[Row],
+        update: &RowUpdate,
+        params: &Params,
+    ) -> Result<()> {
+        match update {
+            RowUpdate::Set(item) => {
+                self.execute_row_set_items(rows, std::slice::from_ref(item), params)?;
+            }
+            RowUpdate::SetItems(items) => {
+                self.execute_row_set_items(rows, items, params)?;
+            }
+            RowUpdate::Remove(item) => {
+                self.execute_row_remove_items(rows, std::slice::from_ref(item))?;
+            }
+            RowUpdate::RemoveItems(items) => {
+                self.execute_row_remove_items(rows, items)?;
+            }
+            _ => {
+                return Err(Error::UnsupportedWriteQuery(
+                    "expected SET or REMOVE".to_owned(),
+                ))
+            }
+        }
+        Ok(())
     }
 
     fn execute_row_set_items(
@@ -5265,6 +5289,24 @@ mod transaction_option_tests {
             .unwrap();
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].values, [Value::Integer(8)]);
+    }
+
+    #[test]
+    fn conditional_foreach_orders_remove_and_set() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        for query in ["CREATE (:RowTarget {v: 1})", "CREATE (:RowSource {id: 3})"] {
+            graph.query(query, Params::new()).unwrap();
+        }
+        let result = graph.query("CYPHER 25 MATCH (n:RowTarget),(m:RowSource) RETURN n,m,5 AS k NEXT WHEN true THEN FOREACH (x IN [2,3] | REMOVE n.v SET n.v = x REMOVE n.v) FINISH", Params::new()).unwrap();
+        assert!(result.rows.is_empty());
+        let result = graph
+            .query("MATCH (n:RowTarget) RETURN n.v", Params::new())
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Null]);
     }
 
     #[test]

@@ -301,7 +301,7 @@ pub enum RowUpdate {
     Foreach {
         variable: String,
         expression: Expression,
-        items: Vec<SetItem>,
+        updates: Vec<RowUpdate>,
     },
     Merge(MergeStatement),
 }
