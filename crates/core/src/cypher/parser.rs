@@ -234,8 +234,10 @@ fn normalize_quantified_paths(input: &str) -> Result<Cow<'_, str>> {
         if !has_left_boundary || !start.is_empty() {
             output.push_str(&format!("({start})"));
         }
-        let replacement = format!("{}{edge}{}({end})", direction.0, direction.1);
-        output.push_str(&replacement);
+        output.push_str(&format!("{}{edge}{}", direction.0, direction.1));
+        if !end.is_empty() || !mask[whole.end()..].trim_start().starts_with('(') {
+            output.push_str(&format!("({end})"));
+        }
         copied_until = whole.end();
     }
     if copied_until == 0 {
