@@ -46,6 +46,14 @@ pub(crate) struct PathBinding {
 }
 
 impl PathBinding {
+    pub(crate) fn new(nodes: Vec<NodeId>, relationships: Vec<RelationshipId>) -> Self {
+        debug_assert_eq!(nodes.len(), relationships.len() + 1);
+        Self {
+            nodes,
+            relationships,
+        }
+    }
+
     pub(crate) fn node_ids(&self) -> &[NodeId] {
         &self.nodes
     }

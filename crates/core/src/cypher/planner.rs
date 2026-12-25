@@ -1276,6 +1276,14 @@ fn validate_row_relationship_creation(
             bound_variables.push(variable.clone());
         }
     }
+    if let Some(name) = &pattern.variable {
+        if bound_variables.contains(name) {
+            return Err(Error::Validation(format!(
+                "Path variable `{name}` is already bound"
+            )));
+        }
+        bound_variables.push(name.clone());
+    }
     Ok(())
 }
 

@@ -725,6 +725,10 @@ impl Graph {
         params: &Params,
     ) -> Result<()> {
         let mut current = self.create_row_endpoint(row, &pattern.start, params)?;
+        let mut path = pattern
+            .variable
+            .as_ref()
+            .map(|_| (vec![current], Vec::with_capacity(pattern.chains.len())));
         for chain in &pattern.chains {
             let next = self.create_row_endpoint(row, &chain.node, params)?;
             let (start, end) =
@@ -738,10 +742,20 @@ impl Graph {
                 relationship_type,
                 properties,
             )?;
+            if let Some((nodes, edges)) = &mut path {
+                nodes.push(next);
+                edges.push(relationship_id);
+            }
             current = next;
             if let Some(variable) = &chain.relationship.variable {
                 row.insert(variable.clone(), Binding::Relationship(relationship_id));
             }
+        }
+        if let (Some(name), Some((nodes, edges))) = (&pattern.variable, path) {
+            row.insert(
+                name.clone(),
+                Binding::Path(crate::cypher::executor::PathBinding::new(nodes, edges)),
+            );
         }
         Ok(())
     }
@@ -7352,6 +7366,17 @@ mod transaction_option_tests {
                 Value::String("STEP_TWO".into())
             ]
         );
+    }
+
+    #[test]
+    fn conditional_create_exports_named_path() {
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("data/databases/neo4j");
+        Neo4jStorage::initialize_if_empty(&database).unwrap();
+        let mut graph = Graph::open_neo4j_writable(&database).unwrap();
+        let result = graph.query("CYPHER 25 WHEN true THEN CREATE p = (:NamedLeft)<-[:NAMED_LEFT]-(:NamedMiddle)-[:NAMED_RIGHT]->(:NamedRight) RETURN length(p) AS hops", Params::new()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].values, [Value::Integer(2)]);
     }
 
     #[test]
