@@ -6223,6 +6223,9 @@ fn relationship_endpoint_value(
 }
 
 fn path_nodes_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
+    if binding.is_null() {
+        return Ok(Value::Null);
+    }
     let Binding::Path(path) = binding else {
         return Err(Error::Validation(
             "nodes() requires a path variable".to_string(),
@@ -6237,6 +6240,9 @@ fn path_nodes_value(storage: &dyn StorageInterface, binding: &Binding) -> Result
 }
 
 fn path_relationships_value(storage: &dyn StorageInterface, binding: &Binding) -> Result<Value> {
+    if binding.is_null() {
+        return Ok(Value::Null);
+    }
     let Binding::Path(path) = binding else {
         return Err(Error::Validation(
             "relationships() requires a path variable".to_string(),
@@ -6253,6 +6259,9 @@ fn path_relationships_value(storage: &dyn StorageInterface, binding: &Binding) -
 }
 
 fn path_length_value(binding: &Binding) -> Result<Value> {
+    if binding.is_null() {
+        return Ok(Value::Null);
+    }
     let Binding::Path(path) = binding else {
         return Err(Error::Validation(
             "length() requires a path variable".to_string(),
